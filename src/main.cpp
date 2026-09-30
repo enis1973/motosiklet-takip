@@ -1,0 +1,88 @@
+// ---------------------------------------------------------------------------
+// Motorcycle tracker - FIRST RELEASE (diagnostics only)
+// Target board : Waveshare ESP32-S3-A7670E-4G (ESP32-S3R8 + A7670E Cat-1 4G)
+// Framework    : Arduino (PlatformIO)
+//
+// What this sketch does:
+//   * verifies the AT link with the A7670E modem
+//   * reads modem/firmware information
+//   * reads the IMEI (read-only, AT+CGSN) and masks it in the log
+//   * reports SIM status (and clearly flags a required PIN without trying it)
+//   * reports network registration and signal level
+//   * powers on GNSS (if supported) and reports fix/location status
+//   * prints a clear Pass/Fail summary with error explanations
+//
+// What this sketch deliberately does NOT do:
+//   * write/clone the IMEI (AT+SIMEI is never used)
+//   * expose an interactive "free AT" console
+//   * store any API key, password or SIM PIN in the source
+//   * send data to Traccar/HTTP, drive relays or stop an engine
+//
+// Verified pins, board revisions (V1/V2) and source URLs:
+//   see docs/hardware-verification.md
+// ---------------------------------------------------------------------------
+
+#include <Arduino.h>
+
+#include "at_client.h"
+#include "config.h"
+#include "diagnostics.h"
+#include "logger.h"
+
+// UART1 is dedicated to the A7670E modem (GPIO17 / GPIO18 - see config.h).
+static HardwareSerial ModemSerial(1);
+static AtClient atModem(ModemSerial,
+                        appcfg::MODEM_UART_RX_PIN,
+                        appcfg::MODEM_UART_TX_PIN,
+                        appcfg::MODEM_UART_BAUD);
+
+static void printEnvironment() {
+  logger::banner("MOTORCYCLE TRACKER - MODEM DIAGNOSTICS (first release)");
+
+  logger::section("Build / chip information");
+  Serial.print(F("  Chip       : "));
+  Serial.println(ESP.getChipModel());
+  Serial.print(F("  Revision   : "));
+  Serial.println(ESP.getChipRevision());
+  Serial.print(F("  Cores      : "));
+  Serial.println(ESP.getChipCores());
+  Serial.print(F("  CPU freq   : "));
+  Serial.print(ESP.getCpuFreqMHz());
+  Serial.println(F(" MHz"));
+  Serial.print(F("  Flash size : "));
+  Serial.print(ESP.getFlashChipSize() / (1024UL * 1024UL));
+  Serial.println(F(" MB"));
+  Serial.print(F("  Arduino SDK: "));
+  Serial.println(ESP.getSdkVersion());
+
+  logger::section("Configured modem link (see docs/hardware-verification.md)");
+  Serial.print(F("  UART       : RX=GPIO"));
+  Serial.print(appcfg::MODEM_UART_RX_PIN);
+  Serial.print(F("  TX=GPIO"));
+  Serial.print(appcfg::MODEM_UART_TX_PIN);
+  Serial.print(F("  @ "));
+  Serial.print(appcfg::MODEM_UART_BAUD);
+  Serial.println(F(" 8N1"));
+  Serial.println(F("  Modem power: not driven in software (use the \"4G\" DIP switch)."));
+  Serial.println(F("  Scope      : diagnostics only (no tracking / HTTP / relay)."));
+}
+
+void setup() {
+  Serial.begin(appcfg::CONSOLE_BAUD);
+  delay(1500);  // let the USB-UART bridge and the serial monitor settle
+
+  printEnvironment();
+
+  diag::Report report;
+  diag::runAll(atModem, report);
+  diag::printSummary(report);
+
+  Serial.println();
+  Serial.println(F("Diagnostics finished. This sketch runs once per boot and does not loop."));
+  Serial.println(F("Next step: follow docs/device-test-checklist.md to record the results."));
+}
+
+void loop() {
+  // Intentionally empty: the diagnostic runs once per boot.
+  delay(1000);
+}

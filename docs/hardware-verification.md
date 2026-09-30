@@ -1,0 +1,299 @@
+# Hardware Verification — Waveshare ESP32-S3-A7670E-4G
+
+Target board: **Waveshare ESP32-S3-A7670E-4G** (ESP32-S3R8 + A7670E Cat-1 4G module)
+SKU reported by Waveshare: `26749` (`ESP32-S3-A7670E-4G-EN`).
+
+This document records **what was verified, from which official source, and for
+which board revision**. Anything that could not be verified is listed in
+[Unverified / missing information](#unverified--missing-information) and is
+**not** enabled in the firmware.
+
+> Verification method: all pages and files below were downloaded from
+> `waveshare.com` / `docs.waveshare.com` / `files.waveshare.com` on the date of
+> this release. Page text, schematic net names and source code were read
+> directly. No values were copied from third-party or unofficial sources.
+
+---
+
+## 1. Board revisions (V1 vs V2)
+
+Waveshare ships two revisions of this board. **They differ**, so all
+statements below are tagged with the revision they belong to.
+
+| Item | V1 | V2 |
+|---|---|---|
+| Sold since | up to Dec 2025 | **after December 2025 / from 2026** |
+| Silkscreen | (no "V2" mark) | **"V2.0" on the back** |
+| Schematic title block | `ESP32-S3-SIM7670X-4G` | `ESP32-S3-A-SIM7670X-4G V2.0` |
+| MCU | `ESP32-S3` | `ESP32-S3R8` |
+| Modem (schematic) | `A-SIM7670X` | `A7670E-FASE` |
+| Camera | OV2640 | OV5640 |
+| Battery gauge I²C | SDA `GPIO3` / SCL `GPIO2` | SDA `GPIO15` / SCL `SCL16`→`GPIO16` |
+| Example package | "Example V1" | "Example V2" |
+
+Sources:
+- <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Resources-And-Documents> (Example V1 / Example V2, "After December 2025")
+- <https://docs.waveshare.com/ESP32-S3-A7670E-4G/FAQ> ("If you received the module after New Year 2026, please use the V2 example program"; V2.0 silkscreen; OV5640 vs OV2640)
+- <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Arduino> (Camera pin table "V1 Version / V2 Version"; MAX17048 table "Version SDA SCL" → V1 `Wire.begin(3, 2)`, V2 `Wire.begin(15, 16)`)
+
+> **Not determinable in software.** The board does not expose a revision GPIO in
+> the official documentation, so the firmware must not branch on the revision.
+> The diagnostic works on **both** revisions because the modem UART pins are the
+> same (see §2).
+
+---
+
+## 2. Modem UART (ESP32-S3 ↔ A7670E) — VERIFIED (V1 and V2)
+
+| Signal | ESP32-S3 pin | Notes |
+|---|---|---|
+| UART RX (from modem TX) | **GPIO17** | through on-board level shifter |
+| UART TX (to modem RX) | **GPIO18** | through on-board level shifter |
+| Frame | **115200 8N1**, no flow control | |
+
+Evidence (all official, all independent of each other):
+
+1. Network check sketch, *exactly this product*:
+   <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/code/X7670_Network.ino>
+   ```cpp
+   static const int RXPin = 17, TXPin = 18;
+   static const uint32_t GPSBaud = 115200;
+   Serial1.begin(GPSBaud, SERIAL_8N1, RXPin, TXPin);
+   ```
+2. Hard-serial examples (call / SMS / GPS):
+   <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/code/Hard-serial-esp32-7670.zip>
+   (`call.ino`, `sms.ino`, `hard-7670-gps.ino` — all use `RXPin = 17, TXPin = 18`, `115200`)
+3. V2 Arduino GNSS example (`ESP32-S3-A-SIM7670X-4G-V2.zip` → `.../GNSS-With-WaveshareCloud/GNSS-With-WaveshareCloud.ino`):
+   `static const int RXPin = 17, TXPin = 18;` … `SoftwareSerial ss(RXPin, TXPin);`
+4. Schematics — both revisions show ESP32 `GPIO17` / `GPIO18` wired to a
+   **`TXB0104PWR` level shifter (U14)** whose other side is the modem UART
+   (`TXD1` / `RXD1`):
+   - V1: <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/ESP32-S3-A-SIM7670X-4G.pdf>
+   - V2: <https://files.waveshare.com/wiki/ESP32-S3-A-SIM7670X-4G-HAT/ESP32-S3-A-SIM7670X-4G-V2.pdf>
+
+**Important:** the module UART is **1.8 V** and is level-shifted on-board by
+U14. Never connect the ESP32 UART directly to the A7670E pins; use the board
+net (GPIO17/GPIO18) only.
+
+---
+
+## 3. Modem power control
+
+### 3.1 Hardware (VERIFIED)
+
+The modem is switched by the **"4G" DIP switch** on the back of the board.
+
+DIP switch functions (official FAQ):
+
+| Switch | Function | Note |
+|---|---|---|
+| CAM | enable/disable camera | set OFF to disable camera |
+| HUB | USB hub driver power | set OFF on battery for low power |
+| **4G** | **A7670E module power** | **OFF = module powered off** |
+| USB | A7670E module **USB** channel select | OFF = no modem USB access; enables hotspot mode |
+
+Source: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/FAQ>
+
+For this UART-based diagnostic: **"4G" = ON**, USB setting is irrelevant
+(the diagnostic never uses the modem USB).
+
+### 3.2 Software power control (NOT VERIFIED — intentionally disabled)
+
+Waveshare also documents software control of the module power, **but the pin is
+given inconsistently across official sources**:
+
+| Official source | Claim |
+|---|---|
+| FAQ (`.../ESP32-S3-A7670E-4G/FAQ`) | *"control it through GPIO33 or GPIO22: GPIO High = module powers on"*; the snippet uses `const int pin = 33;` |
+| V2 GNSS Arduino example | `pinMode(21, OUTPUT); digitalWrite(21, HIGH);` |
+
+The V1 schematic instead ties `GPIO33` to `BAT_SET` (charger current select),
+and the V2 schematic contains a transistor (`Q9 MMBT3904`, `R30 4.7K`, `R31 47K`)
+on the modem `PWRKEY` net whose driving GPIO could not be unambiguously
+identified from the exported netlist.
+
+Because these sources **disagree**, the exact GPIO is **not verified** for a
+given revision. Following the project rule *"do not enable unverified hardware
+settings"*, the firmware **does not drive any power pin**
+(`appcfg::MODEM_POWER_PIN = -1`). The user must leave the **"4G" DIP switch ON**
+and repower the board.
+
+---
+
+## 4. USB
+
+| Item | Detail | Source |
+|---|---|---|
+| Programming / serial monitor | on-board **CH343** USB-to-UART on ESP32-S3 **UART0** | ESP-IDF page; schematic (U4 `CH343P`) |
+| Modem USB | modem `USB_DN`/`USB_DP` → **`FSUSB42UMX` mux (U12)**, controlled by the **"USB" DIP switch** (`USB_SET`) | V1/V2 schematic |
+| ESP32 ↔ modem USB | ESP32-S3 native USB (`GPIO19`/`GPIO20`) is routed to the same mux so the ESP32 can talk to the modem over USB | Product Overview: *"ESP32-S3 USB directly connected to A7670X USB, supporting TinyUSB + PPP"*; schematic |
+
+Sources:
+- <https://docs.waveshare.com/ESP32-S3-A7670E-4G> (Hardware Connection Description)
+- <https://docs.waveshare.com/ESP32-S3-A7670E-4G/ESP-IDF> ("onboard USB-to-serial chip, the CH343")
+
+> The diagnostic does **not** enable TinyUSB/PPP. It only uses the UART.
+
+---
+
+## 5. GNSS
+
+| Item | Detail | Source |
+|---|---|---|
+| GNSS engine | **integrated in the A7670E**, controlled over AT commands on the same UART | GNSS Application Note; Windows page |
+| GNSS antenna | on-board **IPEX1** connector (item ㉑) | Product Overview |
+| Module GNSS pins | `GNSS_RXD`, `GNSS_TXD`, `GNSS_PWRCTL`, `1PPS`, `GNSS_ANT` (module-internal) | V1/V2 schematic (A7670E net list) |
+
+### GNSS AT commands — VERIFIED
+
+Confirmed in the **`A76XX_Series_AT_Command_Manual_V1.09.pdf`**
+(Waveshare states *"The AT commands for A7600 and A7670 are compatible"*),
+in the **`A76XX_Series_GNSS_Application_Note_V1.03.pdf`**, and on the
+product's own **Working with Windows** page:
+
+| Command | Purpose | Verified in |
+|---|---|---|
+| `AT+CGNSSPWR=1` | power on GNSS | AT manual, GNSS App Note §5.1, Windows page, V2 example |
+| `AT+CGPSINFO` | get GPS fix (lat/N/long/E/date/time/alt/speed/course) | AT manual, GNSS App Note §5.2, Windows page |
+| `AT+CGNSSINFO` | get multi-constellation fix (mode, GPS/GLONASS/BDS SVs, lat/long, DOP) | AT manual, GNSS App Note §5.3 |
+| `AT+CGNSSPORTSWITCH=<a>,<b>` | route NMEA to USB/UART | AT manual, GNSS App Note §5.3 |
+| `AT+CGNSSTST=1` | enable GNSS/NMEA output | AT manual, Windows page, V2 example |
+| `AT+CGPSCOLD` / `AT+CGPSHOT` / `AT+CGPSWARM` | cold/hot/warm start | GNSS App Note §5.1 |
+
+Sources:
+- AT manual: <https://files.waveshare.com/wiki/A7670E-Cat-1-GNSS-HAT/A76XX_Series_AT_Command_Manual_V1.09.pdf>
+- GNSS App Note: <https://files.waveshare.com/wiki/A7670E-Cat-1-GNSS-HAT/A76XX_Series_GNSS_Application_Note_V1.03.pdf>
+- Windows page: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Windows>
+
+> **Design choice.** To keep the AT channel clean, this diagnostic powers GNSS
+> on with `AT+CGNSSPWR=1` and reads the fix with `AT+CGPSINFO`
+> (`AT+CGNSSINFO` as a bonus). It does **not** enable raw NMEA streaming
+> (`AT+CGNSSTST` / `AT+CGNSSPORTSWITCH`), which would interleave NMEA with AT
+> responses and corrupt parsing.
+
+---
+
+## 6. Other verified (not used by this diagnostic)
+
+| Item | Value | Source |
+|---|---|---|
+| RGB LED | WS2812B on **GPIO38** | Arduino page; V1 `RGB.ino` (`Adafruit_NeoPixel strip(1, 38, ...)`) |
+| Battery gauge | **MAX17048** @ `0x36`; V1 `Wire.begin(3, 2)`, V2 `Wire.begin(15, 16)` | Arduino page; V1 `bat.ino`; V2 GNSS example |
+| TF card (SDMMC) | CLK `5`, CMD `4`, DATA `6`, CD `46` (per Arduino page) | Arduino page |
+| Camera pins | V1/V2 differ (see Arduino page table) | Arduino page |
+| Flash | 16 MB (V1 `W25Q128JVSIQ`, V2 `PY25Q128HA`) | V1/V2 schematic |
+
+---
+
+## 7. Unverified / missing information
+
+The following are **not** verified and are therefore **not used/enabled**:
+
+1. **Software modem-power GPIO** — sources disagree (`GPIO33` vs `GPIO22` vs
+   `GPIO21`). Power control is left to the "4G" DIP switch. See §3.2.
+2. **Board revision of the physical unit** — cannot be detected in software;
+   must be read from the "V2.0" silkscreen on the back. Not needed for this
+   diagnostic (UART pins are identical on V1 and V2).
+3. **Exact A7670E firmware build** — `AT+CGMR` output is only known after
+   running on real hardware. `AT+CGNSSINFO` in particular may be unsupported on
+   some builds; the firmware tolerates that (it is optional).
+4. **`AT+SIMCOMATI`** — used by Waveshare examples but **not found** in the
+   A76XX AT manual; not used by this firmware.
+5. **Hardware testing** — no physical board was available. Everything here is
+   static verification + a **successful compile**; on-device behaviour was
+   never observed. See §8.
+6. **16 MB flash vs. the "N8 / 8 MB" profile printed by the build** — the
+   partition layout and the actual use of the full 16 MB are not yet confirmed.
+   See §8.1.
+
+---
+
+## 8. Build verification status
+
+**Status: COMPILES — `[SUCCESS]`. Hardware test: NOT PERFORMED.**
+
+PlatformIO was installed on the development machine and the project was built
+for the single environment in [`platformio.ini`](../platformio.ini):
+
+- PlatformIO Core: `6.2.0`
+- `pio` is **not** on `PATH`, so the extension-provided Core was used:
+  ```
+  "%USERPROFILE%\.platformio\penv\Scripts\platformio.exe" run -e esp32-s3-a7670e-4g
+  ```
+- Platform: Espressif 32 `7.1.3`; framework
+  `framework-arduinoespressif32 @ 4.20017.260907+sha.dcc1105b`
+- Result (tail of the build output):
+  ```
+  RAM:   [=         ]   5.6% (used 18480 bytes from 327680 bytes)
+  Flash: [=         ]   8.2% (used 272913 bytes from 3342336 bytes)
+  Building .pio\build\esp32-s3-a7670e-4g\firmware.bin
+  ========================= [SUCCESS] Took 71.58 seconds =========================
+  ```
+- Artifacts: `.pio/build/esp32-s3-a7670e-4g/firmware.elf`, `firmware.bin`
+
+One compile error was found and fixed before this successful build: a missing
+closing parenthesis in `printEnvironment()` in `src/main.cpp`
+(`Serial.println(F("  Scope      : diagnostics only (no tracking / HTTP / relay).");`
+→ `... relay)."));`). **No pin, baud, timeout, AT command or diagnostic-scope
+change was made**, and the firmware was **not uploaded** to a device.
+
+**Not verified on hardware.** No physical board was available, so no
+"works on device" claim is made. Use
+[`device-test-checklist.md`](device-test-checklist.md) on real hardware.
+
+### 8.1 Open item — 16 MB flash setting vs. the 8 MB profile in the build log
+
+[`platformio.ini`](../platformio.ini) sets `board_build.flash_size = 16MB`
+(the part fitted on both revisions is 16 MB, see §6), but the successful build
+still reports the **base board manifest** profile:
+
+```
+PLATFORM: Espressif 32 (7.1.3) > Espressif ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)
+HARDWARE: ESP32S3 240MHz, 320KB RAM, 8MB Flash
+...
+Flash: [=         ]   8.2% (used 272913 bytes from 3342336 bytes)
+```
+
+Interpretation: `board_build.flash_size` writes the flash size into the image /
+`esptool` parameters, but the **board manifest** (`esp32-s3-devkitc-1`, profile
+"N8" / 8 MB QD) and the **default partition table** still define the reported
+profile and the `app` partition size (`3342336` bytes ≈ 3.19 MB). The extra
+flash is therefore not laid out yet.
+
+**Status: CHECK PENDING ON HARDWARE.** To be resolved later (for example with an
+explicit partition table and/or `board_upload.flash_size`) and confirmed on a
+real device — does the image actually use the full 16 MB? **Deliberately left
+unchanged in this release: no hardware setting was modified.**
+
+---
+
+## 9. Official source index
+
+**Documentation pages**
+- Overview: <https://docs.waveshare.com/ESP32-S3-A7670E-4G>
+- Working with Windows: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Windows>
+- Working with Arduino: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Arduino>
+- Working with ESP-IDF: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/ESP-IDF>
+- Portable WiFi firmware: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Firmware>
+- Resources & documents: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Resources-And-Documents>
+- FAQ: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/FAQ>
+- Technical support: <https://docs.waveshare.com/ESP32-S3-A7670E-4G/Technical-Support>
+- Product page: <https://www.waveshare.com/product/esp32-s3-a7670e-4g.htm>
+
+**Hardware / schematic**
+- Schematic (V1): <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/ESP32-S3-A-SIM7670X-4G.pdf>
+- Schematic (V2): <https://files.waveshare.com/wiki/ESP32-S3-A-SIM7670X-4G-HAT/ESP32-S3-A-SIM7670X-4G-V2.pdf>
+- 3D model: <https://files.waveshare.com/wiki/ESP32-S3-A-SIM7670X-4G-HAT/3D/esp32-s3-a-sim7670x-4g-pcba.zip>
+
+**Example code**
+- Example V1: <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/ESP32-S3-A-SIM7670X_4G.zip>
+- Example V2: <https://files.waveshare.com/wiki/ESP32-S3-A-SIM7670X-4G-HAT/Demo/ESP32-S3-A-SIM7670X-4G-V2.zip>
+- Hard-serial examples (call/SMS/GPS): <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/code/Hard-serial-esp32-7670.zip>
+- Network check sketch: <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/code/X7670_Network.ino>
+
+**Manuals / datasheets**
+- A76XX Series AT Command Manual V1.09: <https://files.waveshare.com/wiki/A7670E-Cat-1-GNSS-HAT/A76XX_Series_AT_Command_Manual_V1.09.pdf>
+- A76XX Series GNSS Application Note V1.03: <https://files.waveshare.com/wiki/A7670E-Cat-1-GNSS-HAT/A76XX_Series_GNSS_Application_Note_V1.03.pdf>
+- A7672X/A7670X Hardware Design V1.03: <https://files.waveshare.com/wiki/A7670E-Cat-1-GNSS-HAT/A7672X_A7670X_Series_Hardware_Design_V1.03.pdf>
+- ESP32-S3 datasheet: <https://documentation.espressif.com/esp32-s3_datasheet_en.pdf>
+- Assembly guide: <https://files.waveshare.com/wiki/ESP32-S3-A7670E-4G/manual/ESP32-7670-%E7%BB%84%E8%A3%85.pdf>

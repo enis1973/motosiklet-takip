@@ -1,95 +1,292 @@
 #include "at_client.h"
 
-AtClient::AtClient(HardwareSerial& serial, int rxPin, int txPin, uint32_t baud)
-    : _serial(serial), _rxPin(rxPin), _txPin(txPin), _baud(baud) {}
+#include <cstring>
+
+// ---------------------------------------------------------------------------
+// Implementation notes (see the rules in at_client.h):
+//
+//  * `waitForSilence()` is the "late response" guard. It is used both to clear
+//    stale input and to prove the line is idle BEFORE a command is sent. If it
+//    cannot prove that, the exchange is refused with Status::BusyLine instead
+//    of risking that a previous command's delayed answer is counted as this
+//    command's success.
+//  * Every read loop carries its own deadline check so that a modem which
+//    streams data continuously (available() never returns 0) still terminates.
+//  * Line length and total response length are capped; an overflow aborts the
+//    exchange with a descriptive error and the partial data is discarded.
+//  * The exchange ends at the FIRST terminal result.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kPollDelayMs = 1;
+constexpr uint32_t kInterAttemptDelayMs = 100;
+
+// Whitespace trim (replaces Arduino's String::trim, keeps this file Arduino-free).
+std::string trim(const std::string& s) {
+  size_t begin = 0;
+  size_t end = s.size();
+  while (begin < end && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\r' ||
+                         s[begin] == '\n')) {
+    ++begin;
+  }
+  while (end > begin &&
+         (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' ||
+          s[end - 1] == '\n')) {
+    --end;
+  }
+  return s.substr(begin, end - begin);
+}
+
+// Terminal error lines recognized by the A76XX family.
+bool isErrorLine(const std::string& line) {
+  return line.compare(0, 5, "ERROR") == 0 ||
+         line.compare(0, 10, "+CME ERROR") == 0 ||
+         line.compare(0, 10, "+CMS ERROR") == 0;
+}
+
+}  // namespace
+
+const char* at::statusText(at::Status status) {
+  switch (status) {
+    case at::Status::Ok:
+      return "ok";
+    case at::Status::ModemError:
+      return "modem error";
+    case at::Status::Timeout:
+      return "timeout";
+    case at::Status::LineOverflow:
+      return "response line too long";
+    case at::Status::ResponseOverflow:
+      return "response too large";
+    case at::Status::BusyLine:
+      return "line not quiet";
+    case at::Status::InvalidArgument:
+      return "invalid argument";
+  }
+  return "unknown";
+}
+
+AtClient::AtClient(at::ByteStream& stream,
+                   at::NowFn now,
+                   at::DelayFn delayFn,
+                   const at::Limits& limits)
+    : _stream(stream), _now(now), _delay(delayFn), _limits(limits) {}
 
 void AtClient::begin() {
-  _serial.begin(_baud, SERIAL_8N1, _rxPin, _txPin);
-  delay(50);
-  clearRx();
+  _stream.begin();
+  _delay(50);
+  // Bounded flush of whatever the modem emitted before we started. The result
+  // is intentionally ignored here: the per-command guard is what matters.
+  (void)waitForSilence();
 }
 
-void AtClient::clearRx() {
-  while (_serial.available()) {
-    (void)_serial.read();
+bool AtClient::waitForSilence() {
+  if (_limits.silenceMaxWaitMs == 0) {
+    return false;  // no way to prove silence -> caller must treat it as failure
   }
+
+  const uint32_t start = _now();
+  uint32_t lastData = start;
+
+  while ((uint32_t)(_now() - start) < _limits.silenceMaxWaitMs) {
+    bool gotData = false;
+    while (_stream.available() > 0) {
+      // Bounded even while bytes keep arriving: without this the discard loop
+      // itself could spin forever on a permanently busy line.
+      if ((uint32_t)(_now() - start) >= _limits.silenceMaxWaitMs) {
+        break;
+      }
+      (void)_stream.read();
+      gotData = true;
+      lastData = _now();
+    }
+
+    if (!gotData && (uint32_t)(_now() - lastData) >= _limits.silenceMs) {
+      return true;
+    }
+    _delay(kPollDelayMs);
+  }
+  return false;
 }
 
-bool AtClient::sendOnce(const char* command, String& response, uint32_t timeoutMs) {
-  clearRx();
-  response = "";
-  String line;
-  line.reserve(128);
+bool AtClient::sendOnce(const char* command, std::string& response, uint32_t timeoutMs) {
+  response.clear();
 
-  _serial.print(command);
-  _serial.print("\r\n");
+  // --- Phase 1: prove the line is quiet ------------------------------------
+  if (!waitForSilence()) {
+    _lastStatus = at::Status::BusyLine;
+    _lastError = "input line never went quiet within " +
+                 std::to_string(_limits.silenceMaxWaitMs) +
+                 " ms; a late/unsolicited response may still be pending, so this "
+                 "command was not trusted";
+    return false;
+  }
 
+  // --- Phase 2: transmit ---------------------------------------------------
+  _stream.write(command, std::strlen(command));
+  _stream.write("\r\n", 2);
+
+  // --- Phase 3: bounded read ----------------------------------------------
+  const uint32_t start = _now();
+  std::string line;
+  line.reserve(_limits.maxLineBytes);
+
+  at::Status overflowStatus = at::Status::Ok;
+  bool terminal = false;
   bool gotOk = false;
   bool gotError = false;
+  bool overflowed = false;
 
-  const unsigned long start = millis();
-  while ((millis() - start) < timeoutMs) {
-    while (_serial.available()) {
-      const char c = (char)_serial.read();
+  while (!terminal) {
+    if ((uint32_t)(_now() - start) >= timeoutMs) {
+      break;  // absolute deadline
+    }
+
+    bool progressed = false;
+    while (_stream.available() > 0) {
+      // Deadline re-check INSIDE the drain loop: continuous data must not be
+      // able to extend the exchange past `timeoutMs`.
+      if ((uint32_t)(_now() - start) >= timeoutMs) {
+        break;
+      }
+
+      const int raw = _stream.read();
+      if (raw < 0) {
+        break;
+      }
+      progressed = true;
+      const char c = static_cast<char>(raw);
+
       if (c == '\n') {
-        line.trim();
-        if (line.length() > 0) {
-          if (line == "OK") {
-            gotOk = true;
-          } else if (line.startsWith("ERROR") || line.startsWith("+CME ERROR") ||
-                     line.startsWith("+CMS ERROR")) {
-            gotError = true;
-            response += line;
-            response += '\n';
-          } else {
-            response += line;
-            response += '\n';
-          }
+        const std::string complete = trim(line);
+        line.clear();
+        if (complete.empty()) {
+          continue;  // ignore blank/keep-alive lines
         }
-        line = "";
+        if (complete == "OK") {
+          gotOk = true;
+          terminal = true;  // first terminal result wins
+          break;
+        }
+        if (isErrorLine(complete)) {
+          gotError = true;
+          terminal = true;
+        }
+        response += complete;
+        response += '\n';
+        if (response.size() > _limits.maxResponseBytes) {
+          overflowed = true;
+          overflowStatus = at::Status::ResponseOverflow;
+          terminal = true;
+          break;
+        }
       } else if (c != '\r') {
+        if (line.size() >= _limits.maxLineBytes) {
+          // Cap reached before the line terminator: discard and fail loudly.
+          overflowed = true;
+          overflowStatus = at::Status::LineOverflow;
+          terminal = true;
+          break;
+        }
         line += c;
       }
     }
-    if (gotOk || gotError) {
+
+    if (terminal || overflowed) {
       break;
     }
-    delay(1);
+    if (!progressed) {
+      _delay(kPollDelayMs);
+    }
   }
 
-  if (!gotOk && !gotError) {
-    _lastError = String(F("timeout after ")) + timeoutMs + F(" ms");
-  } else if (gotError) {
-    _lastError = F("modem returned ERROR");
-  } else {
-    _lastError = "";
+  if (gotOk) {
+    _lastStatus = at::Status::Ok;
+    _lastError.clear();
+    return true;
   }
-  return gotOk;
+
+  if (gotError) {
+    _lastStatus = at::Status::ModemError;
+    _lastError = "modem returned a terminal ERROR line";
+    return false;
+  }
+
+  if (overflowed) {
+    // A truncated answer must never look like success.
+    response.clear();
+    _lastStatus = overflowStatus;
+    if (overflowStatus == at::Status::LineOverflow) {
+      _lastError = "response line exceeded " + std::to_string(_limits.maxLineBytes) +
+                   " bytes; partial response discarded (NOT treated as success)";
+    } else {
+      _lastError = "response exceeded " + std::to_string(_limits.maxResponseBytes) +
+                   " bytes; truncated response discarded (NOT treated as success)";
+    }
+    return false;
+  }
+
+  _lastStatus = at::Status::Timeout;
+  _lastError = "timeout after " + std::to_string(timeoutMs) + " ms";
+  return false;
 }
 
 bool AtClient::send(const char* command,
-                    String& response,
+                    std::string& response,
                     uint32_t timeoutMs,
                     uint8_t retries) {
-  String resp;
-  for (uint8_t attempt = 0; attempt <= retries; ++attempt) {
+  if (command == nullptr || command[0] == '\0') {
+    response.clear();
+    _lastStatus = at::Status::InvalidArgument;
+    _lastError = "empty AT command";
+    return false;
+  }
+
+  // Clamp and use a counter wider than uint8_t. Looping `uint8_t attempt <=
+  // retries` wraps to 0 when retries == 255 and would retry forever.
+  uint16_t additional = retries;
+  if (additional > _limits.retryCap) {
+    additional = _limits.retryCap;
+  }
+  const uint16_t attempts = static_cast<uint16_t>(additional + 1);
+
+  std::string resp;
+  for (uint16_t attempt = 0; attempt < attempts; ++attempt) {
     if (sendOnce(command, resp, timeoutMs)) {
       response = resp;
       return true;
     }
-    delay(100);
+
+    // Non-recoverable: retrying cannot help and would only re-open the door to
+    // attributing stale data to a new command.
+    if (_lastStatus == at::Status::BusyLine ||
+        _lastStatus == at::Status::LineOverflow ||
+        _lastStatus == at::Status::ResponseOverflow ||
+        _lastStatus == at::Status::InvalidArgument) {
+      response = resp;
+      return false;
+    }
+
+    if (static_cast<uint16_t>(attempt + 1) < attempts) {
+      _delay(kInterAttemptDelayMs);
+    }
   }
+
   response = resp;
   return false;
 }
 
 bool AtClient::sendExpectContains(const char* command,
                                   const char* token,
-                                  String& response,
+                                  std::string& response,
                                   uint32_t timeoutMs,
                                   uint8_t retries) {
   if (!send(command, response, timeoutMs, retries)) {
     return false;
   }
-  return response.indexOf(token) >= 0;
+  if (token == nullptr || token[0] == '\0') {
+    return true;
+  }
+  return response.find(token) != std::string::npos;
 }

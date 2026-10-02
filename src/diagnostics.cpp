@@ -1,173 +1,107 @@
 #include "diagnostics.h"
 
+#include <Arduino.h>
+
+#include <string>
+
 #include "config.h"
 #include "logger.h"
+#include "parsers.h"
 
 namespace diag {
+namespace {
+
+using parsers::GnssResult;
+using parsers::Registration;
+using parsers::Signal;
 
 // ===========================================================================
-// Small parsing helpers
+// Output helpers
+//
+// EVERY raw modem line passes through redact() before it is printed, so an
+// IMEI-like digit run can never leak through ANY log path (ATI, AT+COPS?,
+// error dumps, ...), not just through the dedicated IMEI section.
 // ===========================================================================
 
-// Print every non-empty line of a response, prefixed for readability.
-static void printLines(const String& response, const char* indent = "    ") {
-  int start = 0;
-  const int len = (int)response.length();
+std::string redact(const std::string& text) {
+  return parsers::redactLongDigitRuns(text);
+}
+
+void printLines(const std::string& response, const char* indent = "    ") {
+  size_t start = 0;
+  const size_t len = response.size();
   while (start < len) {
-    int end = response.indexOf('\n', start);
-    if (end < 0) {
+    size_t end = response.find('\n', start);
+    if (end == std::string::npos) {
       end = len;
     }
-    String line = response.substring(start, end);
-    line.trim();
-    if (line.length() > 0) {
+    const std::string line = parsers::trim(response.substr(start, end - start));
+    if (!line.empty()) {
       Serial.print(indent);
-      Serial.println(line);
+      Serial.println(redact(line).c_str());
     }
     start = end + 1;
   }
 }
 
-// Return the first line that contains `token` (trimmed), or "" when absent.
-static String lineWithToken(const String& response, const char* token) {
-  const int idx = response.indexOf(token);
-  if (idx < 0) {
-    return String();
-  }
-  int end = response.indexOf('\n', idx);
-  if (end < 0) {
-    end = response.length();
-  }
-  String line = response.substring(idx, end);
-  line.trim();
-  return line;
+// Print "  <prefix> (status): <error>" using the machine-readable status.
+void printFailure(const char* indent, const AtClient& at) {
+  Serial.print(indent);
+  Serial.print(F("("));
+  Serial.print(at::statusText(at.lastStatus()));
+  Serial.print(F("): "));
+  Serial.println(redact(at.lastError()).c_str());
 }
 
-// Return the first purely numeric line within [minLen, maxLen] digits, or "".
-static String firstNumericLine(const String& response, size_t minLen, size_t maxLen) {
-  int start = 0;
-  const int len = (int)response.length();
-  while (start < len) {
-    int end = response.indexOf('\n', start);
-    if (end < 0) {
-      end = len;
+bool equalsIgnoreCaseAscii(const std::string& a, const char* b) {
+  size_t i = 0;
+  for (; i < a.size() && b[i] != '\0'; ++i) {
+    char ca = a[i];
+    char cb = b[i];
+    if (ca >= 'a' && ca <= 'z') {
+      ca = static_cast<char>(ca - 'a' + 'A');
     }
-    String line = response.substring(start, end);
-    line.trim();
-    if (line.length() >= minLen && line.length() <= maxLen) {
-      bool allDigits = true;
-      for (size_t i = 0; i < line.length(); ++i) {
-        if (!isDigit((unsigned char)line[i])) {
-          allDigits = false;
-          break;
-        }
-      }
-      if (allDigits) {
-        return line;
-      }
+    if (cb >= 'a' && cb <= 'z') {
+      cb = static_cast<char>(cb - 'a' + 'A');
     }
-    start = end + 1;
+    if (ca != cb) {
+      return false;
+    }
   }
-  return String();
-}
-
-// Decode the <stat> field of AT+CREG? / AT+CGREG? / AT+CEREG?.
-static String regStatText(const String& value) {
-  const int v = value.toInt();
-  switch (v) {
-    case 0: return String(F("not registered, not searching"));
-    case 1: return String(F("registered (home network)"));
-    case 2: return String(F("searching for operator"));
-    case 3: return String(F("registration denied"));
-    case 4: return String(F("unknown"));
-    case 5: return String(F("registered (roaming)"));
-    default: return String(F("unexpected value ")) + value;
-  }
-}
-
-// Decode the +CSQ answer into a human friendly signal report.
-static void reportSignal(const String& response) {
-  const String line = lineWithToken(response, "+CSQ:");
-  if (line.length() == 0) {
-    logger::note("No +CSQ answer received.");
-    return;
-  }
-  String payload = line.substring(line.indexOf(':') + 1);
-  payload.trim();
-
-  int comma = payload.indexOf(',');
-  String rssiStr = (comma >= 0) ? payload.substring(0, comma) : payload;
-  rssiStr.trim();
-
-  Serial.print(F("  Raw  : "));
-  Serial.println(payload);
-
-  if (rssiStr == "99") {
-    logger::note("RSSI unknown (99): the modem is not attached yet.");
-    return;
-  }
-  const int rssi = rssiStr.toInt();
-  const int dBm = -113 + 2 * rssi;
-  Serial.print(F("  RSSI : "));
-  Serial.print(rssi);
-  Serial.print(F("/31  (~"));
-  Serial.print(dBm);
-  Serial.println(F(" dBm)"));
-}
-
-// Query and decode one registration-command.
-static void reportRegistration(AtClient& at,
-                               const char* command,
-                               const char* token,
-                               const char* label) {
-  String response;
-  Serial.print(F("  > "));
-  Serial.print(command);
-  Serial.print(F("  ("));
-  Serial.print(label);
-  Serial.println(F(")"));
-  if (!at.send(command, response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
-    Serial.print(F("    no OK/answer: "));
-    Serial.println(at.lastError());
-    return;
-  }
-  const String line = lineWithToken(response, token);
-  if (line.length() == 0) {
-    logger::note("Command answered but did not report a registration status.");
-    return;
-  }
-  String payload = line.substring(line.indexOf(':') + 1);
-  payload.trim();
-  int comma = payload.indexOf(',');
-  String stat = (comma >= 0) ? payload.substring(comma + 1) : payload;
-  stat.trim();
-  Serial.print(F("    "));
-  Serial.print(stat);
-  Serial.print(F("  ->  "));
-  Serial.println(regStatText(stat));
+  return i == a.size() && b[i] == '\0';
 }
 
 // ===========================================================================
 // 1) Modem AT link
 // ===========================================================================
-static bool runAtHandshake(AtClient& at) {
+bool runAtHandshake(AtClient& at) {
   logger::section("1) Modem AT communication");
-  String response;
+  std::string response;
   for (uint8_t attempt = 1; attempt <= appcfg::MODEM_WAKEUP_TRIES; ++attempt) {
     Serial.print(F("  Attempt "));
     Serial.print(attempt);
     Serial.print('/');
     Serial.print(appcfg::MODEM_WAKEUP_TRIES);
     Serial.println(F(": sending \"AT\" ..."));
+
     if (at.send("AT", response, appcfg::AT_TIMEOUT_SHORT_MS, 0)) {
       Serial.println(F("  Modem replied with OK."));
       // Turn command echo off for clean parsing (fixed, hard-coded init command;
       // this is not a user console).
-      String echo;
+      std::string echo;
       at.send("ATE0", echo, appcfg::AT_TIMEOUT_SHORT_MS, 1);
       return true;
     }
-    delay(appcfg::MODEM_WAKEUP_DELAY_MS);
+
+    Serial.print(F("  no OK "));
+    printFailure("", at);
+    if (at.lastStatus() == at::Status::BusyLine) {
+      logger::note("The AT line never went quiet; a delayed/unsolicited response is");
+      logger::note("still pending, so no answer can be trusted right now.");
+    }
+    if (attempt < appcfg::MODEM_WAKEUP_TRIES) {
+      delay(appcfg::MODEM_WAKEUP_DELAY_MS);
+    }
   }
 
   Serial.println(F("  No AT reply from the modem."));
@@ -180,7 +114,7 @@ static bool runAtHandshake(AtClient& at) {
 // ===========================================================================
 // 2) Modem / firmware information
 // ===========================================================================
-static bool runModemInfo(AtClient& at) {
+bool runModemInfo(AtClient& at) {
   logger::section("2) Modem / firmware information");
 
   struct Item {
@@ -196,47 +130,61 @@ static bool runModemInfo(AtClient& at) {
 
   bool anyOk = false;
   for (const Item& item : items) {
-    String response;
+    std::string response;
     Serial.print(F("  > "));
     Serial.print(item.command);
     Serial.print(F("  ("));
     Serial.print(item.label);
     Serial.println(F(")"));
+
     if (at.send(item.command, response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
-      printLines(response);
+      printLines(response);  // redacted
       anyOk = true;
     } else {
-      Serial.print(F("    failed: "));
-      Serial.println(at.lastError());
+      Serial.print(F("    failed "));
+      printFailure("", at);
+      if (!response.empty()) {
+        printLines(response);
+      }
     }
   }
+
   if (!anyOk) {
     logger::note("No modem identity could be read (ATI/CGMI/CGMM/CGMR).");
+  } else {
+    logger::note("These raw replies are redacted: IMEI-like digit runs are masked here too.");
   }
   return anyOk;
 }
 
 // ===========================================================================
-// 3) IMEI (read-only, AT+CGSN only)
+// 3) IMEI (read-only, AT+CGSN only -- no write command is ever issued)
 // ===========================================================================
-static bool runImei(AtClient& at) {
+bool runImei(AtClient& at) {
   logger::section("3) IMEI (read-only, AT+CGSN)");
-  String response;
+  std::string response;
+
   if (!at.send("AT+CGSN", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
-    Serial.print(F("  Failed: "));
-    Serial.println(at.lastError());
+    Serial.print(F("  Failed "));
+    printFailure("", at);
+    // Deliberately NO printLines() here: a failed AT+CGSN response can contain
+    // a partial/complete IMEI, and there is no safe default log path for it.
+    logger::note("Raw AT+CGSN output is suppressed (it may contain an IMEI).");
     return false;
   }
 
-  const String imei = firstNumericLine(response, 14, 16);
-  if (imei.length() == 0) {
-    logger::note("No IMEI value found in the response:");
-    printLines(response);
+  std::string imei;
+  if (!parsers::extractImei(response, imei)) {
+    // Also suppressed on parse failure -- same privacy reason.
+    logger::note("No valid IMEI in the AT+CGSN response.");
+    logger::note("Expected the documented format: exactly 15 digits on one line.");
+    logger::note("Raw response suppressed for privacy (it may hold a partial IMEI).");
     return false;
   }
 
   Serial.print(F("  IMEI: "));
-  Serial.println(appcfg::REVEAL_IMEI_IN_LOG ? imei : logger::maskIdent(imei));
+  Serial.println(appcfg::REVEAL_IMEI_IN_LOG ? imei.c_str()
+                                            : parsers::maskIdentifier(imei).c_str());
   if (!appcfg::REVEAL_IMEI_IN_LOG) {
     logger::note("IMEI masked on purpose (set appcfg::REVEAL_IMEI_IN_LOG only for a local session).");
   }
@@ -247,47 +195,50 @@ static bool runImei(AtClient& at) {
 // ===========================================================================
 // 4) SIM status
 // ===========================================================================
-static void runSim(AtClient& at, Report& report) {
+void runSim(AtClient& at, Report& report) {
   logger::section("4) SIM status (AT+CPIN?)");
-  String response;
+  std::string response;
+
   if (!at.send("AT+CPIN?", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
-    if (response.indexOf("+CME ERROR: 10") >= 0) {
+    if (response.find("+CME ERROR: 10") != std::string::npos) {
       logger::note("CME ERROR 10: SIM not inserted.");
-    } else if (response.indexOf("+CME ERROR: 13") >= 0) {
+    } else if (response.find("+CME ERROR: 13") != std::string::npos) {
       logger::note("CME ERROR 13: SIM failure.");
-    } else if (response.length() > 0) {
+    } else if (!response.empty()) {
       logger::note("Modem answered with an error:");
       printLines(response);
     } else {
-      Serial.print(F("  No answer: "));
-      Serial.println(at.lastError());
+      Serial.print(F("  No answer "));
+      printFailure("", at);
     }
     report.sim_ok = false;
     return;
   }
 
-  const String line = lineWithToken(response, "+CPIN:");
-  if (line.length() == 0) {
+  std::string line;
+  if (!parsers::findLine(response, "+CPIN:", line)) {
     logger::note("No +CPIN: line in the answer:");
     printLines(response);
     report.sim_ok = false;
     return;
   }
 
-  String state = line.substring(line.indexOf(':') + 1);
-  state.trim();
-  Serial.print(F("  State: "));
-  Serial.println(state);
+  const size_t colon = line.find(':');
+  const std::string state =
+      (colon == std::string::npos) ? std::string() : parsers::trim(line.substr(colon + 1));
 
-  if (state.equalsIgnoreCase("READY")) {
+  Serial.print(F("  State: "));
+  Serial.println(state.c_str());
+
+  if (equalsIgnoreCaseAscii(state, "READY")) {
     report.sim_ok = true;
     logger::note("SIM ready, no PIN lock.");
-  } else if (state.indexOf("SIM PIN") >= 0) {
+  } else if (state.find("SIM PIN") != std::string::npos) {
     report.sim_pin_required = true;
     report.sim_ok = false;
     logger::note("SIM PIN is required. The firmware will NOT try any PIN (by design).");
     logger::note("Unlock the SIM on a phone/PC first, or remove the PIN with the carrier.");
-  } else if (state.indexOf("SIM PUK") >= 0) {
+  } else if (state.find("SIM PUK") != std::string::npos) {
     report.sim_ok = false;
     logger::note("SIM is blocked (PUK required). Unblock it on a phone first.");
   } else {
@@ -299,100 +250,273 @@ static void runSim(AtClient& at, Report& report) {
 // ===========================================================================
 // 5) Network registration and signal
 // ===========================================================================
-static bool runNetwork(AtClient& at) {
+
+// Query one registration command and parse its answer FIELD BY FIELD.
+// A successful query that reports no/!numeric status stays "UNKNOWN".
+Registration queryRegistration(AtClient& at,
+                               const char* command,
+                               const char* token,
+                               const char* label) {
+  Registration reg;
+  std::string response;
+
+  Serial.print(F("  > "));
+  Serial.print(command);
+  Serial.print(F("  ("));
+  Serial.print(label);
+  Serial.println(F(")"));
+
+  if (!at.send(command, response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
+    Serial.print(F("    query failed "));
+    printFailure("", at);
+    if (!response.empty()) {
+      printLines(response);
+    }
+    // Query failure is NOT "not registered": the status is simply unknown.
+    return reg;
+  }
+
+  if (!parsers::parseRegistration(response, token, reg) || !reg.present) {
+    logger::note("Query OK but no registration status line was reported -> UNKNOWN.");
+    return reg;
+  }
+
+  if (!reg.parsed) {
+    Serial.print(F("    could not parse the status ("));
+    Serial.print(reg.detail.c_str());
+    Serial.println(F(") -> registration UNKNOWN."));
+    return reg;
+  }
+
+  Serial.print(F("    stat="));
+  Serial.print(reg.stat);
+  Serial.print(F("  ->  "));
+  Serial.println(parsers::regStateText(reg.state));
+
+  if (reg.ci >= 0) {
+    Serial.print(F("    tac="));
+    Serial.print(reg.tac);
+    Serial.print(F("  ci="));
+    Serial.println(reg.ci);
+  }
+  return reg;
+}
+
+void reportSignal(const Signal& signal) {
+  if (!signal.present) {
+    logger::note("No +CSQ: line in the answer -> signal level UNKNOWN.");
+    return;
+  }
+  if (!signal.parsed) {
+    logger::note("+CSQ: line present but the RSSI field was not numeric -> signal UNKNOWN.");
+    return;
+  }
+  if (signal.unknown) {
+    // Requirement: CSQ 99 is "signal unknown", NOT "not attached".
+    logger::note("RSSI 99 -> signal level UNKNOWN.");
+    logger::note("On its own this says nothing about network attachment;");
+    logger::note("the registration result above is the authoritative answer.");
+    return;
+  }
+  Serial.print(F("    RSSI: "));
+  Serial.print(signal.rssi);
+  Serial.print(F("/31  (~"));
+  Serial.print(signal.dbm);
+  Serial.println(F(" dBm)"));
+}
+
+void runNetwork(AtClient& at, Report& report) {
   logger::section("5) Network registration and signal");
 
-  reportRegistration(at, "AT+CREG?", "+CREG:", "circuit-switched registration");
-  reportRegistration(at, "AT+CGREG?", "+CGREG:", "packet-switched registration");
-  reportRegistration(at, "AT+CEREG?", "+CEREG:", "EPS registration");
+  report.creg = queryRegistration(at, "AT+CREG?", "+CREG:", "circuit-switched (CS)");
+  report.cgreg = queryRegistration(at, "AT+CGREG?", "+CGREG:", "packet-switched (PS)");
+  report.cereg = queryRegistration(at, "AT+CEREG?", "+CEREG:", "EPS");
 
-  String response;
+  report.reg_queried = report.any_registration_parsed();
+  if (!report.reg_queried) {
+    logger::note("None of CREG/CGREG/CEREG produced a numeric status -> registration UNKNOWN.");
+  } else if (!report.any_registered()) {
+    logger::note("Registration was queried successfully but the modem is NOT registered.");
+    logger::note("Query success and registration success are different things.");
+  }
+
+  // --- Operator -----------------------------------------------------------
+  std::string response;
   Serial.println(F("  > AT+COPS?  (operator)"));
   if (at.send("AT+COPS?", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
-    printLines(response);
+    std::string line;
+    if (parsers::findLine(response, "+COPS:", line)) {
+      const size_t colon = line.find(':');
+      report.cops = (colon == std::string::npos)
+                        ? std::string()
+                        : parsers::trim(line.substr(colon + 1));
+      report.cops_queried = true;
+      Serial.print(F("    operator: "));
+      Serial.println(redact(report.cops).c_str());
+    } else {
+      logger::note("Query OK but no +COPS: line was reported -> operator UNKNOWN.");
+    }
   } else {
-    Serial.print(F("    failed: "));
-    Serial.println(at.lastError());
+    Serial.print(F("    query failed "));
+    printFailure("", at);
   }
 
+  // --- Signal -------------------------------------------------------------
   Serial.println(F("  > AT+CSQ  (signal quality)"));
   if (at.send("AT+CSQ", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
-    reportSignal(response);
+    report.signal_queried = parsers::parseCsq(response, report.signal);
+    reportSignal(report.signal);
   } else {
-    Serial.print(F("    failed: "));
-    Serial.println(at.lastError());
+    Serial.print(F("    query failed "));
+    printFailure("", at);
   }
-  return true;
 }
 
 // ===========================================================================
 // 6) GNSS (integrated in the A7670E, AT controlled)
 // ===========================================================================
-static void runGnss(AtClient& at, Report& report) {
+void runGnss(AtClient& at, Report& report) {
   logger::section("6) GNSS (integrated in the A7670E, controlled over AT)");
 
-  String response;
+  std::string response;
   Serial.println(F("  > AT+CGNSSPWR=1  (power on GNSS)"));
+
   if (!at.send("AT+CGNSSPWR=1", response, appcfg::AT_TIMEOUT_POWER_MS, 1)) {
-    Serial.print(F("    not accepted: "));
-    Serial.println(at.lastError());
-    printLines(response);
-    logger::note("AT+CGNSSPWR was not accepted by this module/firmware.");
-    logger::note("Reference: A76XX Series GNSS Application Note V1.03, section 5.");
-    report.gnss_supported = false;
+    // ERROR / UNCERTAIN. Explicitly NOT "GNSS is unsupported".
+    report.gnss_power = Tri::Unknown;
+    Serial.print(F("    command did not return OK "));
+    printFailure("", at);
+    if (!response.empty()) {
+      printLines(response);
+    }
+    logger::note("This is an ERROR/UNCERTAIN result -- it does NOT prove that GNSS");
+    logger::note("is unsupported. Possibilities: the command is not implemented in");
+    logger::note("this firmware build, OR the module was busy/not ready.");
+    logger::note("GNSS support and fix status therefore stay UNKNOWN.");
     return;
   }
-  report.gnss_supported = true;
+
+  report.gnss_power = Tri::Yes;
   printLines(response);  // typically "+CGNSSPWR: READY!"
 
   Serial.println(F("  GNSS powered on. Polling for a fix (first outdoor fix can take ~1 minute)."));
   logger::note("Raw NMEA streaming is intentionally NOT enabled, so the AT channel stays clean.");
+
+  bool sawWellFormedNoFix = false;
+  bool sawMalformed = false;
+  bool sawMissingLine = false;
+  bool sawQueryFailure = false;
+  std::string malformedReason;
 
   for (uint8_t attempt = 1; attempt <= appcfg::GNSS_FIX_ATTEMPTS; ++attempt) {
     Serial.print(F("  Fix attempt "));
     Serial.print(attempt);
     Serial.print('/');
     Serial.print(appcfg::GNSS_FIX_ATTEMPTS);
+    Serial.print(F("  "));
 
-    if (at.send("AT+CGPSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
-      const String line = lineWithToken(response, "+CGPSINFO:");
-      String payload = (line.length() > 0) ? line.substring(line.indexOf(':') + 1) : String();
-      payload.trim();
+    if (!at.send("AT+CGPSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+      sawQueryFailure = true;
+      Serial.print(F("-> query failed "));
+      printFailure("", at);
+    } else {
+      parsers::GnssFix fix;
+      const GnssResult result = parsers::parseCgpsInfo(response, fix);
 
-      bool hasFix = false;
-      for (size_t i = 0; i < payload.length(); ++i) {
-        if (isDigit((unsigned char)payload[i])) {
-          hasFix = true;
+      switch (result) {
+        case GnssResult::Ok:
+          report.gnss_fix = Tri::Yes;
+          report.gnss_fix_reason.clear();
+          Serial.println(F("-> FIX (validated)"));
+          Serial.print(F("    lat "));
+          Serial.print(fix.latitude, 6);
+          Serial.print(F("   lon "));
+          Serial.println(fix.longitude, 6);
+          Serial.print(F("    "));
+          Serial.print(fix.ns);
+          Serial.print(F(" / "));
+          Serial.print(fix.ew);
+          Serial.print(F("   alt "));
+          Serial.print(fix.altitude, 1);
+          Serial.print(F(" m   speed "));
+          Serial.print(fix.speedKmh, 1);
+          Serial.print(F(" km/h   course "));
+          Serial.print(fix.courseDeg, 1);
+          Serial.println(F(" deg"));
           break;
-        }
+
+        case GnssResult::NoFix:
+          sawWellFormedNoFix = true;
+          Serial.println(F("-> no fix yet (well-formed, all fields empty)"));
+          break;
+
+        case GnssResult::Malformed:
+          sawMalformed = true;
+          if (malformedReason.empty()) {
+            malformedReason = fix.reason;
+          }
+          Serial.print(F("-> MALFORMED data, not a fix ("));
+          Serial.print(fix.reason.c_str());
+          Serial.println(F(")"));
+          printLines(response);
+          break;
+
+        case GnssResult::Missing:
+          sawMissingLine = true;
+          Serial.println(F("-> no +CGPSINFO line in the answer"));
+          printLines(response);
+          break;
       }
 
-      if (hasFix) {
-        Serial.println(F("  -> FIX"));
-        Serial.print(F("    +CGPSINFO:"));
-        Serial.println(payload);
-        report.gnss_fix = true;
+      if (report.gnss_fix == Tri::Yes) {
         break;
       }
-      Serial.println(F("  -> no fix yet"));
-    } else {
-      Serial.print(F("  -> query failed ("));
-      Serial.print(at.lastError());
-      Serial.println(F(")"));
     }
-    delay(appcfg::GNSS_FIX_INTERVAL_MS);
-  }
 
-  // Optional multi-constellation report (ignored when unsupported).
-  if (at.send("AT+CGNSSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
-    const String line = lineWithToken(response, "+CGNSSINFO:");
-    if (line.length() > 0) {
-      Serial.print(F("  +CGNSSINFO:"));
-      Serial.println(line.substring(line.indexOf(':') + 1));
+    if (attempt < appcfg::GNSS_FIX_ATTEMPTS) {
+      delay(appcfg::GNSS_FIX_INTERVAL_MS);
     }
   }
 
-  if (!report.gnss_fix) {
+  // Optional multi-constellation report (informational only; never a fix).
+  if (report.gnss_fix != Tri::Yes &&
+      at.send("AT+CGNSSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    std::string line;
+    if (parsers::findLine(response, "+CGNSSINFO:", line)) {
+      const size_t colon = line.find(':');
+      Serial.print(F("  +CGNSSINFO: "));
+      Serial.println((colon == std::string::npos)
+                         ? std::string().c_str()
+                         : redact(parsers::trim(line.substr(colon + 1))).c_str());
+    }
+  }
+
+  if (report.gnss_fix == Tri::Yes) {
+    return;
+  }
+
+  // Derive the honest non-fix outcome from what we actually observed.
+  if (sawMalformed) {
+    report.gnss_fix = Tri::No;
+    report.gnss_fix_reason = "malformed +CGPSINFO data: " + malformedReason;
+    logger::note("Rejected malformed GNSS data -- it is NOT reported as a fix.");
+  } else if (sawWellFormedNoFix) {
+    report.gnss_fix = Tri::No;
+    report.gnss_fix_reason = "no fix within the bounded wait";
+  } else if (sawMissingLine) {
+    report.gnss_fix = Tri::Unknown;
+    report.gnss_fix_reason = "+CGPSINFO answers carried no fix line; support uncertain";
+    logger::note("The +CGPSINFO answer had no fix line: support is UNCERTAIN,");
+    logger::note("which is reported separately from an actual error.");
+  } else if (sawQueryFailure) {
+    report.gnss_fix = Tri::Unknown;
+    report.gnss_fix_reason = "CGPSINFO queries did not return OK";
+  } else {
+    report.gnss_fix = Tri::Unknown;
+    report.gnss_fix_reason = "no usable +CGPSINFO answer";
+  }
+
+  if (report.gnss_fix == Tri::No) {
     logger::note("No fix during the bounded wait. Common causes:");
     logger::note("- GNSS antenna not connected to the IPEX1 GNSS connector.");
     logger::note("- Indoors: GNSS needs an open-sky view (try a balcony / outdoors).");
@@ -403,34 +527,115 @@ static void runGnss(AtClient& at, Report& report) {
 // ===========================================================================
 // Summary
 // ===========================================================================
-static void summaryLine(const char* name, bool ok, const char* reason) {
-  if (ok) {
-    Serial.print(F("  [PASS] "));
-  } else {
-    Serial.print(F("  [FAIL] "));
+void summaryLine(const char* name, Outcome outcome, const std::string& reason) {
+  switch (outcome) {
+    case Outcome::Pass:
+      Serial.print(F("  [PASS]    "));
+      break;
+    case Outcome::Fail:
+      Serial.print(F("  [FAIL]    "));
+      break;
+    case Outcome::Skip:
+      Serial.print(F("  [SKIP]    "));
+      break;
+    case Outcome::Unknown:
+      Serial.print(F("  [UNKNOWN] "));
+      break;
   }
   Serial.print(name);
-  if (!ok && reason != nullptr && reason[0] != '\0') {
+  if (outcome != Outcome::Pass && !reason.empty()) {
     Serial.print(F(" -- "));
-    Serial.print(reason);
+    Serial.print(reason.c_str());
   }
   Serial.println();
 }
 
+Outcome outcomeFromTri(Tri value) {
+  switch (value) {
+    case Tri::Yes:
+      return Outcome::Pass;
+    case Tri::No:
+      return Outcome::Fail;
+    case Tri::Unknown:
+      return Outcome::Unknown;
+  }
+  return Outcome::Unknown;
+}
+
+std::string registrationSummary(const Report& report) {
+  std::string out;
+  const Registration* items[] = {&report.creg, &report.cgreg, &report.cereg};
+  const char* names[] = {"CS", "PS", "EPS"};
+  for (int i = 0; i < 3; ++i) {
+    const Registration& reg = *items[i];
+    if (!reg.present) {
+      continue;
+    }
+    if (!out.empty()) {
+      out += "; ";
+    }
+    out += names[i];
+    out += "=";
+    out += reg.parsed ? parsers::regStateText(reg.state) : "status not parsed";
+  }
+  if (out.empty()) {
+    out = "no registration status reported";
+  }
+  return out;
+}
+
+}  // namespace
+
 void printSummary(const Report& report) {
   logger::section("Summary");
-  summaryLine("Modem AT communication", report.at_ok,
+  summaryLine("Modem AT communication", report.at_ok ? Outcome::Pass : Outcome::Fail,
               "no reply to AT; check the 4G DIP switch / power / wiring");
-  summaryLine("Modem & firmware info", report.modem_info_ok,
+  summaryLine("Modem & firmware info", report.modem_info_ok ? Outcome::Pass : Outcome::Fail,
               "ATI / CGMI / CGMM / CGMR not answered");
-  summaryLine("IMEI read (AT+CGSN)", report.imei_ok, "no IMEI returned");
-  summaryLine("SIM ready", report.sim_ok,
+  summaryLine("IMEI read (AT+CGSN)", report.imei_ok ? Outcome::Pass : Outcome::Fail,
+              "no valid 15-digit IMEI returned");
+  summaryLine("SIM ready", report.sim_ok ? Outcome::Pass : Outcome::Fail,
               report.sim_pin_required ? "SIM PIN required (not attempted on purpose)"
                                       : "SIM not ready");
-  summaryLine("GNSS supported", report.gnss_supported, "AT+CGNSSPWR not accepted");
-  summaryLine("GNSS fix", report.gnss_fix, "no fix within the bounded wait");
+
+  // Registration: the real status, kept apart from "the query worked".
+  if (!report.any_registration_parsed() && !report.any_registered()) {
+    summaryLine("Network registration", Outcome::Skip,
+                "not queried / no numeric status reported");
+  } else if (report.any_registered()) {
+    summaryLine("Network registration", Outcome::Pass, registrationSummary(report));
+  } else {
+    summaryLine("Network registration", Outcome::Fail, registrationSummary(report));
+  }
+
+  if (!report.cops_queried || report.cops.empty()) {
+    summaryLine("Operator (AT+COPS?)", Outcome::Skip, "not queried / not reported");
+  } else {
+    summaryLine("Operator (AT+COPS?)", Outcome::Pass, "operator: " + redact(report.cops));
+  }
+
+  if (!report.signal_queried) {
+    summaryLine("Signal (AT+CSQ)", Outcome::Skip, "not queried / no +CSQ answer");
+  } else if (report.signal.known()) {
+    summaryLine("Signal (AT+CSQ)", Outcome::Pass,
+                "RSSI " + std::to_string(report.signal.rssi) + "/31  (~" +
+                    std::to_string(report.signal.dbm) + " dBm)");
+  } else if (report.signal.unknown) {
+    summaryLine("Signal (AT+CSQ)", Outcome::Unknown,
+                "RSSI 99: signal unknown (this is not a registration statement)");
+  } else {
+    summaryLine("Signal (AT+CSQ)", Outcome::Unknown,
+                "CSQ answered but the RSSI field was not numeric");
+  }
+
+  summaryLine("GNSS power (AT+CGNSSPWR=1)", outcomeFromTri(report.gnss_power),
+              "command errored -> support UNKNOWN (not 'unsupported')");
+  summaryLine("GNSS fix (AT+CGPSINFO)", outcomeFromTri(report.gnss_fix),
+              report.gnss_fix_reason.empty() ? "no validated fix" : report.gnss_fix_reason);
 
   Serial.println();
+  logger::note("Legend: [PASS] verified, [FAIL] verified failure, [SKIP] not measured,");
+  logger::note("        [UNKNOWN] measured but inconclusive.");
   logger::note("Reminder: this firmware is diagnostics only.");
   logger::note("Not implemented on purpose: IMEI writing, HTTP/Traccar upload,");
   logger::note("relay control, engine cut-off and any free-form AT console.");
@@ -453,7 +658,7 @@ void runAll(AtClient& at, Report& report) {
   report.modem_info_ok = runModemInfo(at);
   report.imei_ok = runImei(at);
   runSim(at, report);
-  runNetwork(at);
+  runNetwork(at, report);
   runGnss(at, report);
 }
 

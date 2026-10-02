@@ -1,0 +1,153 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Pure, hardware-free parsing of AT responses.
+//
+// Nothing in here depends on Arduino, so every rule below is exercised by the
+// host tests in test/ (see `pio test -e native`). The rules encode the review
+// findings:
+//   * IMEI: only an exact 15-digit value (or the documented bare-line format)
+//     is accepted, and IMEI-like digit runs are redacted from every log path.
+//   * Registration: parsed FIELD BY FIELD with numeric validation; a query
+//     that answered does not imply that the modem is registered.
+//   * CSQ: 99 means "signal unknown" -- not "not attached".
+//   * GNSS: +CGPSINFO fields are parsed and range-checked; empty, missing or
+//     malformed data never yields a FIX.
+// ---------------------------------------------------------------------------
+
+namespace parsers {
+
+// ---------------------------------------------------------------------------
+// Generic response helpers
+// ---------------------------------------------------------------------------
+
+// Copy the first line containing `token` (trimmed) into `outLine`.
+// Returns false when the token is absent.
+bool findLine(const std::string& response, const char* token, std::string& outLine);
+
+// Split `payload` on `sep`, keeping empty fields (field count is preserved).
+std::vector<std::string> splitFields(const std::string& payload, char sep);
+
+// Trim ASCII whitespace from both ends.
+std::string trim(const std::string& s);
+
+// ---------------------------------------------------------------------------
+// IMEI
+// ---------------------------------------------------------------------------
+
+// True when `s` consists of exactly 15 ASCII digits.
+bool isImeiDigits(const std::string& s);
+
+// Extract the IMEI from an AT+CGSN response. Accepts the documented bare
+// 15-digit line and (as a tolerated variant) the same value behind a
+// "+CGSN:" token. Never returns a partial/short value.
+bool extractImei(const std::string& response, std::string& outImei);
+
+// Mask an identifier: keep the first 4 and the last 2 digits, '*' in between.
+// Fewer than 7 digits collapses to "****".
+std::string maskIdentifier(const std::string& value);
+
+// Replace IMEI/IMEISV-like digit runs (14..17 digits) with a masked form.
+// Applied to every raw modem line before it is printed.
+std::string redactLongDigitRuns(const std::string& text);
+
+// ---------------------------------------------------------------------------
+// Network registration (AT+CREG? / AT+CGREG? / AT+CEREG?)
+// ---------------------------------------------------------------------------
+
+enum class RegState {
+  NotPresent = -1,
+  NotRegisteredNotSearching = 0,
+  RegisteredHome = 1,
+  Searching = 2,
+  Denied = 3,
+  UnknownValue = 4,
+  RegisteredRoaming = 5,
+};
+
+struct Registration {
+  bool present = false;  // the token line was found in the response
+  bool parsed = false;   // the <stat> field was numeric and in range
+  int n = -1;            // unsolicited-result flag (<n>), -1 when absent
+  int stat = -1;         // <stat>, -1 when absent/invalid
+  int tac = -1;          // EPS only, -1 when absent
+  int ci = -1;           // EPS only, -1 when absent
+  RegState state = RegState::NotPresent;
+  std::string detail;
+
+  // A real registration success (home or roaming) -- NOT merely a query success.
+  bool registered() const {
+    return parsed && (stat == 1 || stat == 5);
+  }
+};
+
+// Parse the `<token>` line of a registration response, field by field, with
+// numeric validation of `<n>` and `<stat>`.
+//
+// Returns false only when the token line is absent (the caller must then report
+// UNKNOWN -- "not registered" is a different statement). When the line is
+// present but unusable, `present` is true and `parsed` is false.
+// Surrounding double quotes are stripped from sub-fields, because the EPS
+// answer quotes its TAC/CI values (for example `"1234"`).
+bool parseRegistration(const std::string& response,
+                       const char* token,
+                       Registration& out);
+
+const char* regStateText(RegState state);
+
+// ---------------------------------------------------------------------------
+// Signal quality (AT+CSQ)
+// ---------------------------------------------------------------------------
+
+struct Signal {
+  bool present = false;   // a "+CSQ:" line was found
+  bool parsed = false;    // the RSSI field was numeric
+  int rssi = -1;          // 0..31, or 99 = unknown
+  int ber = -1;           // 0..7, or 99 = unknown
+  bool unknown = false;   // rssi == 99 -> "signal unknown"
+  int dbm = 0;            // valid only when parsed && !unknown
+
+  bool known() const { return parsed && !unknown && rssi >= 0 && rssi <= 31; }
+};
+
+bool parseCsq(const std::string& response, Signal& out);
+
+// ---------------------------------------------------------------------------
+// GNSS (AT+CGPSINFO)
+// ---------------------------------------------------------------------------
+//
+// Documented payload:
+//   +CGPSINFO: <lat>,<N/S>,<long>,<E/W>,<date>,<utc>,<alt>,<speed>,<course>
+// No-fix payload: "+CGPSINFO: ,,,,,,,," (all fields empty).
+// ---------------------------------------------------------------------------
+
+enum class GnssResult {
+  Ok,        // valid fix with range-checked coordinates
+  NoFix,     // well-formed but empty payload -> no fix yet
+  Malformed, // non-empty payload that fails field/range validation
+  Missing,   // no "+CGPSINFO:" line at all
+};
+
+struct GnssFix {
+  bool valid = false;
+  double latitude = 0.0;
+  double longitude = 0.0;
+  char ns = 0;
+  char ew = 0;
+  std::string utcDate;
+  std::string utcTime;
+  double altitude = 0.0;
+  double speedKmh = 0.0;
+  double courseDeg = 0.0;
+  std::string reason;  // populated when the result is not Ok
+};
+
+GnssResult parseCgpsInfo(const std::string& response, GnssFix& out);
+
+const char* gnssResultText(GnssResult result);
+
+}  // namespace parsers

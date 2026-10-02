@@ -12,6 +12,9 @@
 //
 // RULE: do NOT add "guessed" pins here. If a value cannot be verified for
 // this board, leave it disabled and record it as unverified in the docs.
+//
+// NOTE (this revision): the pins, baud rate and flash settings below are
+// UNCHANGED. Only the AT robustness limits and their documentation were added.
 // ---------------------------------------------------------------------------
 
 namespace appcfg {
@@ -39,14 +42,50 @@ constexpr uint8_t  AT_MAX_RETRIES        = 3;      // per command (bounded)
 constexpr uint8_t  MODEM_WAKEUP_TRIES    = 5;      // "AT" handshake attempts
 constexpr uint32_t MODEM_WAKEUP_DELAY_MS = 1000;
 
+// --- AT framing / robustness limits ----------------------------------------
+// These bound the AT client when the modem misbehaves (a stuck line, an
+// endlessly streaming answer, a very long line). They change NO pin, baud or
+// flash setting.
+//   * AT_LINE_MAX_BYTES      : a single response line is capped; exceeding it
+//                              aborts the exchange with an explicit error (a
+//                              partial answer is never treated as success).
+//   * AT_RESPONSE_MAX_BYTES  : the whole collected answer is capped likewise.
+//   * AT_LINE_SILENCE_MS     : a command is only sent after the line has been
+//                              quiet for this long, so a delayed answer from a
+//                              previous command cannot be mis-read as this
+//                              command's result.
+//   * AT_LINE_SILENCE_MAX_MS : if silence cannot be reached within this time,
+//                              the exchange STOPS with a BusyLine error.
+//   * AT_RETRY_CAP           : absolute cap on extra attempts per command
+//                              (also prevents any retry-counter overflow).
+constexpr size_t   AT_LINE_MAX_BYTES      = 256;
+constexpr size_t   AT_RESPONSE_MAX_BYTES  = 1024;
+constexpr uint32_t AT_LINE_SILENCE_MS     = 300;
+constexpr uint32_t AT_LINE_SILENCE_MAX_MS = 3000;
+constexpr uint8_t  AT_RETRY_CAP           = 8;
+
 // --- GNSS ------------------------------------------------------------------
 // The A7670E has an integrated GNSS engine and is controlled through AT
 // commands on the SAME UART used for everything else. Fix data is read with
 // AT+CGPSINFO (+ optional AT+CGNSSINFO) so the AT channel stays clean; raw
 // NMEA streaming (AT+CGNSSTST / AT+CGNSSPORTSWITCH) is intentionally NOT
 // enabled by this diagnostic release.
+//
+// BOUNDED WORST CASE -- the documented wait is NOT just
+// GNSS_FIX_ATTEMPTS x GNSS_FIX_INTERVAL_MS, because every poll is itself an AT
+// command with its own timeout and retry. Full arithmetic is in
+// docs/hardware-verification.md, section 5.1:
+//
+//   power-on  : AT_TIMEOUT_POWER_MS x (1 + 1 retry)      = 30 s
+//   per poll  : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)      = 10 s
+//               + GNSS_FIX_INTERVAL_MS                   =  6 s
+//   8 polls   : 8 x (10 s + 6 s)                         = 128 s
+//   optional AT+CGNSSINFO poll                           = 10 s
+//   silence guards (AT_LINE_SILENCE_MAX_MS, worst case)  =  ~6 s
+//   ------------------------------------------------------------
+//   total                                                ~ 174 s  (~3 min)
 constexpr uint8_t  GNSS_FIX_ATTEMPTS    = 8;      // bounded polling attempts
-constexpr uint32_t GNSS_FIX_INTERVAL_MS = 6000;   // 8 x 6 s = 48 s max wait
+constexpr uint32_t GNSS_FIX_INTERVAL_MS = 6000;   // pause between polls
 
 // --- Modem power control (DELIBERATELY NOT ENABLED) ------------------------
 // In hardware the modem is switched with the "4G" DIP switch on the back of
@@ -67,6 +106,8 @@ constexpr int MODEM_POWER_ACTIVE_LEVEL = HIGH;
 // --- Privacy ----------------------------------------------------------------
 // The IMEI is masked in the serial log by default (first 4 + last 2 digits).
 // Only switch this on for a private, local debug session.
+// Note: even with masking on-by-default, IMEI-like digit runs are redacted
+// from EVERY raw modem line before it is printed.
 constexpr bool REVEAL_IMEI_IN_LOG = false;
 
 }  // namespace appcfg

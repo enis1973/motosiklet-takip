@@ -2,6 +2,10 @@
 
 #include <Arduino.h>
 
+#include <string>
+
+#include "parsers.h"
+
 // ---------------------------------------------------------------------------
 // Small helpers for readable, human-friendly serial output.
 // Follows the project rule: the IMEI is masked in the default log.
@@ -36,29 +40,10 @@ inline void note(const char* text) {
 }
 
 // Mask an identifier such as an IMEI: keep the first 4 and the last 2 digits
-// and replace everything in between with '*'. Non-digit characters are dropped.
+// and replace everything in between with '*'. Thin Arduino wrapper around the
+// single, host-tested implementation in parsers.h.
 inline String maskIdent(const String& s) {
-  String digits;
-  digits.reserve(s.length());
-  for (size_t i = 0; i < s.length(); ++i) {
-    const char c = s[i];
-    if (c >= '0' && c <= '9') {
-      digits += c;
-    }
-  }
-  if (digits.length() <= 6) {
-    return String(F("****"));
-  }
-  String out;
-  out.reserve(digits.length());
-  for (size_t i = 0; i < digits.length(); ++i) {
-    if (i < 4 || i >= digits.length() - 2) {
-      out += digits[i];
-    } else {
-      out += '*';
-    }
-  }
-  return out;
+  return String(parsers::maskIdentifier(std::string(s.c_str())).c_str());
 }
 
 }  // namespace logger

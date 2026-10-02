@@ -171,6 +171,34 @@ Sources:
 > (`AT+CGNSSTST` / `AT+CGNSSPORTSWITCH`), which would interleave NMEA with AT
 > responses and corrupt parsing.
 
+### 5.1 GNSS bounded wait time
+
+`GNSS_FIX_ATTEMPTS x GNSS_FIX_INTERVAL_MS` alone (8 x 6 s = 48 s) is **not** the
+real bound: every poll is itself an AT command with its own timeout and retry,
+and each command first has to acquire a quiet line. The honest worst case is:
+
+| Stage | Arithmetic | Bound |
+|---|---|---|
+| `AT+CGNSSPWR=1` power-on | `AT_TIMEOUT_POWER_MS` (15 s) x (1 + 1 retry) | 30 s |
+| one `AT+CGPSINFO` poll (query) | `AT_TIMEOUT_CMD_MS` (5 s) x (1 + 1 retry) | 10 s |
+| the pause between polls | `GNSS_FIX_INTERVAL_MS` | 6 s |
+| 8 polls | 8 x (10 s + 6 s) | 128 s |
+| optional `AT+CGNSSINFO` | `AT_TIMEOUT_CMD_MS` x (1 + 1 retry) | 10 s |
+| quiet-line guards | `AT_LINE_SILENCE_MAX_MS` (3 s) x worst case | ~6 s |
+| **total** | | **~174 s ≈ 3 minutes** |
+
+Notes:
+
+* A poll stops early the moment a validated fix is parsed, so the **typical**
+  case is far shorter (usually one or two polls once the sky view is good).
+* If the line cannot be silenced at all, the client stops immediately with a
+  `BusyLine` error instead of waiting out the full budget.
+* Empty (`+CGPSINFO: ,,,,,,,,`), incomplete or corrupt fields are **not** a fix
+  and never produce a `[PASS]`.
+* A rejected/errored `AT+CGNSSPWR=1` is reported as **`[UNKNOWN]`**, explicitly
+  *not* as "GNSS unsupported": the command may simply be unsupported by that
+  firmware build, or the module may have been busy.
+
 ---
 
 ## 6. Other verified (not used by this diagnostic)
@@ -212,24 +240,28 @@ The following are **not** verified and are therefore **not used/enabled**:
 
 **Status: COMPILES — `[SUCCESS]`. Hardware test: NOT PERFORMED.**
 
-PlatformIO was installed on the development machine and the project was built
-for the single environment in [`platformio.ini`](../platformio.ini):
+`pio` is **not** on `PATH`, so the extension-provided PlatformIO Core is used
+and the project is built for the device environment in
+[`platformio.ini`](../platformio.ini):
 
-- PlatformIO Core: `6.2.0`
-- `pio` is **not** on `PATH`, so the extension-provided Core was used:
+- Command and result (tail of the build output, this revision):
   ```
   "%USERPROFILE%\.platformio\penv\Scripts\platformio.exe" run -e esp32-s3-a7670e-4g
+
+  PLATFORM: Espressif 32 (7.1.3) > Espressif ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)
+  HARDWARE: ESP32S3 240MHz, 320KB RAM, 8MB Flash
+  ...
+  RAM:   [=         ]   5.7% (used 18544 bytes from 327680 bytes)
+  Flash: [=         ]   9.1% (used 304885 bytes from 3342336 bytes)
+  Building .pio\build\esp32-s3-a7670e-4g\firmware.bin
+  ========================= [SUCCESS] Took 65.48 seconds =========================
   ```
 - Platform: Espressif 32 `7.1.3`; framework
   `framework-arduinoespressif32 @ 4.20017.260907+sha.dcc1105b`
-- Result (tail of the build output):
-  ```
-  RAM:   [=         ]   5.6% (used 18480 bytes from 327680 bytes)
-  Flash: [=         ]   8.2% (used 272913 bytes from 3342336 bytes)
-  Building .pio\build\esp32-s3-a7670e-4g\firmware.bin
-  ========================= [SUCCESS] Took 71.58 seconds =========================
-  ```
 - Artifacts: `.pio/build/esp32-s3-a7670e-4g/firmware.elf`, `firmware.bin`
+
+Everything above is a **compile only**. No board was attached during this
+revision, nothing was flashed and no device behaviour was observed.
 
 One compile error was found and fixed before this successful build: a missing
 closing parenthesis in `printEnvironment()` in `src/main.cpp`
@@ -264,6 +296,53 @@ flash is therefore not laid out yet.
 explicit partition table and/or `board_upload.flash_size`) and confirmed on a
 real device — does the image actually use the full 16 MB? **Deliberately left
 unchanged in this release: no hardware setting was modified.**
+
+---
+
+### 8.2 Hardware-free host tests
+
+A second PlatformIO environment, `[env:native]`, compiles **only** the two
+Arduino-free translation units (`src/at_client.cpp` and `src/parsers.cpp`)
+against a scripted in-memory byte stream and a simulated clock, and runs the
+Unity suites in `test/`. No board, no modem and no serial port is involved, so
+these results are reproducible on a plain PC.
+
+- Host toolchain: PlatformIO package `platformio/toolchain-gccmingw32`
+  (`toolchain-gccmingw32@1.50100.0`) — the machine has no compiler on `PATH`,
+  so that package's `bin` directory is prepended to `PATH` for the run only.
+- Harness: `platformio/toolchain-*` is untouched for the device build; the
+  device environment and its flash settings are **not** affected by `[env:native]`.
+- Command:
+  ```
+  set "PATH=%USERPROFILE%\.platformio\packages\toolchain-gccmingw32\bin;%PATH%"
+  "%USERPROFILE%\.platformio\penv\Scripts\platformio.exe" test -e native
+  ```
+- Result:
+  ```
+  Environment    Test            Status    Duration
+  -------------  --------------  --------  ------------
+  native         test_at_client  PASSED    00:00:04.217
+  native         test_parsers    PASSED    00:00:03.904
+  ================= 54 test cases: 54 succeeded in 00:00:08.121 =================
+  ```
+
+Coverage of the review findings:
+
+| Review finding | Covering test(s) |
+|---|---|
+| A permanently streaming line must still time out | `test_timeout_is_enforced_while_data_streams_continuously` |
+| Over-long line / response is an error, never a success | `test_over_long_line_is_an_error_and_not_success`, `test_over_long_response_is_an_error_and_not_success` |
+| The exchange ends at the first terminal result | `test_terminal_result_is_not_extended_by_trailing_data`, `test_terminal_error_is_reported_as_modem_error` |
+| `uint8_t` retry overflow cannot loop forever | `test_retry_count_255_cannot_loop_forever`, `test_retry_count_is_bounded_by_the_cap` |
+| Late/stale response is never credited to a new command | `test_stale_answer_is_drained_before_the_new_command`, `test_late_ok_is_not_counted_as_the_new_command_success` |
+| If silence cannot be proven, stop with an error | `test_busy_line_stops_with_error_and_sends_nothing`, `test_busy_line_does_not_retry`, `test_begin_is_bounded_even_on_a_noisy_line` |
+| GNSS valid / invalid / empty / missing data | 13 `test_gnss_*` tests |
+| Registration parsed field by field, numerically | 9 `test_registration_*` tests |
+| `CSQ 99` = signal unknown | `test_csq_99_means_unknown_not_disconnected` |
+| IMEI: exactly 15 digits, masking, redaction | `test_imei_*`, `test_mask_*`, `test_redaction_*` |
+
+> These are **host** tests of the parsing and robustness rules. They do **not**
+> prove that the board works; that still requires the checklist below.
 
 ---
 

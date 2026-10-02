@@ -10,7 +10,7 @@
 //   * reports SIM status (and clearly flags a required PIN without trying it)
 //   * reports network registration and signal level
 //   * powers on GNSS (if supported) and reports fix/location status
-//   * prints a clear Pass/Fail summary with error explanations
+//   * prints a clear Pass/Fail/Skip/Unknown summary with error explanations
 //
 // What this sketch deliberately does NOT do:
 //   * write/clone the IMEI (AT+SIMEI is never used)
@@ -24,20 +24,40 @@
 
 #include <Arduino.h>
 
+#include "arduino_at_stream.h"
 #include "at_client.h"
 #include "config.h"
 #include "diagnostics.h"
 #include "logger.h"
 
 // UART1 is dedicated to the A7670E modem (GPIO17 / GPIO18 - see config.h).
+// Pins/baud are unchanged by this revision.
 static HardwareSerial ModemSerial(1);
-static AtClient atModem(ModemSerial,
-                        appcfg::MODEM_UART_RX_PIN,
-                        appcfg::MODEM_UART_TX_PIN,
-                        appcfg::MODEM_UART_BAUD);
+
+static ArduinoUartStream modemStream(ModemSerial,
+                                     appcfg::MODEM_UART_RX_PIN,
+                                     appcfg::MODEM_UART_TX_PIN,
+                                     appcfg::MODEM_UART_BAUD);
+
+// The AT client is clock-injected so the exact same logic can be exercised by
+// the hardware-free host tests (test/test_at_client).
+static uint32_t nowMs() { return static_cast<uint32_t>(millis()); }
+static void delayMs(uint32_t ms) { delay(ms); }
+
+static at::Limits makeLimits() {
+  at::Limits limits;
+  limits.maxLineBytes = appcfg::AT_LINE_MAX_BYTES;
+  limits.maxResponseBytes = appcfg::AT_RESPONSE_MAX_BYTES;
+  limits.silenceMs = appcfg::AT_LINE_SILENCE_MS;
+  limits.silenceMaxWaitMs = appcfg::AT_LINE_SILENCE_MAX_MS;
+  limits.retryCap = appcfg::AT_RETRY_CAP;
+  return limits;
+}
+
+static AtClient atModem(modemStream, nowMs, delayMs, makeLimits());
 
 static void printEnvironment() {
-  logger::banner("MOTORCYCLE TRACKER - MODEM DIAGNOSTICS (first release)");
+  logger::banner("MOTORCYCLE TRACKER - MODEM DIAGNOSTICS (diagnostics-only release)");
 
   logger::section("Build / chip information");
   Serial.print(F("  Chip       : "));
@@ -65,6 +85,8 @@ static void printEnvironment() {
   Serial.println(F(" 8N1"));
   Serial.println(F("  Modem power: not driven in software (use the \"4G\" DIP switch)."));
   Serial.println(F("  Scope      : diagnostics only (no tracking / HTTP / relay)."));
+  Serial.println(F("  Scope note : PASS/FAIL/SKIP/UNKNOWN -- an unanswered check is"));
+  Serial.println(F("               reported as SKIP or UNKNOWN, never as a false PASS."));
 }
 
 void setup() {

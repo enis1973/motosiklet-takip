@@ -171,6 +171,24 @@ Sources:
 > (`AT+CGNSSTST` / `AT+CGNSSPORTSWITCH`), which would interleave NMEA with AT
 > responses and corrupt parsing.
 
+### GNSS field units — VERIFIED
+
+The `AT+CGPSINFO` payload carries three optional measurements whose units were
+confirmed in the official SIMCom documents (A76XX Series GNSS Application Note
+V1.03, §5.2, p.16-17; A76XX Series AT Command Manual V1.09, §24.2.11 / §24.2.12):
+
+| Field | Documented meaning | Unit |
+|---|---|---|
+| `<alt>` | MSL altitude | **metres** (may be negative) |
+| `<speed>` | Speed Over Ground | **knots** — converted to km/h as `km/h = knots × 1.852` |
+| `<course>` | Course Over Ground | degrees (**no numeric range is published**) |
+
+> **Implementation note.** `parsers::parseCgpsInfo` converts the documented
+> knots to km/h and keeps a separate validity flag per optional field, so an
+> absent or broken measurement is reported as *unknown* instead of a fabricated
+> 0 (a genuine 0 is still shown as 0). Because the manual publishes no numeric
+> range for `<course>`, no arbitrary range is enforced — only finiteness.
+
 ### 5.1 GNSS bounded wait time
 
 `GNSS_FIX_ATTEMPTS x GNSS_FIX_INTERVAL_MS` alone (8 x 6 s = 48 s) is **not** the

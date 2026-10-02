@@ -46,6 +46,13 @@ static void test_gnss_valid_fix_is_accepted_and_converted() {
   TEST_ASSERT_TRUE(nearlyEqual(fix.latitude, 40.9210433, 0.0005));
   TEST_ASSERT_TRUE(nearlyEqual(fix.longitude, 29.3311217, 0.0005));
   TEST_ASSERT_TRUE(nearlyEqual(fix.altitude, 64.3, 0.01));
+  // The fixture carries alt 64.3 m, speed 0.0 knots and course 0.0 deg: all
+  // three fields are PRESENT and valid. A real zero stays a valid zero (it is
+  // not "unknown"), and the speed unit is knots -> km/h.
+  TEST_ASSERT_TRUE(fix.altitudeValid);
+  TEST_ASSERT_TRUE(fix.speedValid);
+  TEST_ASSERT_TRUE(fix.courseValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.speedKmh, 0.0, 1e-12));
 }
 
 static void test_gnss_south_west_signs_are_applied() {
@@ -162,6 +169,274 @@ static void test_gnss_latitude_missing_while_others_present_is_malformed() {
 }
 
 // ===========================================================================
+// GNSS -- digit-count / overflow safety (regression)
+//
+// The whole part must be EXACTLY 4 digits (latitude) or 5 (longitude) and the
+// fraction is capped. A long digit run must be REJECTED -- never truncated,
+// wrapped around or silently read as 0.
+// ===========================================================================
+static void test_gnss_over_long_whole_part_is_malformed() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo(
+          "+CGPSINFO: 4055123456789012345678901234.0000,N,02919.8673,E\r\nOK\r\n",
+          fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_over_long_fraction_is_malformed_and_not_read_as_zero() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo(
+          "+CGPSINFO: 4055.123456789012345678901234567890,N,02919.8673,E\r\nOK\r\n",
+          fix));
+  TEST_ASSERT_FALSE(fix.valid);
+  // The result stays invalid and the coordinate is not a wrapped/partial value.
+  TEST_ASSERT_EQUAL_INT(0, (int)fix.latitude);
+  TEST_ASSERT_TRUE(fix.reason.find("fraction") != std::string::npos);
+}
+
+static void test_gnss_missing_decimal_point_is_malformed() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055,N,02919,E\r\nOK\r\n", fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_empty_fraction_after_dot_is_malformed() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.,N,02919.8673,E\r\nOK\r\n", fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_latitude_needs_exactly_four_digits_before_the_dot() {
+  parsers::GnssFix fix;
+  // 3 digits and 5 digits are both wrong for a latitude.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 555.0000,N,02919.8673,E\r\nOK\r\n", fix));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 40555.0000,N,02919.8673,E\r\nOK\r\n", fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_longitude_needs_exactly_five_digits_before_the_dot() {
+  parsers::GnssFix fix;
+  // 4 digits and 6 digits are both wrong for a longitude.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.0000,N,2919.8673,E\r\nOK\r\n", fix));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.0000,N,029199.8673,E\r\nOK\r\n", fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_degree_limits_with_zero_minutes_are_valid() {
+  parsers::GnssFix fix;
+  // Exactly 90 deg latitude and 180 deg longitude, both with zero minutes.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 9000.0000,N,18000.0000,E\r\nOK\r\n", fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.latitude, 90.0, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(fix.longitude, 180.0, 1e-9));
+}
+
+static void test_gnss_degree_limits_with_nonzero_minutes_are_malformed() {
+  parsers::GnssFix fix;
+  // 90 deg 0.0001' / 180 deg 0.0001' are out of range: at the limit the minutes
+  // must be exactly zero.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 9000.0001,N,00000.0000,E\r\nOK\r\n", fix));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 0000.0000,N,18000.0001,E\r\nOK\r\n", fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_minutes_just_below_sixty_are_valid() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4059.9999,N,02959.9999,E\r\nOK\r\n", fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_TRUE(fix.latitude < 41.0);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.latitude, 41.0, 0.001));
+  TEST_ASSERT_TRUE(fix.longitude < 30.0);
+}
+
+static void test_gnss_empty_longitude_with_latitude_present_is_malformed() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.2626,N,,E\r\nOK\r\n", fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_trailing_empty_optional_fields_are_tolerated() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.2626,N,02919.8673,E,,,,\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_TRUE(fix.valid);
+}
+
+static void test_gnss_over_long_optional_fields_are_not_trusted_or_wrapped() {
+  parsers::GnssFix fix;
+  // The position is valid, but the over-long altitude/speed and the "1e400"
+  // course must not be wrapped or turned into inf: they stay INVALID (flag
+  // false, value 0.0), never a fabricated 0 that looks measured.
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,"
+      "123456789012345678901234567890.0,99999999999999999999.9,1e400\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_FALSE(fix.altitudeValid);
+  TEST_ASSERT_FALSE(fix.speedValid);
+  TEST_ASSERT_FALSE(fix.courseValid);
+  TEST_ASSERT_EQUAL_INT(0, (int)fix.altitude);
+  TEST_ASSERT_EQUAL_INT(0, (int)fix.speedKmh);
+  TEST_ASSERT_EQUAL_INT(0, (int)fix.courseDeg);
+  TEST_ASSERT_TRUE(std::isfinite(fix.altitude));
+  TEST_ASSERT_TRUE(std::isfinite(fix.speedKmh));
+  TEST_ASSERT_TRUE(std::isfinite(fix.courseDeg));
+}
+
+// ===========================================================================
+// GNSS -- optional measurements: units and validity
+//
+// The documented <speed> unit is KNOTS (A76XX Series GNSS Application Note
+// V1.03, section 5.2), so it is converted to km/h. Each optional measurement
+// has its own validity flag: an absent/broken field is "unknown" (flag false),
+// never a fabricated 0, and a missing optional field must not reject a valid
+// position.
+// ===========================================================================
+static void test_gnss_speed_knots_are_converted_to_kmh() {
+  parsers::GnssFix fix;
+  // 10.0 knots * 1.852 = 18.52 km/h.
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,64.3,10.0,45.0\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_TRUE(fix.speedValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.speedKmh, 10.0 * parsers::kKnotsToKmh, 1e-6));
+  TEST_ASSERT_TRUE(nearlyEqual(fix.speedKmh, 18.52, 1e-6));
+  TEST_ASSERT_TRUE(fix.altitudeValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.altitude, 64.3, 0.01));
+  TEST_ASSERT_TRUE(fix.courseValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.courseDeg, 45.0, 1e-9));
+}
+
+static void test_gnss_valid_zero_speed_is_kept_as_a_real_zero() {
+  parsers::GnssFix fix;
+  // A stationary bike reports 0.0 knots: this is a real, valid measurement.
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,64.3,0.0,0.0\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.speedValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.speedKmh, 0.0, 1e-12));
+  TEST_ASSERT_TRUE(fix.courseValid);
+}
+
+static void test_gnss_missing_optional_measurements_are_unknown_not_zero() {
+  parsers::GnssFix fix;
+  // Only the position is present; the three optional fields are absent.
+  const std::string response = "+CGPSINFO: 4055.2626,N,02919.8673,E\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_FALSE(fix.altitudeValid);
+  TEST_ASSERT_FALSE(fix.speedValid);
+  TEST_ASSERT_FALSE(fix.courseValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.altitude, 0.0, 1e-12));
+  TEST_ASSERT_TRUE(nearlyEqual(fix.speedKmh, 0.0, 1e-12));
+  TEST_ASSERT_TRUE(nearlyEqual(fix.courseDeg, 0.0, 1e-12));
+}
+
+static void test_gnss_empty_optional_fields_are_unknown_not_zero() {
+  parsers::GnssFix fix;
+  const std::string response = "+CGPSINFO: 4055.2626,N,02919.8673,E,,,,\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_FALSE(fix.altitudeValid);
+  TEST_ASSERT_FALSE(fix.speedValid);
+  TEST_ASSERT_FALSE(fix.courseValid);
+}
+
+static void test_gnss_broken_optional_fields_do_not_reject_valid_position() {
+  parsers::GnssFix fix;
+  // Broken optional values (letters, exponent) must not turn a valid position
+  // into MALFORMED and must not be read as 0.
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,abc,12x,1e3\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_FALSE(fix.altitudeValid);
+  TEST_ASSERT_FALSE(fix.speedValid);
+  TEST_ASSERT_FALSE(fix.courseValid);
+}
+
+static void test_gnss_negative_speed_is_rejected_but_position_survives() {
+  parsers::GnssFix fix;
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,64.3,-5.0,45.0\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_FALSE(fix.speedValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.speedKmh, 0.0, 1e-12));
+  TEST_ASSERT_TRUE(fix.altitudeValid);  // sibling fields are unaffected
+  TEST_ASSERT_TRUE(fix.courseValid);
+}
+
+static void test_gnss_negative_altitude_is_accepted() {
+  parsers::GnssFix fix;
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,-12.5,0.0,0.0\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.altitudeValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.altitude, -12.5, 1e-9));
+}
+
+static void test_gnss_high_speed_is_finite_after_the_unit_conversion() {
+  parsers::GnssFix fix;
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,64.3,999999.9,0.0\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.speedValid);
+  TEST_ASSERT_TRUE(std::isfinite(fix.speedKmh));
+  TEST_ASSERT_TRUE(nearlyEqual(fix.speedKmh, 999999.9 * parsers::kKnotsToKmh, 1e-3));
+}
+
+static void test_gnss_course_accepts_any_finite_degrees_no_range_documented() {
+  parsers::GnssFix fix;
+  // The official manual only says "Course. Degrees." with NO numeric range, so
+  // no arbitrary range is enforced: a finite value is accepted as-is.
+  const std::string response =
+      "+CGPSINFO: 4055.2626,N,02919.8673,E,230715,120000.0,64.3,0.0,359.9\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.courseValid);
+  TEST_ASSERT_TRUE(nearlyEqual(fix.courseDeg, 359.9, 1e-9));
+}
+
+// ===========================================================================
 // Network registration
 // ===========================================================================
 static void test_registration_home_network_is_registered() {
@@ -238,6 +513,39 @@ static void test_registration_single_field_is_rejected() {
   TEST_ASSERT_FALSE(reg.registered());
 }
 
+// Over-long numeric fields must be rejected, never wrapped into a plausible
+// value and never reported as 0.
+static void test_registration_over_long_n_is_rejected_and_not_read_as_zero() {
+  parsers::Registration reg;
+  TEST_ASSERT_TRUE(parsers::parseRegistration(
+      "+CREG: 99999999999999999999,1\r\nOK\r\n", "+CREG:", reg));
+  TEST_ASSERT_TRUE(reg.present);
+  TEST_ASSERT_FALSE(reg.parsed);
+  TEST_ASSERT_EQUAL_INT(-1, reg.n);  // rejected -> "absent", never 0/wrapped
+  TEST_ASSERT_FALSE(reg.registered());
+  TEST_ASSERT_TRUE(reg.detail.size() > 0);
+}
+
+static void test_registration_over_long_stat_is_rejected_and_not_read_as_zero() {
+  parsers::Registration reg;
+  TEST_ASSERT_TRUE(parsers::parseRegistration(
+      "+CREG: 0,12345678901234567890\r\nOK\r\n", "+CREG:", reg));
+  TEST_ASSERT_FALSE(reg.parsed);
+  TEST_ASSERT_EQUAL_INT(-1, reg.stat);  // never wrapped into a plausible stat
+  TEST_ASSERT_FALSE(reg.registered());
+}
+
+static void test_registration_over_long_tac_does_not_overflow() {
+  parsers::Registration reg;
+  TEST_ASSERT_TRUE(parsers::parseRegistration(
+      "+CEREG: 2,1,\"12345678901234567890\",\"0AB12C3\"\r\nOK\r\n", "+CEREG:", reg));
+  TEST_ASSERT_TRUE(reg.parsed);
+  TEST_ASSERT_EQUAL_INT(1, reg.stat);
+  TEST_ASSERT_TRUE(reg.registered());
+  TEST_ASSERT_EQUAL_INT(-1, reg.tac);  // over-long -> rejected, not wrapped
+  TEST_ASSERT_EQUAL_INT(-1, reg.ci);   // hex CI is not decimal -> not parsed
+}
+
 // ===========================================================================
 // Signal quality (CSQ)
 // ===========================================================================
@@ -282,6 +590,24 @@ static void test_csq_out_of_range_is_not_parsed() {
   TEST_ASSERT_TRUE(sig.present);
   TEST_ASSERT_FALSE(sig.parsed);
   TEST_ASSERT_FALSE(sig.known());
+}
+
+static void test_csq_over_long_rssi_is_not_parsed() {
+  parsers::Signal sig;
+  TEST_ASSERT_TRUE(parsers::parseCsq("+CSQ: 99999999999999999999,0\r\nOK\r\n", sig));
+  TEST_ASSERT_TRUE(sig.present);
+  TEST_ASSERT_FALSE(sig.parsed);
+  TEST_ASSERT_EQUAL_INT(-1, sig.rssi);  // rejected, never wrapped into 0..31
+  TEST_ASSERT_FALSE(sig.known());
+}
+
+static void test_csq_over_long_ber_does_not_overflow() {
+  parsers::Signal sig;
+  TEST_ASSERT_TRUE(parsers::parseCsq("+CSQ: 22,99999999999999999999\r\nOK\r\n", sig));
+  TEST_ASSERT_TRUE(sig.parsed);
+  TEST_ASSERT_EQUAL_INT(22, sig.rssi);
+  TEST_ASSERT_EQUAL_INT(-113 + 2 * 22, sig.dbm);
+  TEST_ASSERT_EQUAL_INT(-1, sig.ber);  // rejected, not wrapped
 }
 
 // ===========================================================================
@@ -385,6 +711,27 @@ int main(int, char**) {
   RUN_TEST(test_gnss_bad_direction_letters_are_malformed);
   RUN_TEST(test_gnss_non_numeric_coordinates_are_malformed);
   RUN_TEST(test_gnss_latitude_missing_while_others_present_is_malformed);
+  RUN_TEST(test_gnss_over_long_whole_part_is_malformed);
+  RUN_TEST(test_gnss_over_long_fraction_is_malformed_and_not_read_as_zero);
+  RUN_TEST(test_gnss_missing_decimal_point_is_malformed);
+  RUN_TEST(test_gnss_empty_fraction_after_dot_is_malformed);
+  RUN_TEST(test_gnss_latitude_needs_exactly_four_digits_before_the_dot);
+  RUN_TEST(test_gnss_longitude_needs_exactly_five_digits_before_the_dot);
+  RUN_TEST(test_gnss_degree_limits_with_zero_minutes_are_valid);
+  RUN_TEST(test_gnss_degree_limits_with_nonzero_minutes_are_malformed);
+  RUN_TEST(test_gnss_minutes_just_below_sixty_are_valid);
+  RUN_TEST(test_gnss_empty_longitude_with_latitude_present_is_malformed);
+  RUN_TEST(test_gnss_trailing_empty_optional_fields_are_tolerated);
+  RUN_TEST(test_gnss_over_long_optional_fields_are_not_trusted_or_wrapped);
+  RUN_TEST(test_gnss_speed_knots_are_converted_to_kmh);
+  RUN_TEST(test_gnss_valid_zero_speed_is_kept_as_a_real_zero);
+  RUN_TEST(test_gnss_missing_optional_measurements_are_unknown_not_zero);
+  RUN_TEST(test_gnss_empty_optional_fields_are_unknown_not_zero);
+  RUN_TEST(test_gnss_broken_optional_fields_do_not_reject_valid_position);
+  RUN_TEST(test_gnss_negative_speed_is_rejected_but_position_survives);
+  RUN_TEST(test_gnss_negative_altitude_is_accepted);
+  RUN_TEST(test_gnss_high_speed_is_finite_after_the_unit_conversion);
+  RUN_TEST(test_gnss_course_accepts_any_finite_degrees_no_range_documented);
 
   RUN_TEST(test_registration_home_network_is_registered);
   RUN_TEST(test_registration_roaming_counts_as_registered);
@@ -395,12 +742,17 @@ int main(int, char**) {
   RUN_TEST(test_registration_out_of_range_status_is_not_parsed);
   RUN_TEST(test_registration_missing_token_reports_absence);
   RUN_TEST(test_registration_single_field_is_rejected);
+  RUN_TEST(test_registration_over_long_n_is_rejected_and_not_read_as_zero);
+  RUN_TEST(test_registration_over_long_stat_is_rejected_and_not_read_as_zero);
+  RUN_TEST(test_registration_over_long_tac_does_not_overflow);
 
   RUN_TEST(test_csq_valid_rssi_maps_to_dbm);
   RUN_TEST(test_csq_99_means_unknown_not_disconnected);
   RUN_TEST(test_csq_absent_is_not_present);
   RUN_TEST(test_csq_non_numeric_is_not_parsed);
   RUN_TEST(test_csq_out_of_range_is_not_parsed);
+  RUN_TEST(test_csq_over_long_rssi_is_not_parsed);
+  RUN_TEST(test_csq_over_long_ber_does_not_overflow);
 
   RUN_TEST(test_imei_exact_15_digits_is_accepted);
   RUN_TEST(test_imei_short_or_long_values_are_rejected);

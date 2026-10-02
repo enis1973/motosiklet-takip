@@ -19,6 +19,12 @@
 //   * Before every command the client requires a quiet line; if silence cannot
 //     be reached it fails with BusyLine instead of mistaking a late response
 //     from a previous command for this command's answer.
+//   * A timeout or a response overflow means the channel may have LOST SYNC (the
+//     modem can still emit the previous answer). The client then LATCHES a
+//     desynchronised state: automatic retries stop and every later send() is
+//     refused WITHOUT transmitting anything, until the device is restarted.
+//   * A quiet line reduces the risk but is NOT proof of synchronisation, so
+//     silence is never treated as the only guarantee that the channel is in sync.
 //
 // This is NOT an interactive AT console. Only a fixed, hard-coded set of
 // commands is ever issued by the firmware.
@@ -57,6 +63,13 @@ class AtClient {
   // Machine-readable outcome of the most recent exchange.
   at::Status lastStatus() const { return _lastStatus; }
 
+  // True once an exchange ended in a timeout or an oversized response. From then
+  // on the AT channel is treated as OUT OF SYNC: send() refuses to transmit
+  // (at::Status::Desynchronized) and retries are stopped, so a late answer from
+  // the previous command can never be read as a new result. Only a device
+  // restart clears this latch.
+  bool desynchronized() const { return _desynced; }
+
  private:
   // Performs one attempt. Returns true only on a terminal "OK".
   bool sendOnce(const char* command, std::string& response, uint32_t timeoutMs);
@@ -72,4 +85,8 @@ class AtClient {
   at::Limits _limits;
   std::string _lastError;
   at::Status _lastStatus = at::Status::Ok;
+
+  // Latched when an exchange ended in a timeout or an oversized response; once
+  // set, no further command is transmitted on this channel.
+  bool _desynced = false;
 };

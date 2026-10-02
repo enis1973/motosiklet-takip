@@ -1,9 +1,20 @@
 #include "parsers.h"
 
-#include <cstdlib>
+#include <cmath>
+#include <limits>
 
 namespace parsers {
 namespace {
+
+// Digit-count caps. They turn "over-long input" into an explicit rejection
+// instead of an integer overflow that would wrap to a bogus (or zero) value.
+constexpr size_t kLatitudeWholeDigits = 4;     // ddmm
+constexpr size_t kLongitudeWholeDigits = 5;    // dddmm
+constexpr size_t kMaxCoordinateFractionDigits = 4;  // documented .mmmm
+constexpr size_t kMaxSmallFieldDigits = 9;     // stat/tac/ci/rssi/ber
+constexpr size_t kMaxFlagDigits = 2;           // <n> (0..2 in practice)
+constexpr size_t kMaxMetricIntDigits = 6;      // alt/speed/course whole part
+constexpr size_t kMaxMetricFracDigits = 4;     // alt/speed/course fraction
 
 bool allDigits(const std::string& s) {
   if (s.empty()) {
@@ -17,17 +28,77 @@ bool allDigits(const std::string& s) {
   return true;
 }
 
-// Digits-only conversion; callers must validate with allDigits() first.
-int toInt(const std::string& s) {
+// Bounded, overflow-checked digits-only conversion.
+// Rejects an empty string, a run longer than `maxDigits`, and (defensively) any
+// accumulation that would exceed INT_MAX. On failure it returns false and does
+// NOT touch `out`: callers must report "not measured", never fall back to 0.
+bool toIntBounded(const std::string& s, size_t maxDigits, int& out) {
+  if (!allDigits(s) || s.size() > maxDigits) {
+    return false;
+  }
   int value = 0;
   for (size_t i = 0; i < s.size(); ++i) {
-    value = value * 10 + (s[i] - '0');
+    const int digit = s[i] - '0';
+    if (value > (std::numeric_limits<int>::max() - digit) / 10) {
+      return false;  // would overflow: refuse instead of wrapping
+    }
+    value = value * 10 + digit;
   }
-  return value;
+  out = value;
+  return true;
 }
 
-double parseDecimal(const std::string& s) {
-  return std::atof(s.c_str());
+// Bounded, locale-independent decimal parser for the optional GNSS metric
+// fields. Accepts an optional sign, 1..kMaxMetricIntDigits integer digits and
+// an optional '.' plus 1..kMaxMetricFracDigits fraction digits. Everything else
+// (letters, 'e' exponents, "inf"/"nan", over-long runs) is rejected instead of
+// being handed to atof(), which would silently accept several of those.
+bool parseBoundedDouble(const std::string& s, double& out) {
+  if (s.empty()) {
+    return false;
+  }
+  size_t i = 0;
+  bool negative = false;
+  if (s[i] == '+' || s[i] == '-') {
+    negative = (s[i] == '-');
+    ++i;
+  }
+  const size_t intStart = i;
+  while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+    ++i;
+  }
+  const size_t intDigits = i - intStart;
+  if (intDigits == 0 || intDigits > kMaxMetricIntDigits) {
+    return false;
+  }
+  double value = 0.0;
+  for (size_t k = intStart; k < i; ++k) {
+    value = value * 10.0 + static_cast<double>(s[k] - '0');
+  }
+  if (i < s.size()) {
+    if (s[i] != '.') {
+      return false;
+    }
+    ++i;
+    const size_t fracStart = i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+      ++i;
+    }
+    const size_t fracDigits = i - fracStart;
+    if (fracDigits == 0 || fracDigits > kMaxMetricFracDigits) {
+      return false;
+    }
+    double scale = 1.0;
+    for (size_t k = fracStart; k < i; ++k) {
+      scale /= 10.0;
+      value += static_cast<double>(s[k] - '0') * scale;
+    }
+  }
+  if (i != s.size()) {
+    return false;  // trailing garbage
+  }
+  out = negative ? -value : value;
+  return std::isfinite(out);
 }
 
 // Strip one pair of surrounding double quotes. The EPS registration answer
@@ -40,9 +111,22 @@ std::string unquote(const std::string& s) {
   return s;
 }
 
-// Parse a "ddmm.mmmm" / "dddmm.mmmm" field and validate the degree and minute
-// ranges. `maxDegrees` is 90 for latitude and 180 for longitude.
+// Parse the documented coordinate field:
+//   * latitude  -> "ddmm.mmmm"  (EXACTLY 4 digits before the decimal point)
+//   * longitude -> "dddmm.mmmm" (EXACTLY 5 digits before the decimal point)
+// `wholeDigits` is 4 or 5 accordingly, `maxDegrees` is 90 for latitude and 180
+// for longitude.
+//
+// Safety rules applied here:
+//   * the whole part must have exactly `wholeDigits` digits -- too short, too
+//     long or non-numeric is rejected (an over-long run can never be truncated
+//     into a plausible-looking value);
+//   * the fraction is parsed digit by digit with a hard 1..4 digit cap. It is
+//     NEVER converted to an unbounded integer, so a 30-digit run cannot wrap;
+//   * the result must be finite, minutes < 60 and degrees <= maxDegrees; at the
+//     90/180 boundary the minutes must be exactly zero.
 bool parseDdmm(const std::string& field,
+               size_t wholeDigits,
                int maxDegrees,
                double& outDegrees,
                std::string& reason) {
@@ -52,48 +136,68 @@ bool parseDdmm(const std::string& field,
   }
 
   const size_t dot = field.find('.');
-  const std::string intPart = (dot == std::string::npos) ? field : field.substr(0, dot);
-  const std::string fracPart =
-      (dot == std::string::npos) ? std::string() : field.substr(dot + 1);
+  if (dot == std::string::npos) {
+    reason = "coordinate has no decimal point (expected ddmm.mmmm): '" + field + "'";
+    return false;
+  }
 
+  const std::string intPart = field.substr(0, dot);
+  const std::string fracPart = field.substr(dot + 1);
+
+  if (intPart.size() != wholeDigits) {
+    reason = "coordinate must have exactly " + std::to_string(wholeDigits) +
+             " digits before the decimal point: '" + field + "'";
+    return false;
+  }
   if (!allDigits(intPart)) {
     reason = "coordinate whole part is not numeric: '" + field + "'";
     return false;
   }
-  if (!fracPart.empty() && !allDigits(fracPart)) {
+  if (fracPart.empty() || fracPart.size() > kMaxCoordinateFractionDigits) {
+    reason = "coordinate fraction must be 1.." +
+             std::to_string(kMaxCoordinateFractionDigits) + " digits: '" + field + "'";
+    return false;
+  }
+  if (!allDigits(fracPart)) {
     reason = "coordinate fractional part is not numeric: '" + field + "'";
     return false;
   }
-  if (intPart.size() < 3 || intPart.size() > 5) {
-    reason = "coordinate has an implausible digit count before the decimal point: '" +
-             field + "'";
+
+  int packed = 0;
+  if (!toIntBounded(intPart, wholeDigits, packed)) {
+    reason = "coordinate whole part is unusable: '" + field + "'";
     return false;
   }
 
-  const int packed = toInt(intPart);
   const int degrees = packed / 100;
   const int minutesWhole = packed % 100;
 
+  // Bounded fraction: accumulated as a double, digit by digit.
   double minutes = static_cast<double>(minutesWhole);
-  if (!fracPart.empty()) {
-    double scale = 1.0;
-    for (size_t i = 0; i < fracPart.size(); ++i) {
-      scale /= 10.0;
-    }
-    minutes += static_cast<double>(toInt(fracPart)) * scale;
+  double scale = 1.0;
+  for (size_t i = 0; i < fracPart.size(); ++i) {
+    scale /= 10.0;
+    minutes += static_cast<double>(fracPart[i] - '0') * scale;
   }
 
-  if (degrees > maxDegrees || (degrees == maxDegrees && minutes > 0.0)) {
-    reason = "degrees out of range in '" + field + "' (max " +
-             std::to_string(maxDegrees) + ")";
-    return false;
-  }
   if (minutes < 0.0 || minutes >= 60.0) {
     reason = "minutes out of range in '" + field + "'";
     return false;
   }
+  if (degrees > maxDegrees || (degrees == maxDegrees && minutes > 0.0)) {
+    reason = "degrees out of range in '" + field + "' (max " +
+             std::to_string(maxDegrees) + "; minutes must be 0 at the limit)";
+    return false;
+  }
 
-  outDegrees = static_cast<double>(degrees) + minutes / 60.0;
+  const double result = static_cast<double>(degrees) + minutes / 60.0;
+  if (!std::isfinite(result) || result < 0.0 ||
+      result > static_cast<double>(maxDegrees)) {
+    reason = "coordinate result out of range or not finite: '" + field + "'";
+    return false;
+  }
+
+  outDegrees = result;
   return true;
 }
 
@@ -301,17 +405,29 @@ bool parseRegistration(const std::string& response,
     return true;
   }
 
+  // Every numeric field goes through the bounded conversion: an over-long run
+  // is REJECTED (the field keeps its documented "absent" sentinel) instead of
+  // being wrapped by integer overflow and reported as some other number.
+  int n = 0;
   if (!allDigits(fields[0])) {
     out.detail = "<n> is not numeric: '" + fields[0] + "'";
     return true;
   }
-  out.n = toInt(fields[0]);
+  if (!toIntBounded(fields[0], kMaxFlagDigits, n)) {
+    out.detail = "<n> is over-long/unusable: '" + fields[0] + "'";
+    return true;
+  }
+  out.n = n;
 
   if (!allDigits(fields[1])) {
     out.detail = "<stat> is not numeric: '" + fields[1] + "'";
     return true;
   }
-  const int stat = toInt(fields[1]);
+  int stat = 0;
+  if (!toIntBounded(fields[1], kMaxSmallFieldDigits, stat)) {
+    out.detail = "<stat> is over-long/unusable: '" + fields[1] + "'";
+    return true;
+  }
   if (stat < 0 || stat > 5) {
     out.stat = stat;
     out.state = RegState::UnknownValue;
@@ -323,11 +439,15 @@ bool parseRegistration(const std::string& response,
   out.state = static_cast<RegState>(stat);
   out.parsed = true;
 
-  if (fields.size() >= 3 && allDigits(fields[2])) {
-    out.tac = toInt(fields[2]);
+  int tac = 0;
+  if (fields.size() >= 3 && allDigits(fields[2]) &&
+      toIntBounded(fields[2], kMaxSmallFieldDigits, tac)) {
+    out.tac = tac;
   }
-  if (fields.size() >= 4 && allDigits(fields[3])) {
-    out.ci = toInt(fields[3]);
+  int ci = 0;
+  if (fields.size() >= 4 && allDigits(fields[3]) &&
+      toIntBounded(fields[3], kMaxSmallFieldDigits, ci)) {
+    out.ci = ci;
   }
   return true;
 }
@@ -355,14 +475,20 @@ bool parseCsq(const std::string& response, Signal& out) {
     fields[i] = trim(fields[i]);
   }
 
-  if (fields.empty() || !allDigits(fields[0])) {
-    return true;  // present but not parseable -> caller shows UNKNOWN
+  int rssi = 0;
+  if (fields.empty() || !allDigits(fields[0]) ||
+      !toIntBounded(fields[0], kMaxSmallFieldDigits, rssi)) {
+    // Present but unusable (empty, non-numeric or over-long) -> UNKNOWN. An
+    // over-long run is never wrapped into a plausible-looking RSSI.
+    return true;
   }
-  out.rssi = toInt(fields[0]);
+  out.rssi = rssi;
   out.parsed = true;
 
-  if (fields.size() >= 2 && allDigits(fields[1])) {
-    out.ber = toInt(fields[1]);
+  int ber = 0;
+  if (fields.size() >= 2 && allDigits(fields[1]) &&
+      toIntBounded(fields[1], kMaxSmallFieldDigits, ber)) {
+    out.ber = ber;
   }
 
   if (out.rssi == 99) {
@@ -452,17 +578,26 @@ GnssResult parseCgpsInfo(const std::string& response, GnssFix& out) {
   std::string reason;
   double latDegrees = 0.0;
   double lonDegrees = 0.0;
-  if (!parseDdmm(latField, 90, latDegrees, reason)) {
+  // Latitude is the documented "ddmm.mmmm" (EXACTLY 4 digits before the dot),
+  // longitude "dddmm.mmmm" (EXACTLY 5). The fraction cap lives inside parseDdmm.
+  if (!parseDdmm(latField, kLatitudeWholeDigits, 90, latDegrees, reason)) {
     out.reason = reason;
     return GnssResult::Malformed;
   }
-  if (!parseDdmm(lonField, 180, lonDegrees, reason)) {
+  if (!parseDdmm(lonField, kLongitudeWholeDigits, 180, lonDegrees, reason)) {
     out.reason = reason;
     return GnssResult::Malformed;
   }
 
   out.latitude = (nsField[0] == 'S') ? -latDegrees : latDegrees;
   out.longitude = (ewField[0] == 'W') ? -lonDegrees : lonDegrees;
+
+  // Belt and braces: a non-finite coordinate is never a fix.
+  if (!std::isfinite(out.latitude) || !std::isfinite(out.longitude)) {
+    out.reason = "coordinate is not finite";
+    return GnssResult::Malformed;
+  }
+
   out.ns = nsField[0];
   out.ew = ewField[0];
 
@@ -472,14 +607,41 @@ GnssResult parseCgpsInfo(const std::string& response, GnssFix& out) {
   if (fields.size() > 5) {
     out.utcTime = fields[5];
   }
-  if (fields.size() > 6 && !fields[6].empty()) {
-    out.altitude = parseDecimal(fields[6]);
+
+  // Optional metric fields. They use a bounded, locale-independent rule instead
+  // of atof(): an over-long run, a letter, "inf"/"nan" or an exponent is
+  // REFUSED rather than silently accepted or turned into a huge number.
+  //
+  // Each field carries its own validity flag so that a missing, empty or
+  // broken value is reported as "unknown" -- NEVER as a fabricated 0 -- and an
+  // optional field never invalidates an otherwise valid position.
+  double value = 0.0;
+  if (fields.size() > 6 && !fields[6].empty() &&
+      parseBoundedDouble(fields[6], value)) {
+    // <alt> is MSL metres. Negative values (below sea level) are legitimate.
+    out.altitude = value;
+    out.altitudeValid = true;
   }
-  if (fields.size() > 7 && !fields[7].empty()) {
-    out.speedKmh = parseDecimal(fields[7]);
+  if (fields.size() > 7 && !fields[7].empty() &&
+      parseBoundedDouble(fields[7], value)) {
+    // <speed> is documented in KNOTS (A76XX Series GNSS Application Note V1.03,
+    // section 5.2, p.16-17; A76XX Series AT Command Manual V1.09, section
+    // 24.2.11), so it is converted to km/h. Speed over ground cannot be
+    // negative: a negative value is refused (flag stays false, value stays 0.0).
+    if (value >= 0.0) {
+      const double kmh = value * kKnotsToKmh;
+      if (std::isfinite(kmh)) {
+        out.speedKmh = kmh;
+        out.speedValid = true;
+      }
+    }
   }
-  if (fields.size() > 8 && !fields[8].empty()) {
-    out.courseDeg = parseDecimal(fields[8]);
+  if (fields.size() > 8 && !fields[8].empty() &&
+      parseBoundedDouble(fields[8], value)) {
+    // <course> is "Course. Degrees." in the manual, which publishes NO numeric
+    // range, so no arbitrary range is invented: any finite value is accepted.
+    out.courseDeg = value;
+    out.courseValid = true;
   }
 
   out.valid = true;

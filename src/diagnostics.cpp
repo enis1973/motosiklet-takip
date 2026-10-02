@@ -53,6 +53,28 @@ void printFailure(const char* indent, const AtClient& at) {
   Serial.println(redact(at.lastError()).c_str());
 }
 
+// Called after every phase. When the AT channel latched "desynchronised" (an
+// exchange ended in a timeout or an oversized response), NO further command is
+// sent: the remaining checks were never measured, so they are reported as SKIP
+// (never as FAIL) and the user is told to restart the device. A quiet line is
+// deliberately NOT treated as proof that the channel is back in sync.
+bool channelLostSync(AtClient& at, Report& report) {
+  if (!at.desynchronized()) {
+    return false;
+  }
+
+  report.at_desynced = true;
+  logger::section("AT CHANNEL DESYNCHRONISED");
+  logger::note("A command ended with a timeout or an oversized/truncated response,");
+  logger::note("so the channel is treated as OUT OF SYNC:");
+  logger::note("- the automatic retry was stopped (a retry could pick up the late answer);");
+  logger::note("- every following command is blocked, so a stale OK can never become a PASS;");
+  logger::note("- a quiet line is NOT proof of synchronisation, so silence is not enough.");
+  logger::note("ACTION REQUIRED: restart (power-cycle) the device, then run the diagnostics");
+  logger::note("again -- the remaining checks are reported as SKIP.");
+  return true;
+}
+
 bool equalsIgnoreCaseAscii(const std::string& a, const char* b) {
   size_t i = 0;
   for (; i < a.size() && b[i] != '\0'; ++i) {
@@ -98,6 +120,11 @@ bool runAtHandshake(AtClient& at) {
     if (at.lastStatus() == at::Status::BusyLine) {
       logger::note("The AT line never went quiet; a delayed/unsolicited response is");
       logger::note("still pending, so no answer can be trusted right now.");
+    }
+    // Timeout / oversized response: the channel may be out of sync, so do NOT send
+    // another wake-up "AT" -- it could read the previous answer as its own result.
+    if (at.desynchronized()) {
+      break;
     }
     if (attempt < appcfg::MODEM_WAKEUP_TRIES) {
       delay(appcfg::MODEM_WAKEUP_DELAY_MS);
@@ -436,13 +463,31 @@ void runGnss(AtClient& at, Report& report) {
           Serial.print(fix.ns);
           Serial.print(F(" / "));
           Serial.print(fix.ew);
+          // Optional measurements are printed as "unknown" unless their own
+          // validity flag is set: an absent/broken field must never be shown as
+          // a real 0. A genuine 0 (e.g. a stationary bike) is still shown as 0.
           Serial.print(F("   alt "));
-          Serial.print(fix.altitude, 1);
-          Serial.print(F(" m   speed "));
-          Serial.print(fix.speedKmh, 1);
-          Serial.print(F(" km/h   course "));
-          Serial.print(fix.courseDeg, 1);
-          Serial.println(F(" deg"));
+          if (fix.altitudeValid) {
+            Serial.print(fix.altitude, 1);
+            Serial.print(F(" m"));
+          } else {
+            Serial.print(F("unknown"));
+          }
+          Serial.print(F("   speed "));
+          if (fix.speedValid) {
+            Serial.print(fix.speedKmh, 1);
+            Serial.print(F(" km/h"));
+          } else {
+            Serial.print(F("unknown"));
+          }
+          Serial.print(F("   course "));
+          if (fix.courseValid) {
+            Serial.print(fix.courseDeg, 1);
+            Serial.print(F(" deg"));
+          } else {
+            Serial.print(F("unknown"));
+          }
+          Serial.println();
           break;
 
         case GnssResult::NoFix:
@@ -584,12 +629,49 @@ std::string registrationSummary(const Report& report) {
   return out;
 }
 
+// Shared legend/tail so the desynchronised path prints the same explanation.
+void printSummaryLegend() {
+  logger::note("Legend: [PASS] verified, [FAIL] verified failure, [SKIP] not measured,");
+  logger::note("        [UNKNOWN] measured but inconclusive.");
+  logger::note("Reminder: this firmware is diagnostics only.");
+  logger::note("Not implemented on purpose: IMEI writing, HTTP/Traccar upload,");
+  logger::note("relay control, engine cut-off and any free-form AT console.");
+  logger::note("See docs/device-test-checklist.md to record the results on real hardware.");
+}
+
 }  // namespace
 
 void printSummary(const Report& report) {
   logger::section("Summary");
   summaryLine("Modem AT communication", report.at_ok ? Outcome::Pass : Outcome::Fail,
-              "no reply to AT; check the 4G DIP switch / power / wiring");
+              (report.at_desynced && !report.at_ok)
+                  ? "AT channel desynchronised (timeout/oversized response); restart the device"
+                  : "no reply to AT; check the 4G DIP switch / power / wiring");
+
+  // If sync was lost, nothing after this point was measured. Everything is
+  // reported as SKIP -- never as FAIL (nothing failed) and never as a PASS that
+  // could have come from a late answer.
+  if (report.at_desynced) {
+    const std::string reason =
+        "not measured: AT channel desynchronised (restart the device)";
+    summaryLine("Modem & firmware info", Outcome::Skip, reason);
+    summaryLine("IMEI read (AT+CGSN)", Outcome::Skip, reason);
+    summaryLine("SIM ready", Outcome::Skip, reason);
+    summaryLine("Network registration", Outcome::Skip, reason);
+    summaryLine("Operator (AT+COPS?)", Outcome::Skip, reason);
+    summaryLine("Signal (AT+CSQ)", Outcome::Skip, reason);
+    summaryLine("GNSS power (AT+CGNSSPWR=1)", Outcome::Skip, reason);
+    summaryLine("GNSS fix (AT+CGPSINFO)", Outcome::Skip, reason);
+
+    Serial.println();
+    logger::note("AT channel lost synchronisation: no further command was sent, because a");
+    logger::note("late answer from a previous command could be mistaken for the new result.");
+    logger::note("Waiting for silence is NOT a guarantee of synchronisation.");
+    logger::note("ACTION REQUIRED: restart (power-cycle) the board, then run the diagnostics again.");
+    Serial.println();
+    printSummaryLegend();
+    return;
+  }
   summaryLine("Modem & firmware info", report.modem_info_ok ? Outcome::Pass : Outcome::Fail,
               "ATI / CGMI / CGMM / CGMR not answered");
   summaryLine("IMEI read (AT+CGSN)", report.imei_ok ? Outcome::Pass : Outcome::Fail,
@@ -634,12 +716,7 @@ void printSummary(const Report& report) {
               report.gnss_fix_reason.empty() ? "no validated fix" : report.gnss_fix_reason);
 
   Serial.println();
-  logger::note("Legend: [PASS] verified, [FAIL] verified failure, [SKIP] not measured,");
-  logger::note("        [UNKNOWN] measured but inconclusive.");
-  logger::note("Reminder: this firmware is diagnostics only.");
-  logger::note("Not implemented on purpose: IMEI writing, HTTP/Traccar upload,");
-  logger::note("relay control, engine cut-off and any free-form AT console.");
-  logger::note("See docs/device-test-checklist.md to record the results on real hardware.");
+  printSummaryLegend();
 }
 
 // ===========================================================================
@@ -650,16 +727,36 @@ void runAll(AtClient& at, Report& report) {
   delay(200);
 
   report.at_ok = runAtHandshake(at);
+  if (channelLostSync(at, report)) {
+    return;  // channel out of sync: no further command may be sent
+  }
   if (!report.at_ok) {
     logger::note("Stopping early: without an AT link the remaining checks would be noise.");
     return;
   }
 
   report.modem_info_ok = runModemInfo(at);
+  if (channelLostSync(at, report)) {
+    return;
+  }
+
   report.imei_ok = runImei(at);
+  if (channelLostSync(at, report)) {
+    return;
+  }
+
   runSim(at, report);
+  if (channelLostSync(at, report)) {
+    return;
+  }
+
   runNetwork(at, report);
+  if (channelLostSync(at, report)) {
+    return;
+  }
+
   runGnss(at, report);
+  (void)channelLostSync(at, report);
 }
 
 }  // namespace diag

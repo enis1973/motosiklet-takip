@@ -10,15 +10,19 @@
 //   * an over-long line is an explicit error, never a success
 //   * an over-long total response is an explicit error
 //   * the exchange ends at the FIRST terminal result
-//   * a uint8_t retry count of 255 cannot loop forever
+//   * a clean terminal ERROR is still retried, but a TIMEOUT is not
 //   * a late response from a previous command is never counted as success,
 //     and if the line cannot be silenced the exchange stops with BusyLine
+//   * a timeout or a response overflow LATCHES a desynchronised channel: the
+//     automatic retry stops and the NEXT command is never transmitted, so a
+//     stale "OK"/payload that arrives later can never be reported as a PASS
 // ---------------------------------------------------------------------------
 
 #include <unity.h>
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "at_client.h"
 #include "at_stream.h"
@@ -42,6 +46,7 @@ class MockStream : public at::ByteStream {
   void begin() override {}
 
   int available() override {
+    fireScheduled();
     if (_alwaysBusy) {
       return 1;
     }
@@ -50,6 +55,7 @@ class MockStream : public at::ByteStream {
 
   int read() override {
     g_now += kSimulatedMsPerByte;  // time passes while bytes are shifted out
+    fireScheduled();
     if (_alwaysBusy) {
       return static_cast<unsigned char>(_busyChar);
     }
@@ -65,6 +71,11 @@ class MockStream : public at::ByteStream {
       _rx += _deliverPayload;
       _deliverPending = false;
     }
+    if (_alwaysAnswer) {
+      // The modem answers EVERY command with the same payload (used to exercise
+      // the retry path on a clean terminal error).
+      _rx += _alwaysAnswerPayload;
+    }
     if (_endlessAfterWrite) {
       _alwaysBusy = true;
       _busyChar = _endlessChar;
@@ -74,10 +85,23 @@ class MockStream : public at::ByteStream {
   // Input that is already present when the client starts (a stale/late answer).
   void feed(const std::string& text) { _rx += text; }
 
+  // A LATE answer: it only becomes readable once the simulated clock has moved
+  // `delayMs` beyond the current time. This models a modem that answers a
+  // timed-out command long after the timeout expired.
+  void feedAfter(uint32_t delayMs, const std::string& text) {
+    _scheduled.push_back({g_now + delayMs, text, false});
+  }
+
   // Input the modem "answers" with, delivered when the command is written.
   void answerOnWrite(const std::string& text) {
     _deliverPayload = text;
     _deliverPending = true;
+  }
+
+  // The modem answers EVERY written command with the same payload.
+  void alwaysAnswerOnWrite(const std::string& text) {
+    _alwaysAnswer = true;
+    _alwaysAnswerPayload = text;
   }
 
   // Stream `c` forever from the moment the command is written.
@@ -96,6 +120,22 @@ class MockStream : public at::ByteStream {
   const std::string& tx() const { return _tx; }
 
  private:
+  struct Scheduled {
+    uint32_t atMs;
+    std::string text;
+    bool fired;
+  };
+
+  // Appends every scheduled text whose time has come (runs at most once each).
+  void fireScheduled() {
+    for (Scheduled& item : _scheduled) {
+      if (!item.fired && g_now >= item.atMs) {
+        _rx += item.text;
+        item.fired = true;
+      }
+    }
+  }
+
   std::string _rx;
   size_t _pos = 0;
   std::string _tx;
@@ -106,8 +146,13 @@ class MockStream : public at::ByteStream {
   bool _deliverPending = false;
   std::string _deliverPayload;
 
+  bool _alwaysAnswer = false;
+  std::string _alwaysAnswerPayload;
+
   bool _endlessAfterWrite = false;
   char _endlessChar = '\n';
+
+  std::vector<Scheduled> _scheduled;
 };
 
 at::Limits testLimits() {
@@ -229,29 +274,39 @@ static void test_over_long_response_is_an_error_and_not_success() {
 }
 
 // ===========================================================================
-// Retry counter safety
+// Retry policy: a retry is for a CLEAN failure, never for a lost channel
 // ===========================================================================
-static void test_retry_count_255_cannot_loop_forever() {
-  MockStream stream;  // never answers
+static void test_retry_count_255_retries_only_modem_errors_and_stops_at_the_cap() {
+  MockStream stream;
+  // A clean terminal error on EVERY attempt: the channel stays in sync, so the
+  // retry loop runs -- but it can never loop forever.
+  stream.alwaysAnswerOnWrite("+CME ERROR: 10\r\n");
 
   AtClient client(stream, mockNow, mockDelay, testLimits());
   std::string response;
 
-  const bool ok = client.send("AT", response, 20, 255);
+  const bool ok = client.send("AT", response, 300, 255);
 
   TEST_ASSERT_FALSE(ok);
+  TEST_ASSERT_EQUAL_INT((int)at::Status::ModemError, (int)client.lastStatus());
+  // A clean terminal error is NOT a desynchronisation.
+  TEST_ASSERT_FALSE(client.desynchronized());
   // 1 initial attempt + retryCap(8) = 9 transmissions, and then it stops.
   TEST_ASSERT_EQUAL_UINT32(9, (uint32_t)countOccurrences(stream.tx(), "AT\r\n"));
 }
 
-static void test_retry_count_is_bounded_by_the_cap() {
-  MockStream stream;
+static void test_timeout_does_not_retry() {
+  MockStream stream;  // never answers -> the first attempt times out
 
   AtClient client(stream, mockNow, mockDelay, testLimits());
   std::string response;
 
-  client.send("AT", response, 20, 50);
-  TEST_ASSERT_TRUE(countOccurrences(stream.tx(), "AT\r\n") <= 9);
+  client.send("AT", response, 50, 5);
+
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Timeout, (int)client.lastStatus());
+  // The automatic retry is blocked: exactly ONE transmission, never six.
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)countOccurrences(stream.tx(), "AT\r\n"));
+  TEST_ASSERT_TRUE(client.desynchronized());
 }
 
 // ===========================================================================
@@ -282,6 +337,90 @@ static void test_late_ok_is_not_counted_as_the_new_command_success() {
 
   TEST_ASSERT_FALSE(client.send("AT+CGSN", response, 200, 0));
   TEST_ASSERT_EQUAL_INT((int)at::Status::Timeout, (int)client.lastStatus());
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled mock UART: the modem answers the FIRST command far too late.
+//   1) the first command times out
+//   2) the OLD answer (a bare "OK", or payload + "OK") arrives afterwards
+//   3) the second command is NOT transmitted, and the stale answer can never
+//      produce a PASS
+// ---------------------------------------------------------------------------
+static void test_timed_out_command_latches_desync_and_blocks_the_next_command() {
+  MockStream stream;
+  // Nothing arrives in time for the first command; a bare stale "OK" shows up
+  // 1500 simulated ms later, i.e. long after the 200 ms timeout.
+  stream.feedAfter(1500, "OK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  // (1) The first command times out -> the channel is latched out of sync.
+  TEST_ASSERT_FALSE(client.send("AT+CGSN", response, 200, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Timeout, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  // (2) The stale answer only shows up now.
+  mockDelay(1500);
+  TEST_ASSERT_TRUE(stream.available() > 0);
+
+  // (3) The second command must NOT be sent at all.
+  const std::string txBefore = stream.tx();
+  std::string second;
+  TEST_ASSERT_FALSE(client.send("AT+CSQ", second, 500, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Desynchronized, (int)client.lastStatus());
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)(stream.tx().size() - txBefore.size()));
+  TEST_ASSERT_TRUE(second.empty());
+  // The stale "OK" is still unread: silence was never used as "proof" of sync.
+  TEST_ASSERT_TRUE(stream.available() > 0);
+}
+
+static void test_stale_payload_and_ok_after_timeout_never_becomes_a_pass() {
+  MockStream stream;
+  // The old answer carries real-looking data plus a terminal OK.
+  stream.feedAfter(1500, "+CGPSINFO: 4055.2626,N,02919.8673,E\r\nOK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_FALSE(client.send("AT+CGPSINFO", response, 200, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Timeout, (int)client.lastStatus());
+
+  mockDelay(2000);
+
+  std::string second;
+  TEST_ASSERT_FALSE(client.send("AT+CGPSINFO", second, 500, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Desynchronized, (int)client.lastStatus());
+
+  // The stale payload is never handed to the caller and never becomes a PASS.
+  TEST_ASSERT_TRUE(response.find("4055.2626") == std::string::npos);
+  TEST_ASSERT_TRUE(second.find("4055.2626") == std::string::npos);
+  // Exactly one transmission: the second command was blocked, not sent.
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)countOccurrences(stream.tx(), "AT+CGPSINFO"));
+}
+
+static void test_response_overflow_latches_desync_and_blocks_further_commands() {
+  MockStream stream;
+  std::string many;
+  for (int i = 0; i < 60; ++i) {
+    many += "LINE";
+    many += std::to_string(i);
+    many += "\r\n";
+  }
+  stream.answerOnWrite(many);  // > maxResponseBytes -> overflow
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_FALSE(client.send("ATI", response, 2000, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::ResponseOverflow, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  const std::string txBefore = stream.tx();
+  std::string second;
+  TEST_ASSERT_FALSE(client.send("AT", second, 200, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Desynchronized, (int)client.lastStatus());
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)(stream.tx().size() - txBefore.size()));
 }
 
 static void test_busy_line_stops_with_error_and_sends_nothing() {
@@ -352,8 +491,11 @@ int main(int, char**) {
   RUN_TEST(test_timeout_is_enforced_while_data_streams_continuously);
   RUN_TEST(test_over_long_line_is_an_error_and_not_success);
   RUN_TEST(test_over_long_response_is_an_error_and_not_success);
-  RUN_TEST(test_retry_count_255_cannot_loop_forever);
-  RUN_TEST(test_retry_count_is_bounded_by_the_cap);
+  RUN_TEST(test_retry_count_255_retries_only_modem_errors_and_stops_at_the_cap);
+  RUN_TEST(test_timeout_does_not_retry);
+  RUN_TEST(test_timed_out_command_latches_desync_and_blocks_the_next_command);
+  RUN_TEST(test_stale_payload_and_ok_after_timeout_never_becomes_a_pass);
+  RUN_TEST(test_response_overflow_latches_desync_and_blocks_further_commands);
   RUN_TEST(test_stale_answer_is_drained_before_the_new_command);
   RUN_TEST(test_late_ok_is_not_counted_as_the_new_command_success);
   RUN_TEST(test_busy_line_stops_with_error_and_sends_nothing);

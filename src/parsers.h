@@ -15,8 +15,14 @@
 //   * Registration: parsed FIELD BY FIELD with numeric validation; a query
 //     that answered does not imply that the modem is registered.
 //   * CSQ: 99 means "signal unknown" -- not "not attached".
-//   * GNSS: +CGPSINFO fields are parsed and range-checked; empty, missing or
-//     malformed data never yields a FIX.
+//   * GNSS: +CGPSINFO fields are parsed and range-checked. The coordinate
+//     formats are validated separately (ddmm.mmmm for latitude, dddmm.mmmm for
+//     longitude), the fraction is parsed with a fixed digit cap instead of an
+//     unbounded integer conversion, and every numeric conversion is
+//     overflow-checked. Empty, missing or malformed data never yields a FIX.
+//   * Numbers: an over-long or non-numeric field is REJECTED (reported as not
+//     measured / UNKNOWN). It is never wrapped by integer overflow and is never
+//     silently read as 0.
 // ---------------------------------------------------------------------------
 
 namespace parsers {
@@ -123,6 +129,15 @@ bool parseCsq(const std::string& response, Signal& out);
 // Documented payload:
 //   +CGPSINFO: <lat>,<N/S>,<long>,<E/W>,<date>,<utc>,<alt>,<speed>,<course>
 // No-fix payload: "+CGPSINFO: ,,,,,,,," (all fields empty).
+//
+// Field units (verified against the official SIMCom documents):
+//   <alt>    MSL altitude, metres -- may be negative (below sea level)
+//   <speed>  speed over ground, KNOTS -- converted to km/h (x 1.852)
+//   <course> course over ground, degrees
+// Source: "A76XX Series GNSS Application Note" V1.03, section 5.2 (p.16-17) and
+//         "A76XX Series AT Command Manual" V1.09, sections 24.2.11 / 24.2.12.
+// The manual publishes NO numeric range for <course> ("Course. Degrees."), so
+// no arbitrary range is invented here; only finiteness is required.
 // ---------------------------------------------------------------------------
 
 enum class GnssResult {
@@ -132,6 +147,10 @@ enum class GnssResult {
   Missing,   // no "+CGPSINFO:" line at all
 };
 
+// Documented <speed> unit is KNOTS, so the km/h figure is the raw value scaled
+// by this factor: km/h = knots * 1.852.
+constexpr double kKnotsToKmh = 1.852;
+
 struct GnssFix {
   bool valid = false;
   double latitude = 0.0;
@@ -140,9 +159,19 @@ struct GnssFix {
   char ew = 0;
   std::string utcDate;
   std::string utcTime;
-  double altitude = 0.0;
-  double speedKmh = 0.0;
-  double courseDeg = 0.0;
+
+  // Optional measurements. A value is only meaningful when the matching
+  // validity flag is true: an empty, malformed or out-of-range field leaves the
+  // flag false and the value at its 0.0 default, so callers must print
+  // "unknown" instead of a fabricated 0. A missing optional field never
+  // invalidates an otherwise valid position.
+  double altitude = 0.0;       // metres (MSL); may be negative
+  bool altitudeValid = false;
+  double speedKmh = 0.0;       // km/h, converted from the documented knots
+  bool speedValid = false;     // false when absent/negative/unparseable
+  double courseDeg = 0.0;      // degrees; no numeric range is documented
+  bool courseValid = false;    // false when absent/unparseable/non-finite
+
   std::string reason;  // populated when the result is not Ok
 };
 

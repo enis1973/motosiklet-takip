@@ -38,6 +38,12 @@ struct Report {
   bool sim_ok = false;
   bool sim_pin_required = false;
 
+  // Set when the AT channel latched "desynchronised" (a command ended in a
+  // timeout or an oversized response). From that point on nothing else was
+  // measured, so the remaining checks must be reported as SKIP -- never as a
+  // FAIL (nothing failed) and never as a PASS that a late answer could fake.
+  bool at_desynced = false;
+
   // GNSS -------------------------------------------------------------------
   // Tri-state on purpose: a rejected/errored AT+CGNSSPWR is UNKNOWN support,
   // not "unsupported".

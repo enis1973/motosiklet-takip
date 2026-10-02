@@ -60,6 +60,7 @@ enum class Status {
   ResponseOverflow, // the collected response exceeded Limits::maxResponseBytes
   BusyLine,         // the line never went quiet (late/unsolicited data pending)
   InvalidArgument,  // bad call (null/empty command)
+  Desynchronized,   // an earlier timeout/overflow lost sync: nothing was sent
 };
 
 // Stable, human-readable name of a status (used in error messages/tests).

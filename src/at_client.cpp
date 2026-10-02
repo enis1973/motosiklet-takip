@@ -10,6 +10,13 @@
 //    cannot prove that, the exchange is refused with Status::BusyLine instead
 //    of risking that a previous command's delayed answer is counted as this
 //    command's success.
+//    A quiet line REDUCES the risk but is NOT a guarantee of synchronisation,
+//    so silence alone is never trusted: it is backed by the latch below.
+//  * If an attempt ends in a timeout or a response overflow, the modem may still
+//    emit the previous answer later. The client therefore latches a
+//    DESYNCHRONISED state (`_desynced`): the automatic retry is abandoned and
+//    every later send() fails with Status::Desynchronized without transmitting
+//    anything. A stale "OK" can thus never be reported as a new PASS.
 //  * Every read loop carries its own deadline check so that a modem which
 //    streams data continuously (available() never returns 0) still terminates.
 //  * Line length and total response length are capped; an overflow aborts the
@@ -63,6 +70,8 @@ const char* at::statusText(at::Status status) {
       return "line not quiet";
     case at::Status::InvalidArgument:
       return "invalid argument";
+    case at::Status::Desynchronized:
+      return "channel desynchronised (restart the device)";
   }
   return "unknown";
 }
@@ -224,11 +233,17 @@ bool AtClient::sendOnce(const char* command, std::string& response, uint32_t tim
       _lastError = "response exceeded " + std::to_string(_limits.maxResponseBytes) +
                    " bytes; truncated response discarded (NOT treated as success)";
     }
+    // The rest of this answer may still be on the wire, so the channel is no
+    // longer trusted: retries stop and later commands are blocked.
+    _desynced = true;
     return false;
   }
 
   _lastStatus = at::Status::Timeout;
   _lastError = "timeout after " + std::to_string(timeoutMs) + " ms";
+  // The modem did not answer in time. It may answer LATER, so the next command
+  // would risk reading that stale answer as its own result -> lose sync.
+  _desynced = true;
   return false;
 }
 
@@ -236,6 +251,18 @@ bool AtClient::send(const char* command,
                     std::string& response,
                     uint32_t timeoutMs,
                     uint8_t retries) {
+  // Fail closed: once synchronisation is lost, NOTHING is transmitted. This is
+  // what prevents a late answer from a previous command from being reported as
+  // this command's result (it can therefore never produce a PASS).
+  if (_desynced) {
+    response.clear();
+    _lastStatus = at::Status::Desynchronized;
+    _lastError =
+        "AT channel desynchronised by an earlier timeout/oversized response; "
+        "no command was sent -- restart the device";
+    return false;
+  }
+
   if (command == nullptr || command[0] == '\0') {
     response.clear();
     _lastStatus = at::Status::InvalidArgument;
@@ -258,11 +285,16 @@ bool AtClient::send(const char* command,
       return true;
     }
 
-    // Non-recoverable: retrying cannot help and would only re-open the door to
-    // attributing stale data to a new command.
+    // Lost sync (timeout / line overflow / response overflow): a retry could read
+    // the previous command's late answer as its own, so the automatic retry stops
+    // here and the latch blocks every later command too.
+    if (_desynced) {
+      response = resp;
+      return false;
+    }
+
+    // Non-recoverable for other reasons: retrying cannot help either.
     if (_lastStatus == at::Status::BusyLine ||
-        _lastStatus == at::Status::LineOverflow ||
-        _lastStatus == at::Status::ResponseOverflow ||
         _lastStatus == at::Status::InvalidArgument) {
       response = resp;
       return false;

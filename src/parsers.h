@@ -466,6 +466,149 @@ struct UrcText {
 UrcText parseUrcText(const std::string& response, const char* token);
 
 // ---------------------------------------------------------------------------
+// Bounded GNSS ready flow (pure, hardware-free)
+// ---------------------------------------------------------------------------
+//
+// The A7670E GNSS engine MUST be confirmed READY before the diagnostic routes
+// NMEA or runs the fix search. After AT+CGNSSPWR=1 the module emits the
+// asynchronous URC "+CGNSSPWR: READY!"; a terminal OK on the power command only
+// means "the command was ACCEPTED", NOT that the engine is ready. The observed
+// real-hardware failure was exactly the gap between those two: the state read
+// back ON and AT+CVAUXS/MODE/NMEA/RATE answered, yet BOTH AT+CGPSINFO and
+// AT+CGNSSINFO kept returning terminal ERROR and no NMEA ever flowed.
+//
+// This class encodes the bounded sequence and its decisions so EVERY scenario is
+// host-testable without a modem. The caller (diagnostics.cpp) drives it: it reads
+// action(), performs the matching AT work, then reports the result through the
+// relevant feed*() method, repeating until finished() becomes true.
+//
+// Safety properties encoded here:
+//   * the power-on command is sent at most ONCE on the normal path;
+//   * "command accepted" is recorded separately and is NEVER a readiness PASS;
+//   * readiness is confirmed only by the READY URC or a well-formed fix answer;
+//   * the controlled recovery power-cycle runs at most ONCE, and only when the
+//     engine reported ON yet BOTH position queries were rejected;
+//   * every probe, OFF-confirmation and wait is capped, so the flow always ends.
+// The caller still owns the REAL time bounds (config.h) and the desync latch.
+
+enum class GnssReadyAction {
+  QueryPowerState,   // send AT+CGNSSPWR? (read the current power state)
+  SendPowerOn,       // send AT+CGNSSPWR=1 (once, on the normal path)
+  WaitReady,         // bounded wait for the "+CGNSSPWR: READY!" URC
+  ProbeFixQueries,   // bounded AT+CGPSINFO + AT+CGNSSINFO readiness probe
+  SendPowerOff,      // recovery: AT+CGNSSPWR=0
+  ConfirmPowerOff,   // recovery: AT+CGNSSPWR? until the state is OFF (bounded)
+  SendPowerOnAgain,  // recovery: AT+CGNSSPWR=1
+  WaitReadyAgain,    // recovery: bounded wait for the READY URC again
+  Done,              // finished: the engine is confirmed READY
+  GiveUp,            // finished: readiness could NOT be confirmed (UNKNOWN)
+};
+
+const char* gnssReadyActionText(GnssReadyAction action);
+
+// Terminal outcome of an AT command, mirrored so the flow stays Arduino-free.
+enum class GnssCmdOutcome {
+  Accepted,     // terminal OK -> "command accepted" (NOT a readiness PASS)
+  Rejected,     // terminal ERROR / +CME ERROR / +CMS ERROR
+  NotAccepted,  // timeout / busy line / overflow / no usable answer
+};
+
+// Outcome of ONE readiness probe (AT+CGPSINFO + AT+CGNSSINFO).
+enum class GnssProbeOutcome {
+  Answered,      // terminal OK with a well-formed +CGPSINFO:/+CGNSSINFO: line
+  Rejected,      // terminal ERROR
+  Inconclusive,  // timeout / no line / not well-formed (we could not tell)
+};
+
+enum class GnssReadyResult { Ready, Unknown };
+enum class GnssReadyReason { None, ReadyUrc, WellFormedFix };
+
+struct GnssReadyPlan {
+  uint32_t readyWaitMs = 15000;        // max wait for the READY URC
+  uint32_t offConfirmWaitMs = 10000;   // max time to observe OFF after power-off
+  uint32_t probeTimeoutMs = 5000;      // per probe command timeout
+  uint8_t  maxProbeRounds = 3;         // hard cap on readiness probe rounds
+  uint8_t  maxOffConfirmAttempts = 2;  // hard cap on OFF-confirm re-queries
+  bool     allowRecovery = true;       // allow the single controlled power-cycle
+};
+
+class GnssReadyFlow {
+ public:
+  explicit GnssReadyFlow(const GnssReadyPlan& plan = GnssReadyPlan{});
+
+  // The action the caller must perform next. Always a terminal action (Done or
+  // GiveUp) once finished() is true.
+  GnssReadyAction action() const { return _action; }
+  bool finished() const { return _state == State::Finished; }
+
+  GnssReadyResult result() const { return _result; }
+  GnssReadyReason reason() const { return _reason; }
+
+  GnssPowerState initialPowerState() const { return _initialState; }
+  bool powerOnSent() const { return _powerOnSent; }
+  bool powerOnAccepted() const { return _powerOnAccepted; }
+  bool readyUrcSeen() const { return _reason == GnssReadyReason::ReadyUrc; }
+  bool readyViaWellFormed() const { return _reason == GnssReadyReason::WellFormedFix; }
+  bool recoveryUsed() const { return _recoveryUsed; }
+  uint8_t probeRounds() const { return _probeRounds; }
+  uint8_t offConfirmAttempts() const { return _offConfirmAttempts; }
+  const GnssReadyPlan& plan() const { return _plan; }
+
+  // Result of QueryPowerState (initial) or ConfirmPowerOff (recovery).
+  void feedPowerState(GnssPowerState state);
+  // Result of SendPowerOn / SendPowerOnAgain.
+  void feedPowerOn(GnssCmdOutcome outcome);
+  // Result of WaitReady / WaitReadyAgain.
+  void feedReadyWait(bool readySeen);
+  // Result of SendPowerOff.
+  void feedPowerOff(GnssCmdOutcome outcome);
+  // Result of one ProbeFixQueries round.
+  void feedProbe(GnssProbeOutcome cgps, GnssProbeOutcome cgnss);
+
+ private:
+  enum class State {
+    AwaitInitialPower,
+    AwaitPowerOn,
+    AwaitReady,
+    Probing,
+    AwaitPowerOff,
+    AwaitOffConfirm,
+    AwaitPowerOnAgain,
+    AwaitReadyAgain,
+    Finished,
+  };
+
+  void finish(GnssReadyResult result, GnssReadyReason reason);
+  void beginProbe();
+
+  GnssReadyPlan _plan;
+  State _state = State::AwaitInitialPower;
+  GnssReadyAction _action = GnssReadyAction::QueryPowerState;
+  GnssPowerState _initialState = GnssPowerState::Unknown;
+  bool _powerOnSent = false;
+  bool _powerOnAccepted = false;
+  bool _recoveryUsed = false;
+  uint8_t _probeRounds = 0;
+  uint8_t _offConfirmAttempts = 0;
+  GnssReadyResult _result = GnssReadyResult::Unknown;
+  GnssReadyReason _reason = GnssReadyReason::None;
+};
+
+// ---------------------------------------------------------------------------
+// Diagnostic summary text helpers (pure, hardware-free)
+// ---------------------------------------------------------------------------
+//
+// These keep the exact wording host-testable:
+//   * gnssInitialPowerStateText() states "initially OFF"/"initially ON" plainly
+//     and reserves "not understood" for a genuinely unreadable answer (so a
+//     normal OFF start is never mislabelled);
+//   * gnssNmeaFixReason() must NOT claim "sentences seen but no fix" when no NMEA
+//     sentence was seen at all.
+std::string gnssInitialPowerStateText(GnssPowerState state);
+std::string gnssReadyReasonText(GnssReadyReason reason);
+std::string gnssNmeaFixReason(bool anySentenceSeen, bool fixConfirmed);
+
+// ---------------------------------------------------------------------------
 // Diagnostic summary resolution (pure, hardware-free)
 // ---------------------------------------------------------------------------
 //

@@ -93,6 +93,11 @@ constexpr uint8_t  AT_RETRY_CAP           = 8;
 // its wait to the remaining time, so the search can never run past it:
 //   power-state query : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
 //   power-on          : AT_TIMEOUT_POWER_MS x (1 + 1 retry)    = 30 s
+//   READY URC wait    : GNSS_READY_WAIT_MS                     = 15 s
+//   readiness probes  : GNSS_READY_PROBE_TIMEOUT_MS x2 commands
+//                       x GNSS_READY_MAX_PROBES                 = 30 s
+//   recovery (<= 1x)  : power off (5 s) + confirm (<=2 x 5 s)
+//                       + power on (15 s) + READY wait (15 s)   = 45 s
 //   AT+CGPSINFO query : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
 //   AT+CGNSSINFO query: AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
 //   port switch       : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
@@ -100,7 +105,10 @@ constexpr uint8_t  AT_RETRY_CAP           = 8;
 //   NMEA stop         : AT_TIMEOUT_CMD_MS                      =  5 s
 //   fix search loop   : bounded by GNSS_FIX_RETRY_BUDGET_MS     = 600 s (10 min)
 //   ---------------------------------------------------------------------
-//   GNSS search total from power-on                            <= 600 s (10 min)
+//   GNSS read-only + fix search total from power-on            <= 600 s (10 min)
+//
+// The whole GNSS section (including the ready flow and the recovery power-cycle)
+// shares the SINGLE absolute deadline above, so it can never exceed 10 minutes.
 constexpr uint32_t GNSS_NMEA_LISTEN_MS  = 30000;  // max NMEA listen window (30 s)
 
 // Bounded GNSS fix-retry loop (only used when no fix was found after the NMEA
@@ -109,6 +117,20 @@ constexpr uint32_t GNSS_NMEA_LISTEN_MS  = 30000;  // max NMEA listen window (30 
 constexpr uint8_t  GNSS_FIX_MAX_ROUNDS        = 20;      // hard round cap
 constexpr uint32_t GNSS_FIX_ROUND_INTERVAL_MS = 30000;   // ~30 s between rounds
 constexpr uint32_t GNSS_FIX_RETRY_BUDGET_MS   = 600000;  // <= 10 min from GNSS power-on
+
+// --- GNSS ready-flow limits (bounded; the engine must be READY first) --------
+// After AT+CGNSSPWR=1 the module emits the asynchronous URC "+CGNSSPWR: READY!".
+// A terminal OK on the power command only means "accepted", so the diagnostic
+// waits a BOUNDED time for the READY URC and, if it was missed, re-queries the
+// power state and probes BOTH fix commands a bounded number of times. Only then
+// does it decide whether the engine is ready. Every value below caps the flow so
+// it can never block; see the worst-case table above.
+constexpr uint32_t GNSS_READY_WAIT_MS        = 15000;  // max wait for the READY URC
+constexpr uint32_t GNSS_READY_PROBE_TIMEOUT_MS = 5000; // per probe command timeout
+constexpr uint8_t  GNSS_READY_MAX_PROBES     = 3;      // hard probe-round cap
+constexpr uint32_t GNSS_POWEROFF_CONFIRM_MS  = 5000;   // per OFF-confirm query
+constexpr uint8_t  GNSS_POWEROFF_MAX_TRIES   = 2;      // hard OFF-confirm re-query cap
+constexpr bool     GNSS_RECOVERY_ALLOWED     = true;   // ONE controlled power-cycle, max
 
 // --- Internet transport check (READ-ONLY HTTP status) ----------------------
 // A small, bounded test of REAL packet-data internet access. It runs ONLY when

@@ -1480,6 +1480,208 @@ static void test_gsv_signal_count_never_exceeds_satellites_in_view() {
   TEST_ASSERT_TRUE(s.satellitesWithSignal <= s.satellitesInView);
 }
 
+// ===========================================================================
+// Bounded GNSS ready flow (pure state machine)
+//
+// These drive the flow exactly as diagnostics.cpp does (action -> feed) and
+// cover the real-hardware scenarios: OFF -> power-on -> READY, a missed READY,
+// a healthy ON engine, the ON-but-both-queries-ERROR recovery, and the bounds.
+// ===========================================================================
+static void test_gnss_ready_off_power_ok_then_ready_urc() {
+  parsers::GnssReadyFlow flow;
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::QueryPowerState,
+                        (int)flow.action());
+
+  flow.feedPowerState(parsers::GnssPowerState::Off);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::SendPowerOn, (int)flow.action());
+
+  flow.feedPowerOn(parsers::GnssCmdOutcome::Accepted);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::WaitReady, (int)flow.action());
+  // "Command accepted" is recorded, but it is NOT readiness on its own.
+  TEST_ASSERT_TRUE(flow.powerOnAccepted());
+  TEST_ASSERT_FALSE(flow.finished());
+  TEST_ASSERT_FALSE(flow.recoveryUsed());
+
+  flow.feedReadyWait(true);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Ready, (int)flow.result());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::Done, (int)flow.action());
+  TEST_ASSERT_TRUE(flow.readyUrcSeen());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssPowerState::Off,
+                        (int)flow.initialPowerState());
+}
+
+static void test_gnss_ready_off_ready_missed_wellformed_fix_is_ready() {
+  parsers::GnssReadyFlow flow;
+  flow.feedPowerState(parsers::GnssPowerState::Off);
+  flow.feedPowerOn(parsers::GnssCmdOutcome::Accepted);
+  flow.feedReadyWait(false);  // READY URC was missed
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::ProbeFixQueries,
+                        (int)flow.action());
+
+  flow.feedProbe(parsers::GnssProbeOutcome::Answered,
+                 parsers::GnssProbeOutcome::Inconclusive);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Ready, (int)flow.result());
+  TEST_ASSERT_TRUE(flow.readyViaWellFormed());
+  TEST_ASSERT_FALSE(flow.recoveryUsed());
+}
+
+static void test_gnss_ready_on_working_queries_no_recovery() {
+  parsers::GnssReadyFlow flow;
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::WaitReady, (int)flow.action());
+  // Already ON: the power-on command is NOT sent at all.
+  TEST_ASSERT_FALSE(flow.powerOnSent());
+
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Answered,
+                 parsers::GnssProbeOutcome::Answered);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Ready, (int)flow.result());
+  TEST_ASSERT_FALSE(flow.recoveryUsed());
+}
+
+static void test_gnss_ready_on_both_error_single_recovery_then_ready() {
+  parsers::GnssReadyFlow flow;
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                 parsers::GnssProbeOutcome::Rejected);
+  // Both queries ERROR on an ON engine -> ONE controlled power-cycle.
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::SendPowerOff, (int)flow.action());
+
+  flow.feedPowerOff(parsers::GnssCmdOutcome::Accepted);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::ConfirmPowerOff,
+                        (int)flow.action());
+  flow.feedPowerState(parsers::GnssPowerState::Off);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::SendPowerOnAgain,
+                        (int)flow.action());
+  flow.feedPowerOn(parsers::GnssCmdOutcome::Accepted);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::WaitReadyAgain,
+                        (int)flow.action());
+
+  flow.feedReadyWait(true);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Ready, (int)flow.result());
+  TEST_ASSERT_TRUE(flow.recoveryUsed());
+}
+
+static void test_gnss_ready_after_recovery_still_error_is_unknown() {
+  parsers::GnssReadyFlow flow;
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                 parsers::GnssProbeOutcome::Rejected);
+  flow.feedPowerOff(parsers::GnssCmdOutcome::Accepted);
+  flow.feedPowerState(parsers::GnssPowerState::Off);
+  flow.feedPowerOn(parsers::GnssCmdOutcome::Accepted);
+  flow.feedReadyWait(false);  // READY missed after recovery too
+  flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                 parsers::GnssProbeOutcome::Rejected);
+
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Unknown, (int)flow.result());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::GiveUp, (int)flow.action());
+  TEST_ASSERT_TRUE(flow.recoveryUsed());
+}
+
+static void test_gnss_ready_recovery_runs_at_most_once() {
+  parsers::GnssReadyFlow flow;
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                 parsers::GnssProbeOutcome::Rejected);
+  flow.feedPowerOff(parsers::GnssCmdOutcome::Accepted);
+  flow.feedPowerState(parsers::GnssPowerState::Off);
+  flow.feedPowerOn(parsers::GnssCmdOutcome::Accepted);
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                 parsers::GnssProbeOutcome::Rejected);
+  // No SECOND power-cycle is ever offered.
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_TRUE(flow.action() != parsers::GnssReadyAction::SendPowerOff);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Unknown, (int)flow.result());
+}
+
+static void test_gnss_ready_probe_rounds_are_bounded() {
+  parsers::GnssReadyPlan plan;
+  plan.maxProbeRounds = 2;
+  plan.allowRecovery = false;
+  parsers::GnssReadyFlow flow(plan);
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  flow.feedReadyWait(false);
+
+  flow.feedProbe(parsers::GnssProbeOutcome::Inconclusive,
+                 parsers::GnssProbeOutcome::Inconclusive);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::ProbeFixQueries,
+                        (int)flow.action());
+  flow.feedProbe(parsers::GnssProbeOutcome::Inconclusive,
+                 parsers::GnssProbeOutcome::Inconclusive);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT(2, (int)flow.probeRounds());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Unknown, (int)flow.result());
+}
+
+static void test_gnss_ready_off_confirm_is_bounded() {
+  parsers::GnssReadyPlan plan;
+  plan.maxOffConfirmAttempts = 2;
+  parsers::GnssReadyFlow flow(plan);
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                 parsers::GnssProbeOutcome::Rejected);
+  flow.feedPowerOff(parsers::GnssCmdOutcome::Accepted);
+
+  // OFF is never observed: the confirm re-query is capped, then it gives up.
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::ConfirmPowerOff,
+                        (int)flow.action());
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT(2, (int)flow.offConfirmAttempts());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Unknown, (int)flow.result());
+}
+
+// ===========================================================================
+// GNSS summary text helpers
+// ===========================================================================
+static void test_gnss_initial_power_state_text_states_off_plainly() {
+  const std::string off =
+      parsers::gnssInitialPowerStateText(parsers::GnssPowerState::Off);
+  TEST_ASSERT_TRUE(off.find("OFF") != std::string::npos);
+  // A normal OFF start must NOT be mislabelled "not understood".
+  TEST_ASSERT_TRUE(off.find("not understood") == std::string::npos);
+
+  const std::string on =
+      parsers::gnssInitialPowerStateText(parsers::GnssPowerState::On);
+  TEST_ASSERT_TRUE(on.find("ON") != std::string::npos);
+
+  const std::string unknown =
+      parsers::gnssInitialPowerStateText(parsers::GnssPowerState::Unknown);
+  TEST_ASSERT_TRUE(unknown.find("not understood") != std::string::npos);
+}
+
+static void test_gnss_nmea_fix_reason_never_claims_sentences_when_none_seen() {
+  const std::string none = parsers::gnssNmeaFixReason(false, false);
+  TEST_ASSERT_TRUE(none.find("sentences seen") == std::string::npos);
+  TEST_ASSERT_TRUE(none.find("not measured") != std::string::npos);
+
+  const std::string seenNoFix = parsers::gnssNmeaFixReason(true, false);
+  TEST_ASSERT_TRUE(seenNoFix.find("sentences seen but no position fix") !=
+                   std::string::npos);
+
+  TEST_ASSERT_TRUE(parsers::gnssNmeaFixReason(true, true).empty());
+}
+
+static void test_gnss_ready_reason_text_distinguishes_the_two_paths() {
+  TEST_ASSERT_TRUE(parsers::gnssReadyReasonText(parsers::GnssReadyReason::ReadyUrc)
+                       .find("READY") != std::string::npos);
+  TEST_ASSERT_TRUE(
+      parsers::gnssReadyReasonText(parsers::GnssReadyReason::WellFormedFix)
+          .find("well-formed") != std::string::npos);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -1632,6 +1834,18 @@ int main(int, char**) {
   RUN_TEST(test_gsv_empty_or_zero_cn0_is_not_a_signal);
   RUN_TEST(test_gsv_multi_sentence_repeated_unique_count_and_stats);
   RUN_TEST(test_gsv_signal_count_never_exceeds_satellites_in_view);
+
+  RUN_TEST(test_gnss_ready_off_power_ok_then_ready_urc);
+  RUN_TEST(test_gnss_ready_off_ready_missed_wellformed_fix_is_ready);
+  RUN_TEST(test_gnss_ready_on_working_queries_no_recovery);
+  RUN_TEST(test_gnss_ready_on_both_error_single_recovery_then_ready);
+  RUN_TEST(test_gnss_ready_after_recovery_still_error_is_unknown);
+  RUN_TEST(test_gnss_ready_recovery_runs_at_most_once);
+  RUN_TEST(test_gnss_ready_probe_rounds_are_bounded);
+  RUN_TEST(test_gnss_ready_off_confirm_is_bounded);
+  RUN_TEST(test_gnss_initial_power_state_text_states_off_plainly);
+  RUN_TEST(test_gnss_nmea_fix_reason_never_claims_sentences_when_none_seen);
+  RUN_TEST(test_gnss_ready_reason_text_distinguishes_the_two_paths);
 
   return UNITY_END();
 }

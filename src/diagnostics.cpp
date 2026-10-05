@@ -414,22 +414,10 @@ void runNetwork(AtClient& at, Report& report) {
 // (AT+CGNSSTST=0) and re-verified on every exit path.
 // ===========================================================================
 
-// "+CGNSSPWR: <pwr>,<...>" where the FIRST field is the power state
-// (0 = off, 1 = on); the later fields are other sub-statuses and are ignored.
-// The actual field rules (single-field and 2..4-field forms, numeric checks)
-// live in parsers::parseGnssPowerState() so they are exercised by the host
-// tests. A missing/invalid answer is UNKNOWN -- never a guessed power state.
-Tri parsePowerState(const std::string& response) {
-  switch (parsers::parseGnssPowerState(response)) {
-    case parsers::GnssPowerState::On:
-      return Tri::Yes;
-    case parsers::GnssPowerState::Off:
-      return Tri::No;
-    case parsers::GnssPowerState::Unknown:
-      return Tri::Unknown;
-  }
-  return Tri::Unknown;
-}
+// "+CGNSSPWR: <pwr>,<...>" where the FIRST field is the power state (0 = off,
+// 1 = on). The field rules live in parsers::parseGnssPowerState() so they are
+// exercised by the host tests; a missing/invalid answer is UNKNOWN -- never a
+// guessed power state.
 
 struct NmeaContext {
   parsers::NmeaSummary summary;
@@ -481,8 +469,11 @@ bool stopNmeaStream(AtClient& at) {
 // Query AT+CGPSINFO once, update the report and print the outcome. Returns the
 // tri-state fix result (also stored in the report). "Query answered" and "fix
 // present" remain separate statements.
-Tri queryCgpsInfo(AtClient& at, Report& report) {
+Tri queryCgpsInfo(AtClient& at, Report& report, bool* wellFormed = nullptr) {
   report.cgpsinfo_measured = true;
+  if (wellFormed != nullptr) {
+    *wellFormed = false;
+  }
   Serial.println(F("  > AT+CGPSINFO  (GPS fix query)"));
   std::string response;
   if (at.send("AT+CGPSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
@@ -493,11 +484,17 @@ Tri queryCgpsInfo(AtClient& at, Report& report) {
       case GnssResult::Ok:
         report.cgpsinfo_fix = Tri::Yes;
         report.cgpsinfo_reason.clear();
+        if (wellFormed != nullptr) {
+          *wellFormed = true;  // a valid, well-formed fix answer
+        }
         Serial.println(F("    -> FIX (validated; coordinates masked)"));
         break;
       case GnssResult::NoFix:
         report.cgpsinfo_fix = Tri::No;
         report.cgpsinfo_reason = "no fix yet (well-formed, empty fields)";
+        if (wellFormed != nullptr) {
+          *wellFormed = true;  // well-formed all-empty answer -> engine is running
+        }
         Serial.println(F("    -> no fix yet (well-formed, empty fields)"));
         break;
       case GnssResult::Malformed:
@@ -532,8 +529,11 @@ Tri queryCgpsInfo(AtClient& at, Report& report) {
 }
 
 // Query AT+CGNSSINFO once (a DIFFERENT command). See queryCgpsInfo().
-Tri queryCgnssInfo(AtClient& at, Report& report) {
+Tri queryCgnssInfo(AtClient& at, Report& report, bool* wellFormed = nullptr) {
   report.cgnssinfo_measured = true;
+  if (wellFormed != nullptr) {
+    *wellFormed = false;
+  }
   Serial.println(F("  > AT+CGNSSINFO  (multi-constellation fix query)"));
   std::string response;
   if (at.send("AT+CGNSSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
@@ -547,10 +547,16 @@ Tri queryCgnssInfo(AtClient& at, Report& report) {
     } else if (info.fix) {
       report.cgnssinfo_fix = Tri::Yes;
       report.cgnssinfo_reason.clear();
+      if (wellFormed != nullptr) {
+        *wellFormed = true;  // a valid, well-formed fix answer
+      }
       Serial.println(F("    -> FIX (validated; coordinates masked)"));
     } else if (info.allEmpty) {
       report.cgnssinfo_fix = Tri::No;
       report.cgnssinfo_reason = "no fix yet (well-formed, empty fields)";
+      if (wellFormed != nullptr) {
+        *wellFormed = true;  // well-formed all-empty answer -> engine is running
+      }
       Serial.println(F("    -> no fix yet (well-formed, empty fields)"));
     } else {
       report.cgnssinfo_fix = Tri::No;
@@ -881,89 +887,291 @@ void runGnssAntennaSignal(AtClient& at, Report& report) {
   // product info is not required for this diagnosis, so it is left out entirely.
 }
 
+// Maps a probe command's result to the pure flow's probe outcome. "Answered"
+// requires a terminal OK AND a well-formed payload; a terminal ERROR is
+// "Rejected"; anything else (timeout/no line/not well-formed) is inconclusive.
+parsers::GnssProbeOutcome probeOutcome(bool ok, at::Status status, bool wellFormed) {
+  if (ok) {
+    return wellFormed ? parsers::GnssProbeOutcome::Answered
+                      : parsers::GnssProbeOutcome::Inconclusive;
+  }
+  if (status == at::Status::ModemError) {
+    return parsers::GnssProbeOutcome::Rejected;
+  }
+  return parsers::GnssProbeOutcome::Inconclusive;
+}
+
+// Maps a terminal command result to the pure flow's command outcome.
+parsers::GnssCmdOutcome commandOutcome(bool ok, at::Status status) {
+  if (ok) {
+    return parsers::GnssCmdOutcome::Accepted;
+  }
+  if (status == at::Status::ModemError) {
+    return parsers::GnssCmdOutcome::Rejected;
+  }
+  return parsers::GnssCmdOutcome::NotAccepted;
+}
+
+// Bounded GNSS readiness sequence. Runs the pure parsers::GnssReadyFlow against
+// the real AT client and records the FOUR separate facts the summary reports:
+// initial power state, power command accepted, engine ready, recovery. Every
+// wait is bounded by appcfg limits AND by the shared 10-minute GNSS deadline,
+// so this can never block. The READY wait uses waitForLine(), which never
+// latches a desync -- a missed URC is NOT a lost AT channel.
+void runGnssReadyFlow(AtClient& at, Report& report, uint32_t gnssStartMs) {
+  parsers::GnssReadyPlan plan;
+  plan.readyWaitMs = appcfg::GNSS_READY_WAIT_MS;
+  plan.offConfirmWaitMs = appcfg::GNSS_POWEROFF_CONFIRM_MS;
+  plan.probeTimeoutMs = appcfg::GNSS_READY_PROBE_TIMEOUT_MS;
+  plan.maxProbeRounds = appcfg::GNSS_READY_MAX_PROBES;
+  plan.maxOffConfirmAttempts = appcfg::GNSS_POWEROFF_MAX_TRIES;
+  plan.allowRecovery = appcfg::GNSS_RECOVERY_ALLOWED;
+
+  parsers::GnssReadyFlow flow(plan);
+  const uint32_t deadlineMs = gnssStartMs + appcfg::GNSS_FIX_RETRY_BUDGET_MS;
+
+  logger::section("6a) GNSS readiness (bounded: READY URC / probes / one recovery)");
+  logger::note("The engine must be READY before NMEA routing. A terminal OK on");
+  logger::note("AT+CGNSSPWR=1 only means 'accepted', NOT 'ready'.");
+
+  std::string response;
+  bool readyInAnswer = false;  // "+CGNSSPWR: READY!" already seen in a response
+
+  while (!flow.finished()) {
+    if (at.desynchronized()) {
+      return;
+    }
+    if (static_cast<int32_t>(deadlineMs - millis()) <= 0) {
+      logger::note("GNSS 10-minute budget reached during the ready flow -> stopping.");
+      return;
+    }
+
+    switch (flow.action()) {
+      case parsers::GnssReadyAction::QueryPowerState:
+      case parsers::GnssReadyAction::ConfirmPowerOff: {
+        const bool confirm =
+            (flow.action() == parsers::GnssReadyAction::ConfirmPowerOff);
+        Serial.println(confirm ? F("  > AT+CGNSSPWR?  (recovery: confirm OFF)")
+                               : F("  > AT+CGNSSPWR?  (GNSS power state)"));
+        std::string resp;
+        parsers::GnssPowerState state = parsers::GnssPowerState::Unknown;
+        if (at.send("AT+CGNSSPWR?", resp, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+          state = parsers::parseGnssPowerState(resp);
+          if (state == parsers::GnssPowerState::On) {
+            Serial.println(F("    GNSS reports: powered ON."));
+          } else if (state == parsers::GnssPowerState::Off) {
+            Serial.println(F("    GNSS reports: powered OFF."));
+          } else {
+            Serial.println(
+                F("    power-state line present but not understood -> UNKNOWN."));
+            printLines(resp);
+          }
+        } else {
+          Serial.print(F("    power-state query did not return OK "));
+          printFailure("", at);
+          if (!resp.empty()) {
+            printLines(resp);
+          }
+          logger::note("This is UNCERTAIN, not proof that GNSS is unsupported.");
+        }
+        if (!confirm) {
+          report.gnss_power_state_measured = true;
+          report.gnss_power_state =
+              (state == parsers::GnssPowerState::On)
+                  ? Tri::Yes
+                  : (state == parsers::GnssPowerState::Off ? Tri::No : Tri::Unknown);
+        }
+        flow.feedPowerState(state);
+        break;
+      }
+
+      case parsers::GnssReadyAction::SendPowerOn:
+      case parsers::GnssReadyAction::SendPowerOnAgain: {
+        const bool again =
+            (flow.action() == parsers::GnssReadyAction::SendPowerOnAgain);
+        report.gnss_power_measured = true;
+        Serial.println(again ? F("  > AT+CGNSSPWR=1  (recovery: power on again)")
+                             : F("  > AT+CGNSSPWR=1  (power on GNSS)"));
+        const bool ok =
+            at.send("AT+CGNSSPWR=1", response, appcfg::AT_TIMEOUT_POWER_MS, 1);
+        if (ok) {
+          report.gnss_power = Tri::Yes;
+          report.gnss_power_cmd_accepted = true;  // accepted, NOT "ready"
+          printLines(response);                   // typically "+CGNSSPWR: READY!"
+          if (response.find("+CGNSSPWR: READY!") != std::string::npos) {
+            readyInAnswer = true;
+          }
+        } else {
+          report.gnss_power = Tri::Unknown;
+          Serial.print(F("    command did not return OK "));
+          printFailure("", at);
+          if (!response.empty()) {
+            printLines(response);
+          }
+          logger::note("ERROR/UNCERTAIN -- this does NOT prove GNSS is unsupported.");
+        }
+        flow.feedPowerOn(commandOutcome(ok, at.lastStatus()));
+        break;
+      }
+
+      case parsers::GnssReadyAction::WaitReady:
+      case parsers::GnssReadyAction::WaitReadyAgain: {
+        bool seen = false;
+        if (readyInAnswer) {
+          Serial.println(
+              F("  '+CGNSSPWR: READY!' was already in the power-on answer."));
+          seen = true;
+          readyInAnswer = false;
+        } else {
+          Serial.print(F("  Waiting for the '+CGNSSPWR: READY!' URC (max "));
+          Serial.print(plan.readyWaitMs / 1000);
+          Serial.println(F(" s)..."));
+          std::string line;
+          seen = at.waitForLine(plan.readyWaitMs, "+CGNSSPWR: READY!", line);
+          if (seen) {
+            Serial.print(F("    -> "));
+            Serial.println(redact(line).c_str());
+          } else {
+            logger::note("No READY URC within the bound; the URC may have been missed");
+            logger::note("(the engine may already be running). This wait NEVER");
+            logger::note("desynchronises the channel -- a bounded probe follows.");
+          }
+        }
+        if (seen) {
+          report.gnss_ready_urc_seen = true;
+        }
+        flow.feedReadyWait(seen);
+        break;
+      }
+
+      case parsers::GnssReadyAction::ProbeFixQueries: {
+        Serial.println(F("  Readiness probe: AT+CGPSINFO + AT+CGNSSINFO"));
+        bool cgpsWellFormed = false;
+        (void)queryCgpsInfo(at, report, &cgpsWellFormed);
+        if (at.desynchronized()) {
+          return;
+        }
+        const at::Status cgpsStatus = at.lastStatus();
+        bool cgnssWellFormed = false;
+        (void)queryCgnssInfo(at, report, &cgnssWellFormed);
+        if (at.desynchronized()) {
+          return;
+        }
+        const at::Status cgnssStatus = at.lastStatus();
+        flow.feedProbe(
+            probeOutcome(cgpsStatus == at::Status::Ok, cgpsStatus, cgpsWellFormed),
+            probeOutcome(cgnssStatus == at::Status::Ok, cgnssStatus, cgnssWellFormed));
+        break;
+      }
+
+      case parsers::GnssReadyAction::SendPowerOff: {
+        Serial.println(
+            F("  > AT+CGNSSPWR=0  (recovery: power-cycle the GNSS engine)"));
+        logger::note("Temporary engine power-cycle only; no persistent setting changes.");
+        report.gnss_recovery_used = true;
+        const bool ok =
+            at.send("AT+CGNSSPWR=0", response, appcfg::AT_TIMEOUT_CMD_MS, 1);
+        if (ok) {
+          printLines(response);
+        } else {
+          Serial.print(F("    command did not return OK "));
+          printFailure("", at);
+        }
+        flow.feedPowerOff(commandOutcome(ok, at.lastStatus()));
+        break;
+      }
+
+      case parsers::GnssReadyAction::Done:
+      case parsers::GnssReadyAction::GiveUp:
+        break;
+    }
+  }
+
+  report.gnss_power_cmd_accepted =
+      report.gnss_power_cmd_accepted || flow.powerOnAccepted();
+  report.gnss_ready_urc_seen = report.gnss_ready_urc_seen || flow.readyUrcSeen();
+  report.gnss_ready_via_wellformed = flow.readyViaWellFormed();
+  report.gnss_recovery_used = report.gnss_recovery_used || flow.recoveryUsed();
+
+  if (flow.finished() && flow.result() == parsers::GnssReadyResult::Ready) {
+    report.gnss_engine_ready = Tri::Yes;
+    Serial.print(F("  GNSS engine READY ("));
+    Serial.print(parsers::gnssReadyReasonText(flow.reason()).c_str());
+    Serial.println(F(")."));
+  } else {
+    report.gnss_engine_ready = Tri::Unknown;
+    if (at.desynchronized()) {
+      logger::note("Readiness UNVERIFIED: the AT channel lost synchronisation.");
+    } else {
+      Serial.println(
+          F("  GNSS engine readiness NOT confirmed within the bounded window."));
+      logger::note("Both position queries kept failing: recording UNKNOWN. The NMEA");
+      logger::note("routing and the 10-minute fix search are SKIPPED -- repeating the");
+      logger::note("same ERROR commands for 10 minutes would say nothing new.");
+    }
+  }
+
+  if (report.gnss_recovery_used) {
+    Serial.print(F("  Recovery power-cycle used ONCE; readiness "));
+    Serial.println(report.gnss_engine_ready == Tri::Yes ? F("restored.")
+                                                        : F("still not confirmed."));
+  }
+}
+
 void runGnss(AtClient& at, Report& report) {
   logger::section("6) GNSS (integrated in the A7670E, controlled over AT)");
   std::string response;
 
-  // --- 6a) Power state (AT+CGNSSPWR?) --------------------------------------
-  report.gnss_power_state_measured = true;
-  Serial.println(F("  > AT+CGNSSPWR?  (GNSS power state)"));
-  if (at.send("AT+CGNSSPWR?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
-    report.gnss_power_state = parsePowerState(response);
-    if (report.gnss_power_state == Tri::Yes) {
-      Serial.println(F("    GNSS reports: powered ON."));
-    } else if (report.gnss_power_state == Tri::No) {
-      Serial.println(F("    GNSS reports: powered OFF."));
-    } else {
-      Serial.println(F("    power-state line present but not understood -> UNKNOWN."));
-      printLines(response);
-    }
-  } else {
-    report.gnss_power_state = Tri::Unknown;
-    Serial.print(F("    power-state query did not return OK "));
-    printFailure("", at);
-    if (!response.empty()) {
-      printLines(response);
-    }
-    logger::note("This is UNCERTAIN, not proof that GNSS is unsupported.");
-  }
+  // The SINGLE 10-minute GNSS budget starts NOW and covers the WHOLE section:
+  // the readiness flow, the recovery power-cycle and the fix search. Every wait
+  // is clipped to this one deadline (see runGnssFixRetries / config.h).
+  const uint32_t gnssStartMs = millis();
+
+  // --- 6a) Bounded readiness flow (state ON/OFF, READY URC, probes, recovery) -
+  runGnssReadyFlow(at, report, gnssStartMs);
 
   if (at.desynchronized()) {
     return;  // caller reports the remaining checks as SKIP
   }
 
-  // --- 6b) Power on if needed (AT+CGNSSPWR=1) ------------------------------
-  report.gnss_power_measured = true;
-  if (report.gnss_power_state == Tri::Yes) {
-    report.gnss_power = Tri::Yes;
-    Serial.println(F("  GNSS already powered; AT+CGNSSPWR=1 not needed."));
-  } else {
-    Serial.println(F("  > AT+CGNSSPWR=1  (power on GNSS)"));
-    if (at.send("AT+CGNSSPWR=1", response, appcfg::AT_TIMEOUT_POWER_MS, 1)) {
-      report.gnss_power = Tri::Yes;
-      printLines(response);  // typically "+CGNSSPWR: READY!"
-    } else {
-      report.gnss_power = Tri::Unknown;
-      Serial.print(F("    command did not return OK "));
-      printFailure("", at);
-      if (!response.empty()) {
-        printLines(response);
-      }
-      logger::note("ERROR/UNCERTAIN -- this does NOT prove GNSS is unsupported.");
-      logger::note("The command may be absent in this firmware, or the module was busy.");
-    }
-  }
-
-  if (at.desynchronized()) {
-    return;
-  }
-
   // --- 6b2) Antenna & GNSS configuration (READ-ONLY) -----------------------
-  // Run BEFORE the fix-search budget starts so these read-only queries do not
-  // consume the 10-minute GNSS search budget.
+  // Informational read-only queries; they WRITE nothing and consume little of the
+  // shared budget. Run after the ready flow so they cannot hide the READY URC.
   runGnssAntennaSignal(at, report);
 
   if (at.desynchronized()) {
     return;
   }
 
-  // The single 10-minute search budget starts NOW: GNSS has just been powered
-  // on (or was already on). Every GNSS query below -- including the bounded
-  // fix search at the end -- shares this one deadline.
-  const uint32_t gnssStartMs = millis();
+  // The GNSS section reached the NMEA / fix-search decision point.
+  report.gnss_search_reached = true;
 
-  // --- 6c) AT+CGPSINFO: support and fix, kept separate ---------------------
-  (void)queryCgpsInfo(at, report);
-
-  if (at.desynchronized()) {
+  // --- 6c/6d GATE: never route NMEA or search for a fix on an engine that was
+  //             never confirmed READY. This is the fix for the real-hardware
+  //             case where both position queries kept returning ERROR.
+  if (report.gnss_engine_ready != Tri::Yes) {
+    report.gnss_nmea_skipped = true;
+    report.nmea_stream = Tri::Unknown;
+    report.nmea_fix = Tri::Unknown;
+    logger::note("Skipping the NMEA port routing and the 10-minute fix search: the");
+    logger::note("GNSS engine was never confirmed ready. The failing ERROR queries");
+    logger::note("are NOT repeated for 10 minutes.");
     return;
   }
 
-  // --- 6d) AT+CGNSSINFO: a DIFFERENT command, reported separately ----------
-  (void)queryCgnssInfo(at, report);
-
-  if (at.desynchronized()) {
-    return;
+  // When readiness was confirmed by the READY URC (so NO probe ran), take ONE
+  // explicit fix measurement so the report still carries CGPSINFO/CGNSSINFO.
+  if (!report.cgpsinfo_measured) {
+    (void)queryCgpsInfo(at, report);
+    if (at.desynchronized()) {
+      return;
+    }
+  }
+  if (!report.cgnssinfo_measured) {
+    (void)queryCgnssInfo(at, report);
+    if (at.desynchronized()) {
+      return;
+    }
   }
 
   // --- 6e) Route NMEA to the ESP32 UART (AT+CGNSSPORTSWITCH=0,1) -----------
@@ -1710,6 +1918,11 @@ void summaryGnssSearch(const Report& report) {
                     : "not measured");
     return;
   }
+  if (report.gnss_nmea_skipped) {
+    summaryLine("GNSS 10-min fix search", Outcome::Skip,
+                "engine not ready -> NMEA + fix search skipped");
+    return;
+  }
   if (!report.gnss_search_ran) {
     summaryLine("GNSS 10-min fix search", Outcome::Skip,
                 "not needed: a validated fix was already obtained");
@@ -1877,19 +2090,56 @@ void printSummary(const Report& report) {
                                            : report.http_reason);
   }
 
+  // --- GNSS readiness: FOUR separate, accurate facts ------------------------
+  // (1) Initial power state. A normal OFF start is stated plainly ("initially
+  //     OFF"), never mislabelled as "not understood".
   if (!report.gnss_power_state_measured) {
-    summaryLine("GNSS power state (AT+CGNSSPWR?)", Outcome::Skip,
+    summaryLine("GNSS initial power state (AT+CGNSSPWR?)", Outcome::Skip,
                 settleReason(report, false, false, "not reported"));
+  } else if (report.gnss_power_state == Tri::Unknown) {
+    summaryLine("GNSS initial power state (AT+CGNSSPWR?)", Outcome::Unknown,
+                parsers::gnssInitialPowerStateText(parsers::GnssPowerState::Unknown));
   } else {
-    summaryLine("GNSS power state (AT+CGNSSPWR?)", outcomeFromTri(report.gnss_power_state),
-                "power state not understood / not reported");
+    const parsers::GnssPowerState s =
+        (report.gnss_power_state == Tri::Yes) ? parsers::GnssPowerState::On
+                                              : parsers::GnssPowerState::Off;
+    summaryLine("GNSS initial power state (AT+CGNSSPWR?)", Outcome::Pass,
+                parsers::gnssInitialPowerStateText(s));
   }
+  // (2) Power command accepted -- explicitly NOT the same as "engine ready".
   if (!report.gnss_power_measured) {
-    summaryLine("GNSS power on (AT+CGNSSPWR=1)", Outcome::Skip,
-                settleReason(report, false, false, "not reported"));
+    summaryLine("GNSS power command accepted (AT+CGNSSPWR=1)", Outcome::Skip,
+                settleReason(report, false, false,
+                             "not needed: the engine was already ON"));
+  } else if (report.gnss_power_cmd_accepted) {
+    summaryLine("GNSS power command accepted (AT+CGNSSPWR=1)", Outcome::Pass,
+                "accepted (terminal OK) -- NOT proof that the engine is ready");
   } else {
-    summaryLine("GNSS power on (AT+CGNSSPWR=1)", outcomeFromTri(report.gnss_power),
-                "command errored -> support UNKNOWN (not 'unsupported')");
+    summaryLine("GNSS power command accepted (AT+CGNSSPWR=1)", Outcome::Unknown,
+                "command errored -> acceptance UNKNOWN (not 'unsupported')");
+  }
+  // (3) Engine ready -- the ONLY fact that gates NMEA routing / fix search.
+  if (report.gnss_engine_ready == Tri::Yes) {
+    const parsers::GnssReadyReason why =
+        report.gnss_ready_urc_seen ? parsers::GnssReadyReason::ReadyUrc
+                                   : parsers::GnssReadyReason::WellFormedFix;
+    summaryLine("GNSS engine ready", Outcome::Pass, parsers::gnssReadyReasonText(why));
+  } else if (report.gnss_nmea_skipped || report.gnss_engine_ready == Tri::Unknown) {
+    summaryLine("GNSS engine ready", Outcome::Unknown,
+                "not confirmed within the bounded window; NMEA + fix search skipped");
+  } else {
+    summaryLine("GNSS engine ready", outcomeFromTri(report.gnss_engine_ready),
+                "not confirmed");
+  }
+  // (4) Recovery power-cycle -- at most ONE, reported separately.
+  if (!report.gnss_recovery_used) {
+    summaryLine("GNSS recovery power-cycle", Outcome::Skip, "not needed");
+  } else if (report.gnss_engine_ready == Tri::Yes) {
+    summaryLine("GNSS recovery power-cycle", Outcome::Pass,
+                "the single controlled power-cycle restored readiness");
+  } else {
+    summaryLine("GNSS recovery power-cycle", Outcome::Unknown,
+                "ran ONCE but readiness was still not confirmed");
   }
   // AT+CGNSSPORTSWITCH=0,1 routes NMEA BEFORE AT+CGNSSTST=1. A rejected command
   // is reported as UNKNOWN, never as a false PASS.
@@ -1927,8 +2177,12 @@ void printSummary(const Report& report) {
   } else {
     summaryLine("GNSS NMEA stream (AT+CGNSSTST)", outcomeFromTri(report.nmea_stream),
                 "no recognised NMEA sentence within the bounded window");
+    // Never claim "sentences seen" when NO sentence was seen at all: the exact
+    // wording is chosen by the host-tested helper.
+    const bool anySentence = (report.nmea_stream == Tri::Yes);
     summaryLine("GNSS NMEA fix", outcomeFromTri(report.nmea_fix),
-                "sentences seen but no position fix");
+                parsers::gnssNmeaFixReason(anySentence,
+                                           report.nmea_fix == Tri::Yes));
     // Signal strength: PASS only when a real C/N0 was measured; otherwise
     // UNKNOWN, explicitly reporting that no signal level was available.
     if (report.nmea_max_snr >= 0) {

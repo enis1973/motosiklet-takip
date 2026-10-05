@@ -1443,6 +1443,209 @@ UrcText parseUrcText(const std::string& response, const char* token) {
 }
 
 // ---------------------------------------------------------------------------
+// Bounded GNSS ready flow
+// ---------------------------------------------------------------------------
+
+const char* gnssReadyActionText(GnssReadyAction action) {
+  switch (action) {
+    case GnssReadyAction::QueryPowerState:
+      return "query power state";
+    case GnssReadyAction::SendPowerOn:
+      return "power on (AT+CGNSSPWR=1)";
+    case GnssReadyAction::WaitReady:
+      return "wait for +CGNSSPWR: READY!";
+    case GnssReadyAction::ProbeFixQueries:
+      return "probe fix queries (AT+CGPSINFO/AT+CGNSSINFO)";
+    case GnssReadyAction::SendPowerOff:
+      return "recovery: power off (AT+CGNSSPWR=0)";
+    case GnssReadyAction::ConfirmPowerOff:
+      return "recovery: confirm OFF (AT+CGNSSPWR?)";
+    case GnssReadyAction::SendPowerOnAgain:
+      return "recovery: power on again (AT+CGNSSPWR=1)";
+    case GnssReadyAction::WaitReadyAgain:
+      return "recovery: wait for +CGNSSPWR: READY!";
+    case GnssReadyAction::Done:
+      return "done (ready)";
+    case GnssReadyAction::GiveUp:
+      return "give up (UNKNOWN)";
+  }
+  return "?";
+}
+
+GnssReadyFlow::GnssReadyFlow(const GnssReadyPlan& plan) : _plan(plan) {}
+
+void GnssReadyFlow::finish(GnssReadyResult result, GnssReadyReason reason) {
+  _result = result;
+  _reason = reason;
+  _state = State::Finished;
+  _action = (result == GnssReadyResult::Ready) ? GnssReadyAction::Done
+                                               : GnssReadyAction::GiveUp;
+}
+
+void GnssReadyFlow::beginProbe() {
+  _action = GnssReadyAction::ProbeFixQueries;
+  _state = State::Probing;
+}
+
+void GnssReadyFlow::feedPowerState(GnssPowerState state) {
+  if (_state == State::AwaitInitialPower) {
+    _initialState = state;
+    // Power on only when the engine is not already ON, and only ONCE: a redundant
+    // AT+CGNSSPWR=1 must never be piled on top of one already sent.
+    if (state != GnssPowerState::On && !_powerOnSent) {
+      _powerOnSent = true;  // recorded as sent; the outcome arrives via feedPowerOn()
+      _action = GnssReadyAction::SendPowerOn;
+      _state = State::AwaitPowerOn;
+    } else {
+      _action = GnssReadyAction::WaitReady;
+      _state = State::AwaitReady;
+    }
+    return;
+  }
+
+  if (_state == State::AwaitOffConfirm) {
+    if (state == GnssPowerState::Off) {
+      _action = GnssReadyAction::SendPowerOnAgain;
+      _state = State::AwaitPowerOnAgain;
+      return;
+    }
+    // OFF not observed yet (still ON, or unreadable): re-query, but only within
+    // the hard attempt cap, then give up rather than loop.
+    ++_offConfirmAttempts;
+    if (_offConfirmAttempts < _plan.maxOffConfirmAttempts) {
+      _action = GnssReadyAction::ConfirmPowerOff;
+      return;  // state stays AwaitOffConfirm
+    }
+    finish(GnssReadyResult::Unknown, GnssReadyReason::None);
+    return;
+  }
+  // Any other state: ignore (the caller only feeds the result of the action it
+  // was given, so a stray feed cannot corrupt the sequence).
+}
+
+void GnssReadyFlow::feedPowerOn(GnssCmdOutcome outcome) {
+  if (_state != State::AwaitPowerOn && _state != State::AwaitPowerOnAgain) {
+    return;
+  }
+  _powerOnSent = true;
+  if (outcome == GnssCmdOutcome::Accepted) {
+    // "Accepted" is recorded for the summary, but deliberately NOT treated as
+    // readiness: only the READY URC or a well-formed fix answer can do that.
+    _powerOnAccepted = true;
+  }
+  if (_state == State::AwaitPowerOnAgain) {
+    _action = GnssReadyAction::WaitReadyAgain;
+    _state = State::AwaitReadyAgain;
+  } else {
+    _action = GnssReadyAction::WaitReady;
+    _state = State::AwaitReady;
+  }
+}
+
+void GnssReadyFlow::feedReadyWait(bool readySeen) {
+  if (_state != State::AwaitReady && _state != State::AwaitReadyAgain) {
+    return;
+  }
+  if (readySeen) {
+    finish(GnssReadyResult::Ready, GnssReadyReason::ReadyUrc);
+    return;
+  }
+  // The READY URC may have been missed (already consumed, or the engine was
+  // already running): fall back to bounded readiness probes instead of assuming
+  // failure. A missed URC is NOT a lost-sync condition.
+  beginProbe();
+}
+
+void GnssReadyFlow::feedPowerOff(GnssCmdOutcome outcome) {
+  if (_state != State::AwaitPowerOff) {
+    return;
+  }
+  _recoveryUsed = true;  // the controlled power-cycle is consumed at most once
+  if (outcome == GnssCmdOutcome::Accepted) {
+    _action = GnssReadyAction::ConfirmPowerOff;
+    _state = State::AwaitOffConfirm;
+    return;
+  }
+  finish(GnssReadyResult::Unknown, GnssReadyReason::None);
+}
+
+void GnssReadyFlow::feedProbe(GnssProbeOutcome cgps, GnssProbeOutcome cgnss) {
+  if (_state != State::Probing) {
+    return;
+  }
+  ++_probeRounds;
+
+  // A well-formed answer from EITHER command proves the engine is running, even
+  // when the READY URC was never seen.
+  if (cgps == GnssProbeOutcome::Answered || cgnss == GnssProbeOutcome::Answered) {
+    finish(GnssReadyResult::Ready, GnssReadyReason::WellFormedFix);
+    return;
+  }
+
+  const bool bothRejected = (cgps == GnssProbeOutcome::Rejected) &&
+                            (cgnss == GnssProbeOutcome::Rejected);
+  if (bothRejected) {
+    // The exact real-hardware failure: state ON, yet BOTH position queries were
+    // rejected. Apply ONE controlled power-cycle, but only if the engine reported
+    // ON initially and no recovery has run yet.
+    if (_plan.allowRecovery && !_recoveryUsed &&
+        _initialState == GnssPowerState::On) {
+      _action = GnssReadyAction::SendPowerOff;
+      _state = State::AwaitPowerOff;
+      return;
+    }
+    finish(GnssReadyResult::Unknown, GnssReadyReason::None);
+    return;
+  }
+
+  // Mixed/inconclusive round: retry the probe, but only within the hard cap.
+  if (_probeRounds < _plan.maxProbeRounds) {
+    _action = GnssReadyAction::ProbeFixQueries;
+    return;  // state stays Probing
+  }
+  finish(GnssReadyResult::Unknown, GnssReadyReason::None);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic summary text helpers
+// ---------------------------------------------------------------------------
+
+std::string gnssInitialPowerStateText(GnssPowerState state) {
+  switch (state) {
+    case GnssPowerState::On:
+      return "initially ON";
+    case GnssPowerState::Off:
+      return "initially OFF";
+    case GnssPowerState::Unknown:
+      return "not understood / not reported";
+  }
+  return "not understood / not reported";
+}
+
+std::string gnssReadyReasonText(GnssReadyReason reason) {
+  switch (reason) {
+    case GnssReadyReason::ReadyUrc:
+      return "confirmed by the +CGNSSPWR: READY! URC";
+    case GnssReadyReason::WellFormedFix:
+      return "confirmed by a well-formed fix answer";
+    case GnssReadyReason::None:
+      return "not confirmed within the bounded window";
+  }
+  return "not confirmed within the bounded window";
+}
+
+std::string gnssNmeaFixReason(bool anySentenceSeen, bool fixConfirmed) {
+  if (fixConfirmed) {
+    return "";  // a PASS prints no reason
+  }
+  if (anySentenceSeen) {
+    return "sentences seen but no position fix";
+  }
+  // No sentence at all: the "sentences seen but no fix" wording would be a lie.
+  return "NMEA not seen / fix not measured";
+}
+
+// ---------------------------------------------------------------------------
 // Diagnostic summary resolution
 // ---------------------------------------------------------------------------
 

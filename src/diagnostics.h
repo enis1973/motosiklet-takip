@@ -115,6 +115,17 @@ struct Report {
   Tri gnss_power_state = Tri::Unknown;  // AT+CGNSSPWR?   (power state)
   Tri gnss_power = Tri::Unknown;        // AT+CGNSSPWR=1  (power-on command)
 
+  // GNSS readiness (bounded ready flow). "Command accepted" and "engine ready"
+  // are kept STRICTLY apart: a terminal OK on AT+CGNSSPWR=1 is NOT readiness --
+  // only the "+CGNSSPWR: READY!" URC or a well-formed CGPSINFO/CGNSSINFO answer
+  // is. These four facts are reported separately in the summary.
+  bool gnss_power_cmd_accepted = false;   // AT+CGNSSPWR=1 returned a terminal OK
+  Tri  gnss_engine_ready = Tri::Unknown;  // readiness confirmed (URC / fix answer)
+  bool gnss_ready_urc_seen = false;       // "+CGNSSPWR: READY!" observed
+  bool gnss_ready_via_wellformed = false; // readiness inferred from a fix answer
+  bool gnss_recovery_used = false;        // the ONE controlled power-cycle ran
+  bool gnss_nmea_skipped = false;         // NMEA + fix search skipped (not ready)
+
   // AT+CGNSSPORTSWITCH=0,1 -- route NMEA to the UART the ESP32 is on. A
   // rejected/unsupported command is UNKNOWN (never a false PASS), and the
   // sequence continues safely.

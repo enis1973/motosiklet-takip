@@ -626,6 +626,27 @@ static void test_wait_for_line_on_desynced_channel_reads_nothing() {
   TEST_ASSERT_TRUE(line.empty());
 }
 
+static void test_gnss_ready_wait_timeout_does_not_desync_and_next_command_works() {
+  MockStream stream;
+  stream.feed("noise line\r\n");  // never the awaited READY URC
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string line;
+
+  // A bounded wait for the GNSS "+CGNSSPWR: READY!" URC times out...
+  TEST_ASSERT_FALSE(client.waitForLine(300, "+CGNSSPWR: READY!", line));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Timeout, (int)client.lastStatus());
+  // ...but an unsolicited wait NEVER latches a desynchronised channel.
+  TEST_ASSERT_FALSE(client.desynchronized());
+
+  // A following command still goes out and succeeds: the READY wait did not
+  // poison the channel, so the diagnostic can safely probe afterwards.
+  stream.answerOnWrite("+CGPSINFO: ,,,,,,,,\r\nOK\r\n");
+  std::string response;
+  TEST_ASSERT_TRUE(client.send("AT+CGPSINFO", response, 1000, 0));
+  TEST_ASSERT_TRUE(stream.tx().find("AT+CGPSINFO") != std::string::npos);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -657,6 +678,7 @@ int main(int, char**) {
   RUN_TEST(test_wait_for_line_times_out_bounded_and_does_not_latch_desync);
   RUN_TEST(test_wait_for_line_rejects_empty_token);
   RUN_TEST(test_wait_for_line_on_desynced_channel_reads_nothing);
+  RUN_TEST(test_gnss_ready_wait_timeout_does_not_desync_and_next_command_works);
 
   return UNITY_END();
 }

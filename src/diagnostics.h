@@ -9,7 +9,26 @@
 // Diagnostics-only first release.
 //
 // It READ-ONLY inspects: modem AT link, modem/firmware info, IMEI (AT+CGSN),
-// SIM status, network registration/signal and GNSS.
+// SIM status, network registration/signal, packet-data/PDP context state and
+// GNSS.
+//
+// The packet-data stage is the first, READ-ONLY part of the IoT-SIM packet
+// diagnosis: it only QUERIES AT+CGATT?, AT+CGDCONT?, AT+CGACT? and (if the
+// build supports it) AT+CNACT?. It never writes/changes the APN, never
+// activates/deactivates a context and never opens a ping/DNS/HTTP/MQTT/Traccar
+// connection. Only the context id, the PDP type, whether an APN is defined and
+// the attached/active state are reported; APN values and assigned IP addresses
+// are masked. A command that returns ERROR (for example an unsupported
+// AT+CNACT?) is reported as UNKNOWN -- never as a false PASS.
+//
+// When (and only when) the modem is attached AND a PDP context is active, a
+// small BOUNDED HTTP transport check runs: AT+HTTPINIT, AT+HTTPPARA="URL",
+// AT+HTTPACTION=0 for a single GET to a fixed URL, then AT+HTTPTERM on every
+// path. The HTTP response body is not read from the modem or printed by the
+// ESP32, and no IMEI/coordinates/APN/device data is sent: only the HTTP status
+// code and the response LENGTH are measured. A valid
+// HTTP status (100..599) is transport PASS; a rejected/unsupported command is
+// UNKNOWN; a timeout or a failed request is reported honestly, never as a PASS.
 //
 // The GNSS part is a BOUNDED investigation that separates a QUERY/software
 // problem from a SATELLITE-signal problem: it reads the GNSS power state
@@ -125,6 +144,41 @@ struct Report {
     return (creg.present && creg.parsed) || (cgreg.present && cgreg.parsed) ||
            (cereg.present && cereg.parsed);
   }
+
+  // Packet data / PDP context (READ-ONLY) -----------------------------------
+  // AT+CGATT? -- attachment to the packet data network (separate from, and more
+  // specific than, the registration state above).
+  bool pd_attached_queried = false;
+  Tri pd_attached = Tri::Unknown;
+
+  // AT+CGDCONT? -- defined PDP contexts. Only the context id, the PDP type and
+  // whether a non-empty APN is defined are kept; the APN VALUE is never stored.
+  bool pd_cgdcont_queried = false;
+  int pd_cgdcont_contexts = 0;
+  std::string pd_cgdcont_summary;  // "cid=<id> pdp=<type> apn=present|absent"
+
+  // AT+CGACT? -- PDP context activation. Only id + active/inactive are kept.
+  bool pd_cgact_queried = false;
+  int pd_cgact_active = 0;
+  int pd_cgact_total = 0;
+  std::string pd_cgact_summary;
+
+  // AT+CNACT? -- optional data-context state. A rejected command (ERROR) leaves
+  // support/state UNKNOWN -- never a false PASS and never "inactive".
+  bool pd_cnact_queried = false;
+  bool pd_cnact_supported = false;
+  Tri pd_cnact_active = Tri::Unknown;
+  std::string pd_cnact_summary;
+
+  // Internet transport (READ-ONLY HTTP status) ------------------------------
+  // Runs ONLY when AT+CGATT? is attached AND at least one PDP context is active.
+  bool http_ran = false;       // preconditions met and the check started
+  bool http_skipped = false;   // preconditions not met -> not measured
+  bool http_supported = true;  // false when AT+HTTPINIT / AT+HTTPPARA is rejected
+  Tri http_transport = Tri::Unknown;  // Yes = a valid HTTP status was received
+  int http_status = -1;        // HTTP status code (0 = request failed)
+  int http_datalen = -1;       // response body length in bytes (not read here)
+  std::string http_reason;     // explanation for non-Pass outcomes
 };
 
 // Runs the full diagnostic sequence once. Bounded: it always returns.

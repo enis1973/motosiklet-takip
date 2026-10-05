@@ -919,6 +919,287 @@ static void test_fix_retry_plan_clips_the_wait_and_stops_at_the_deadline() {
   TEST_ASSERT_FALSE(parsers::planFixRetry(plan, 20, 0, wait));
 }
 
+// ===========================================================================
+// Packet data -- attach state (AT+CGATT?)
+// ===========================================================================
+static void test_cgatt_attached_is_attached() {
+  TEST_ASSERT_EQUAL_INT((int)parsers::AttachState::Attached,
+                        (int)parsers::parseCgatt("+CGATT: 1\r\nOK\r\n"));
+}
+
+static void test_cgatt_detached_is_detached() {
+  TEST_ASSERT_EQUAL_INT((int)parsers::AttachState::Detached,
+                        (int)parsers::parseCgatt("+CGATT: 0\r\nOK\r\n"));
+}
+
+static void test_cgatt_unknown_for_missing_or_bad_values() {
+  // No attach-state line at all -> UNKNOWN (never "detached").
+  TEST_ASSERT_EQUAL_INT((int)parsers::AttachState::Unknown,
+                        (int)parsers::parseCgatt("OK\r\n"));
+  // Empty first field.
+  TEST_ASSERT_EQUAL_INT((int)parsers::AttachState::Unknown,
+                        (int)parsers::parseCgatt("+CGATT: \r\nOK\r\n"));
+  // Value outside 0..1.
+  TEST_ASSERT_EQUAL_INT((int)parsers::AttachState::Unknown,
+                        (int)parsers::parseCgatt("+CGATT: 2\r\nOK\r\n"));
+  // Non-numeric.
+  TEST_ASSERT_EQUAL_INT((int)parsers::AttachState::Unknown,
+                        (int)parsers::parseCgatt("+CGATT: x\r\nOK\r\n"));
+}
+
+// ===========================================================================
+// Packet data -- PDP contexts (AT+CGDCONT?)
+//
+// The APN VALUE must never be retained; only cid, PDP type and APN presence.
+// ===========================================================================
+static void test_cgdcont_single_context_is_parsed() {
+  parsers::PdpContexts out;
+  const std::string response =
+      "+CGDCONT: 1,\"IP\",\"internet\",\"0.0.0.0\",0,0,0,0\r\nOK\r\n";
+  TEST_ASSERT_TRUE(parsers::parseCgdcont(response, out));
+  TEST_ASSERT_TRUE(out.present);
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_EQUAL_INT(1, out.items[0].cid);
+  TEST_ASSERT_EQUAL_STRING("IP", out.items[0].pdpType.c_str());
+  TEST_ASSERT_TRUE(out.items[0].apnPresent);
+  TEST_ASSERT_TRUE(out.items[0].parsed);
+}
+
+static void test_cgdcont_empty_apn_is_absent() {
+  parsers::PdpContexts out;
+  const std::string response =
+      "+CGDCONT: 1,\"IP\",\"\",\"0.0.0.0\",0,0,0,0\r\nOK\r\n";
+  TEST_ASSERT_TRUE(parsers::parseCgdcont(response, out));
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_FALSE(out.items[0].apnPresent);
+  TEST_ASSERT_EQUAL_STRING("IP", out.items[0].pdpType.c_str());
+}
+
+static void test_cgdcont_multiple_contexts_are_kept_apart() {
+  parsers::PdpContexts out;
+  const std::string response =
+      "+CGDCONT: 1,\"IP\",\"internet\",\"0.0.0.0\",0,0,0,0\r\n"
+      "+CGDCONT: 2,\"IPV4V6\",\"ims\",\"0.0.0.0\",0,0,0,0\r\n"
+      "OK\r\n";
+  TEST_ASSERT_TRUE(parsers::parseCgdcont(response, out));
+  TEST_ASSERT_EQUAL_INT(2, (int)out.items.size());
+  TEST_ASSERT_EQUAL_INT(1, out.items[0].cid);
+  TEST_ASSERT_EQUAL_STRING("IP", out.items[0].pdpType.c_str());
+  TEST_ASSERT_TRUE(out.items[0].apnPresent);
+  TEST_ASSERT_EQUAL_INT(2, out.items[1].cid);
+  TEST_ASSERT_EQUAL_STRING("IPV4V6", out.items[1].pdpType.c_str());
+  TEST_ASSERT_TRUE(out.items[1].apnPresent);
+}
+
+static void test_cgdcont_missing_line_is_reported_absent() {
+  parsers::PdpContexts out;
+  TEST_ASSERT_FALSE(parsers::parseCgdcont("OK\r\n", out));
+  TEST_ASSERT_FALSE(out.present);
+  TEST_ASSERT_TRUE(out.detail.size() > 0);
+}
+
+static void test_cgdcont_bad_cid_is_not_parsed() {
+  parsers::PdpContexts out;
+  const std::string response =
+      "+CGDCONT: abc,\"IP\",\"internet\",\"0.0.0.0\",0,0,0,0\r\nOK\r\n";
+  TEST_ASSERT_TRUE(parsers::parseCgdcont(response, out));
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_FALSE(out.items[0].parsed);
+  TEST_ASSERT_EQUAL_INT(-1, out.items[0].cid);
+}
+
+static void test_cgdcont_over_long_cid_is_rejected_not_wrapped() {
+  parsers::PdpContexts out;
+  const std::string response =
+      "+CGDCONT: 99999999999999999999,\"IP\",\"internet\",\"0.0.0.0\"\r\nOK\r\n";
+  TEST_ASSERT_TRUE(parsers::parseCgdcont(response, out));
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_FALSE(out.items[0].parsed);
+  TEST_ASSERT_EQUAL_INT(-1, out.items[0].cid);  // rejected, never wrapped
+}
+
+// ===========================================================================
+// Packet data -- context activation (AT+CGACT?)
+// ===========================================================================
+static void test_cgact_active_and_inactive_contexts() {
+  parsers::PdpActivations out;
+  const std::string response = "+CGACT: 1,1\r\n+CGACT: 2,0\r\nOK\r\n";
+  TEST_ASSERT_TRUE(parsers::parseCgact(response, out));
+  TEST_ASSERT_TRUE(out.present);
+  TEST_ASSERT_EQUAL_INT(2, (int)out.items.size());
+  TEST_ASSERT_TRUE(out.items[0].parsed);
+  TEST_ASSERT_EQUAL_INT(1, out.items[0].cid);
+  TEST_ASSERT_EQUAL_INT(1, out.items[0].state);
+  TEST_ASSERT_TRUE(out.items[1].parsed);
+  TEST_ASSERT_EQUAL_INT(0, out.items[1].state);
+}
+
+static void test_cgact_invalid_state_is_not_parsed() {
+  parsers::PdpActivations out;
+  TEST_ASSERT_TRUE(parsers::parseCgact("+CGACT: 1,2\r\nOK\r\n", out));
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_FALSE(out.items[0].parsed);
+  TEST_ASSERT_EQUAL_INT(1, out.items[0].cid);
+}
+
+static void test_cgact_missing_line_is_absent() {
+  parsers::PdpActivations out;
+  TEST_ASSERT_FALSE(parsers::parseCgact("OK\r\n", out));
+  TEST_ASSERT_FALSE(out.present);
+}
+
+// ===========================================================================
+// Packet data -- data context (AT+CNACT?, optional build)
+// ===========================================================================
+static void test_cnact_active_with_ip_keeps_presence_not_the_address() {
+  parsers::DataContexts out;
+  const std::string response = "+CNACT: 0,1,\"10.88.19.216\"\r\nOK\r\n";
+  TEST_ASSERT_TRUE(parsers::parseCnact(response, out));
+  TEST_ASSERT_TRUE(out.present);
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_EQUAL_INT(0, out.items[0].cid);
+  TEST_ASSERT_TRUE(out.items[0].stateParsed);
+  TEST_ASSERT_EQUAL_INT(1, out.items[0].state);
+  TEST_ASSERT_TRUE(out.items[0].ipPresent);
+}
+
+static void test_cnact_zero_address_is_not_a_present_ip() {
+  parsers::DataContexts out;
+  TEST_ASSERT_TRUE(parsers::parseCnact("+CNACT: 0,0,\"0.0.0.0\"\r\nOK\r\n", out));
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_TRUE(out.items[0].stateParsed);
+  TEST_ASSERT_EQUAL_INT(0, out.items[0].state);
+  TEST_ASSERT_FALSE(out.items[0].ipPresent);
+}
+
+static void test_cnact_missing_line_reports_support_unknown() {
+  parsers::DataContexts out;
+  TEST_ASSERT_FALSE(parsers::parseCnact("OK\r\n", out));
+  TEST_ASSERT_FALSE(out.present);
+  TEST_ASSERT_TRUE(out.detail.size() > 0);
+}
+
+static void test_cnact_bad_state_is_not_parsed() {
+  parsers::DataContexts out;
+  TEST_ASSERT_TRUE(parsers::parseCnact("+CNACT: 0,x\r\nOK\r\n", out));
+  TEST_ASSERT_EQUAL_INT(1, (int)out.items.size());
+  TEST_ASSERT_FALSE(out.items[0].stateParsed);
+}
+
+// ===========================================================================
+// Privacy -- APN/IP masking and IP redaction
+// ===========================================================================
+static void test_mask_apn_hides_value_and_length() {
+  TEST_ASSERT_EQUAL_STRING("***", parsers::maskApn("internet").c_str());
+  TEST_ASSERT_EQUAL_STRING(
+      "***", parsers::maskApn("very.long.apn.example.carrier.net").c_str());
+  TEST_ASSERT_EQUAL_STRING("", parsers::maskApn("").c_str());
+}
+
+static void test_mask_ip_hides_real_address_but_not_the_sentinels() {
+  TEST_ASSERT_EQUAL_STRING("***", parsers::maskIpAddress("10.88.19.216").c_str());
+  TEST_ASSERT_EQUAL_STRING("", parsers::maskIpAddress("0.0.0.0").c_str());
+  TEST_ASSERT_EQUAL_STRING("", parsers::maskIpAddress("").c_str());
+  TEST_ASSERT_EQUAL_STRING("", parsers::maskIpAddress("::").c_str());
+}
+
+static void test_redact_ip_addresses_masks_a_dotted_quad() {
+  const std::string masked =
+      parsers::redactIpAddresses("+CNACT: 0,1,\"10.88.19.216\"");
+  TEST_ASSERT_EQUAL_STRING("+CNACT: 0,1,\"***.***.***.***\"", masked.c_str());
+  TEST_ASSERT_TRUE(masked.find("10.88.19.216") == std::string::npos);
+}
+
+static void test_redact_ip_addresses_leaves_gnss_numbers_alone() {
+  TEST_ASSERT_EQUAL_STRING(
+      "+CGPSINFO: 4055.2626,N,02919.8673,E",
+      parsers::redactIpAddresses("+CGPSINFO: 4055.2626,N,02919.8673,E").c_str());
+}
+
+static void test_redact_ip_addresses_rejects_out_of_range_octets() {
+  // 256 and 999 are not valid octets -> not an IPv4 address, left untouched.
+  TEST_ASSERT_EQUAL_STRING("256.1.1.1",
+                           parsers::redactIpAddresses("256.1.1.1").c_str());
+  TEST_ASSERT_EQUAL_STRING("999.1.1.1",
+                           parsers::redactIpAddresses("999.1.1.1").c_str());
+}
+
+// ===========================================================================
+// Generic helper -- findLines
+// ===========================================================================
+static void test_find_lines_returns_all_matching_lines() {
+  std::vector<std::string> lines;
+  const std::string response = "+CGACT: 1,1\r\n+CGACT: 2,0\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_UINT32(2,
+                           (uint32_t)parsers::findLines(response, "+CGACT:", lines));
+  TEST_ASSERT_EQUAL_STRING("+CGACT: 1,1", lines[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("+CGACT: 2,0", lines[1].c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)parsers::findLines("OK\r\n", "+CGACT:", lines));
+}
+
+// ===========================================================================
+// HTTP action URC (AT+HTTPACTION)
+//
+// The URC carries method, HTTP status and response LENGTH only. A valid status
+// (server answered) must be kept; status 0 means the request failed before any
+// HTTP status. A missing line is "present == false" (caller -> UNKNOWN/timeout).
+// ===========================================================================
+static void test_httpaction_valid_status_is_parsed() {
+  parsers::HttpAction a;
+  TEST_ASSERT_TRUE(parsers::parseHttpAction("+HTTPACTION: 0,200,1256\r\n", a));
+  TEST_ASSERT_TRUE(a.present);
+  TEST_ASSERT_TRUE(a.parsed);
+  TEST_ASSERT_EQUAL_INT(0, a.method);
+  TEST_ASSERT_EQUAL_INT(200, a.status);
+  TEST_ASSERT_EQUAL_INT(1256, a.datalen);
+}
+
+static void test_httpaction_error_status_is_kept() {
+  parsers::HttpAction a;
+  TEST_ASSERT_TRUE(parsers::parseHttpAction("+HTTPACTION: 0,404,0\r\n", a));
+  TEST_ASSERT_TRUE(a.parsed);
+  TEST_ASSERT_EQUAL_INT(404, a.status);
+  TEST_ASSERT_EQUAL_INT(0, a.datalen);
+}
+
+static void test_httpaction_zero_status_means_no_http_response() {
+  parsers::HttpAction a;
+  TEST_ASSERT_TRUE(parsers::parseHttpAction("+HTTPACTION: 0,0,0\r\n", a));
+  TEST_ASSERT_TRUE(a.parsed);
+  TEST_ASSERT_EQUAL_INT(0, a.status);
+}
+
+static void test_httpaction_missing_line_is_absent() {
+  parsers::HttpAction a;
+  TEST_ASSERT_FALSE(parsers::parseHttpAction("OK\r\n", a));
+  TEST_ASSERT_FALSE(a.present);
+  TEST_ASSERT_TRUE(a.detail.size() > 0);
+}
+
+static void test_httpaction_incomplete_is_present_but_not_parsed() {
+  parsers::HttpAction a;
+  TEST_ASSERT_TRUE(parsers::parseHttpAction("+HTTPACTION: 0,200\r\n", a));
+  TEST_ASSERT_TRUE(a.present);
+  TEST_ASSERT_FALSE(a.parsed);
+}
+
+static void test_httpaction_non_numeric_is_not_parsed() {
+  parsers::HttpAction a;
+  TEST_ASSERT_TRUE(parsers::parseHttpAction("+HTTPACTION: x,200,10\r\n", a));
+  TEST_ASSERT_TRUE(a.present);
+  TEST_ASSERT_FALSE(a.parsed);
+  TEST_ASSERT_EQUAL_INT(-1, a.method);  // rejected -> absent, never 0
+}
+
+static void test_httpaction_over_long_datalen_is_rejected_not_wrapped() {
+  parsers::HttpAction a;
+  TEST_ASSERT_TRUE(parsers::parseHttpAction(
+      "+HTTPACTION: 0,200,99999999999999999999\r\n", a));
+  TEST_ASSERT_TRUE(a.present);
+  TEST_ASSERT_FALSE(a.parsed);
+  TEST_ASSERT_EQUAL_INT(-1, a.datalen);  // rejected, never wrapped
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -1015,6 +1296,42 @@ int main(int, char**) {
   RUN_TEST(test_cgnsspwr_extended_first_field_one_is_on);
   RUN_TEST(test_cgnsspwr_extended_first_field_zero_is_off_ignores_later_fields);
   RUN_TEST(test_cgnsspwr_broken_responses_are_unknown);
+
+  RUN_TEST(test_cgatt_attached_is_attached);
+  RUN_TEST(test_cgatt_detached_is_detached);
+  RUN_TEST(test_cgatt_unknown_for_missing_or_bad_values);
+
+  RUN_TEST(test_cgdcont_single_context_is_parsed);
+  RUN_TEST(test_cgdcont_empty_apn_is_absent);
+  RUN_TEST(test_cgdcont_multiple_contexts_are_kept_apart);
+  RUN_TEST(test_cgdcont_missing_line_is_reported_absent);
+  RUN_TEST(test_cgdcont_bad_cid_is_not_parsed);
+  RUN_TEST(test_cgdcont_over_long_cid_is_rejected_not_wrapped);
+
+  RUN_TEST(test_cgact_active_and_inactive_contexts);
+  RUN_TEST(test_cgact_invalid_state_is_not_parsed);
+  RUN_TEST(test_cgact_missing_line_is_absent);
+
+  RUN_TEST(test_cnact_active_with_ip_keeps_presence_not_the_address);
+  RUN_TEST(test_cnact_zero_address_is_not_a_present_ip);
+  RUN_TEST(test_cnact_missing_line_reports_support_unknown);
+  RUN_TEST(test_cnact_bad_state_is_not_parsed);
+
+  RUN_TEST(test_mask_apn_hides_value_and_length);
+  RUN_TEST(test_mask_ip_hides_real_address_but_not_the_sentinels);
+  RUN_TEST(test_redact_ip_addresses_masks_a_dotted_quad);
+  RUN_TEST(test_redact_ip_addresses_leaves_gnss_numbers_alone);
+  RUN_TEST(test_redact_ip_addresses_rejects_out_of_range_octets);
+
+  RUN_TEST(test_find_lines_returns_all_matching_lines);
+
+  RUN_TEST(test_httpaction_valid_status_is_parsed);
+  RUN_TEST(test_httpaction_error_status_is_kept);
+  RUN_TEST(test_httpaction_zero_status_means_no_http_response);
+  RUN_TEST(test_httpaction_missing_line_is_absent);
+  RUN_TEST(test_httpaction_incomplete_is_present_but_not_parsed);
+  RUN_TEST(test_httpaction_non_numeric_is_not_parsed);
+  RUN_TEST(test_httpaction_over_long_datalen_is_rejected_not_wrapped);
 
   return UNITY_END();
 }

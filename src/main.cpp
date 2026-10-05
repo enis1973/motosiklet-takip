@@ -9,6 +9,15 @@
 //   * reads the IMEI (read-only, AT+CGSN) and masks it in the log
 //   * reports SIM status (and clearly flags a required PIN without trying it)
 //   * reports network registration and signal level
+//   * reads the packet-data / PDP context state READ-ONLY (AT+CGATT?, AT+CGDCONT?,
+//     AT+CGACT?, AT+CNACT?): no APN is written, no context is activated/
+//     deactivated, and no ping/DNS/MQTT/Traccar connection is opened. APN values
+//     and assigned IP addresses are masked
+//   * when (and only when) the modem is attached and a PDP context is active, runs
+//     ONE bounded HTTP GET to a fixed public URL and reports ONLY the status code
+//     and the response length -- the HTTP response body is not read from the modem
+//     or printed by the ESP32, and no user data is sent; AT+HTTPTERM is always
+//     sent afterwards
 //   * investigates GNSS in a bounded way: reads the GNSS power state, powers on
 //     if needed, queries AT+CGPSINFO and AT+CGNSSINFO separately, then listens
 //     to raw NMEA (AT+CGNSSTST) for at most 30 s and ALWAYS stops it again.

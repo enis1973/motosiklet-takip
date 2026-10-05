@@ -110,6 +110,22 @@ constexpr uint8_t  GNSS_FIX_MAX_ROUNDS        = 20;      // hard round cap
 constexpr uint32_t GNSS_FIX_ROUND_INTERVAL_MS = 30000;   // ~30 s between rounds
 constexpr uint32_t GNSS_FIX_RETRY_BUDGET_MS   = 600000;  // <= 10 min from GNSS power-on
 
+// --- Internet transport check (READ-ONLY HTTP status) ----------------------
+// A small, bounded test of REAL packet-data internet access. It runs ONLY when
+// AT+CGATT? reports "attached" AND at least one AT+CGACT context is active; it
+// never writes/changes the APN and never activates/deactivates a context.
+//
+// It sends a single GET to a fixed public URL and reads ONLY the HTTP status code
+// and the response LENGTH -- the HTTP response body is not read from the modem or
+// printed by the ESP32, and no IMEI, coordinate, APN or other user data is sent.
+// Flow:
+//   AT+HTTPINIT -> AT+HTTPPARA="URL",<url> -> AT+HTTPACTION=0
+//   -> wait for the +HTTPACTION URC (bounded by HTTP_URC_TIMEOUT_MS)
+//   -> AT+HTTPTERM (always, on every success/error path).
+// Every wait is bounded, so the check can never hang.
+constexpr const char* HTTP_TEST_URL       = "http://example.com/";
+constexpr uint32_t    HTTP_URC_TIMEOUT_MS = 30000;  // max wait for +HTTPACTION
+
 // --- Modem power control (DELIBERATELY NOT ENABLED) ------------------------
 // In hardware the modem is switched with the "4G" DIP switch on the back of
 // the board (OFF = module powered down).

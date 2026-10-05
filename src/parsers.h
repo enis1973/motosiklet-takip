@@ -35,6 +35,12 @@ namespace parsers {
 // Returns false when the token is absent.
 bool findLine(const std::string& response, const char* token, std::string& outLine);
 
+// Copy EVERY line containing `token` (trimmed) into `outLines`, in order.
+// Returns the number of matching lines (0 when the token is absent).
+size_t findLines(const std::string& response,
+                 const char* token,
+                 std::vector<std::string>& outLines);
+
 // Split `payload` on `sep`, keeping empty fields (field count is preserved).
 std::vector<std::string> splitFields(const std::string& payload, char sep);
 
@@ -265,5 +271,128 @@ bool planFixRetry(const FixRetryPlan& plan,
                   uint8_t completedRounds,
                   uint32_t elapsedMs,
                   uint32_t& waitMs);
+
+// ---------------------------------------------------------------------------
+// Packet-data attach state (AT+CGATT?) -- READ-ONLY
+// ---------------------------------------------------------------------------
+//
+// Documented answer: "+CGATT: 0" (detached) or "+CGATT: 1" (attached). Any other
+// shape (missing line, empty/non-numeric field, value outside 0..1) is UNKNOWN:
+// "we could not tell" is never turned into "detached".
+enum class AttachState { Unknown, Detached, Attached };
+
+AttachState parseCgatt(const std::string& response);
+
+// ---------------------------------------------------------------------------
+// PDP contexts (AT+CGDCONT?) -- READ-ONLY
+// ---------------------------------------------------------------------------
+//
+// Documented answer, one line per context:
+//   +CGDCONT: <cid>,"<PDP_type>","<APN>",<PDP_addr>,...
+// The APN VALUE is NEVER retained or returned: the parser only reports whether a
+// non-empty APN is defined (<apnPresent>) and keeps the (non-sensitive) PDP type
+// and the context id, exactly as the read-only check requires.
+struct PdpContext {
+  int cid = -1;             // <cid>, -1 when absent/invalid
+  std::string pdpType;      // e.g. "IP", "IPV4V6" (type only; not sensitive)
+  bool apnPresent = false;  // a non-empty APN string was defined
+  bool parsed = false;      // cid and PDP type were usable
+};
+
+struct PdpContexts {
+  bool present = false;           // at least one "+CGDCONT:" line found
+  std::vector<PdpContext> items;  // one entry per context line
+  std::string detail;             // human-readable note on failure/partial data
+};
+
+bool parseCgdcont(const std::string& response, PdpContexts& out);
+
+// ---------------------------------------------------------------------------
+// PDP context activation (AT+CGACT?) -- READ-ONLY
+// ---------------------------------------------------------------------------
+//
+// Documented answer, one line per context:
+//   +CGACT: <cid>,<state>      (state: 0 = inactive, 1 = active)
+struct PdpActivation {
+  int cid = -1;
+  int state = -1;  // 0 / 1, -1 when absent/invalid
+  bool parsed = false;
+};
+
+struct PdpActivations {
+  bool present = false;
+  std::vector<PdpActivation> items;
+  std::string detail;
+};
+
+bool parseCgact(const std::string& response, PdpActivations& out);
+
+// ---------------------------------------------------------------------------
+// Data context state (AT+CNACT?) -- optional build, READ-ONLY
+// ---------------------------------------------------------------------------
+//
+// Supported by many SIMCom/A76XX builds:
+//   +CNACT: <cid>,<state>[,<ip>]   (state: 0 = inactive, 1 = active)
+// The IP field, when present, is NEVER retained: only the fact that a non-zero
+// address was reported (<ipPresent>) is recorded, so the address cannot leak.
+// A rejected/absent command is handled at the caller (ERROR -> UNKNOWN).
+struct DataContext {
+  int cid = -1;
+  int state = -1;           // 0 / 1, -1 when absent/invalid
+  bool stateParsed = false; // the <state> field was a valid 0/1
+  bool ipPresent = false;   // a non-zero address was reported (value NOT retained)
+  bool parsed = false;      // cid and state were usable
+};
+
+struct DataContexts {
+  bool present = false;
+  std::vector<DataContext> items;
+  std::string detail;
+};
+
+bool parseCnact(const std::string& response, DataContexts& out);
+
+// ---------------------------------------------------------------------------
+// Privacy helpers for the packet-data checks
+// ---------------------------------------------------------------------------
+
+// Mask an APN VALUE: any non-empty APN becomes a FIXED, non-reversible token
+// (neither the value nor its length is revealed); an empty APN stays empty.
+// The real APN is never returned.
+std::string maskApn(const std::string& apn);
+
+// Mask an IP address: an empty value or the documented "no address" sentinel
+// ("0.0.0.0" / "::") stays empty; any other address becomes a fixed token.
+std::string maskIpAddress(const std::string& ip);
+
+// Redact dotted-quad IPv4 addresses (four 1..3-digit octets, each <= 255) inside
+// free text. Applied alongside the IMEI redaction so no log path can leak an
+// assigned IP address. Non-IPv4 text (for example GNSS coordinates) is untouched.
+std::string redactIpAddresses(const std::string& text);
+
+// ---------------------------------------------------------------------------
+// HTTP action URC (AT+HTTPACTION) -- READ-ONLY
+// ---------------------------------------------------------------------------
+//
+// After AT+HTTPACTION=0 the modem later emits an unsolicited line:
+//   +HTTPACTION: <method>,<statuscode>,<datalen>
+//   method     : 0 = GET, 1 = POST, 2 = HEAD
+//   statuscode : the HTTP status returned by the server, or 0 when the request
+//                failed (for example a connection/DNS error) before any HTTP
+//                status was received
+//   datalen    : response body length in bytes (the body itself is not read by
+//                the ESP32)
+// A line that is present but unusable leaves `parsed` false; a missing line
+// leaves `present` false (the caller then reports UNKNOWN / timeout).
+struct HttpAction {
+  bool present = false;
+  bool parsed = false;
+  int method = -1;    // -1 when absent/invalid
+  int status = -1;    // 0 = request failed before any HTTP status
+  int datalen = -1;   // response body length in bytes
+  std::string detail;
+};
+
+bool parseHttpAction(const std::string& response, HttpAction& out);
 
 }  // namespace parsers

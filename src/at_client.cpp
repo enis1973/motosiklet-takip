@@ -392,6 +392,78 @@ size_t AtClient::listen(uint32_t durationMs, LineFn onLine, void* context) {
   return count;
 }
 
+bool AtClient::waitForLine(uint32_t timeoutMs, const char* token, std::string& outLine) {
+  outLine.clear();
+
+  if (_desynced) {
+    // Nothing may be read reliably on a lost-sync channel.
+    _lastStatus = at::Status::Desynchronized;
+    _lastError =
+        "AT channel desynchronised; not waiting for an unsolicited line -- restart the device";
+    return false;
+  }
+  if (token == nullptr || token[0] == '\0') {
+    _lastStatus = at::Status::InvalidArgument;
+    _lastError = "empty token for waitForLine";
+    return false;
+  }
+
+  const uint32_t start = _now();
+  std::string line;
+  line.reserve(_limits.maxLineBytes);
+  bool dropping = false;
+
+  while ((uint32_t)(_now() - start) < timeoutMs) {
+    bool progressed = false;
+    while (_stream.available() > 0) {
+      // Deadline re-check INSIDE the drain loop: a continuously streaming line
+      // must still terminate at `timeoutMs`.
+      if ((uint32_t)(_now() - start) >= timeoutMs) {
+        break;
+      }
+      const int raw = _stream.read();
+      if (raw < 0) {
+        break;
+      }
+      progressed = true;
+      const char c = static_cast<char>(raw);
+
+      if (c == '\n') {
+        if (!dropping) {
+          const std::string complete = trim(line);
+          if (!complete.empty() && complete.find(token) != std::string::npos) {
+            outLine = complete;
+            _lastStatus = at::Status::Ok;
+            _lastError.clear();
+            return true;  // stop as soon as the awaited line arrives
+          }
+        }
+        line.clear();
+        dropping = false;
+      } else if (c != '\r') {
+        if (dropping) {
+          continue;  // already discarding the rest of an over-long line
+        }
+        if (line.size() >= _limits.maxLineBytes) {
+          line.clear();
+          dropping = true;
+        } else {
+          line += c;
+        }
+      }
+    }
+
+    if (!progressed) {
+      _delay(kPollDelayMs);
+    }
+  }
+
+  _lastStatus = at::Status::Timeout;
+  _lastError = "no unsolicited line containing the awaited token within " +
+               std::to_string(timeoutMs) + " ms";
+  return false;  // bounded: an unsolicited stream never latches a desync
+}
+
 bool AtClient::sendWhileBusy(const char* command, std::string& response, uint32_t timeoutMs) {
   if (_desynced) {
     response.clear();

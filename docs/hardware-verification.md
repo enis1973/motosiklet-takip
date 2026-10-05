@@ -339,9 +339,9 @@ these results are reproducible on a plain PC.
   ```
   Environment    Test            Status    Duration
   -------------  --------------  --------  ------------
-  native         test_at_client  PASSED    00:00:04.217
-  native         test_parsers    PASSED    00:00:03.904
-  ================= 54 test cases: 54 succeeded in 00:00:08.121 =================
+  native         test_at_client  PASSED    00:00:01.329
+  native         test_parsers    PASSED    00:00:01.170
+  ================= 140 test cases: 140 succeeded in 00:00:02.498 ================
   ```
 
 Coverage of the review findings:
@@ -358,6 +358,10 @@ Coverage of the review findings:
 | Registration parsed field by field, numerically | 9 `test_registration_*` tests |
 | `CSQ 99` = signal unknown | `test_csq_99_means_unknown_not_disconnected` |
 | IMEI: exactly 15 digits, masking, redaction | `test_imei_*`, `test_mask_*`, `test_redaction_*` |
+| Packet data: attach/PDP/activation parsed, APN & IP not retained | `test_cgatt_*`, `test_cgdcont_*`, `test_cgact_*`, `test_cnact_*` |
+| APN value / IP masking and IPv4 redaction | `test_mask_apn_*`, `test_mask_ip_*`, `test_redact_ip_addresses_*` |
+| HTTP `+HTTPACTION` URC parsed (status/length, status 0, malformed) | `test_httpaction_*` |
+| Bounded unsolicited wait for the HTTP URC (`waitForLine`) | `test_wait_for_line_*` |
 
 > These are **host** tests of the parsing and robustness rules. They do **not**
 > prove that the board works; that still requires the checklist below.

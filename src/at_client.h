@@ -70,6 +70,14 @@ class AtClient {
   // the matching AT command (see sendWhileBusy()).
   size_t listen(uint32_t durationMs, LineFn onLine, void* context);
 
+  // Read UNSOLICITED output until a line containing `token` arrives or
+  // `timeoutMs` elapses, whichever comes first. Bounded by time (and, per line,
+  // by Limits::maxLineBytes); an over-long line is dropped rather than grown. On
+  // a match the trimmed matching line is copied to `outLine` and true is
+  // returned. This NEVER latches the desynchronised state (an unsolicited stream
+  // is not a lost-sync condition by itself) and transmits nothing.
+  bool waitForLine(uint32_t timeoutMs, const char* token, std::string& outLine);
+
   // Transmit `command` WITHOUT requiring a quiet line and read until a terminal
   // result or `timeoutMs`. This exists ONLY to STOP an unsolicited stream that
   // keeps the line busy by design (AT+CGNSSTST=0): the normal silence guard

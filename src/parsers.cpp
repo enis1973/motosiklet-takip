@@ -288,6 +288,28 @@ bool findLine(const std::string& response, const char* token, std::string& outLi
   return false;
 }
 
+size_t findLines(const std::string& response,
+                 const char* token,
+                 std::vector<std::string>& outLines) {
+  outLines.clear();
+  if (token == nullptr || token[0] == '\0') {
+    return 0;
+  }
+  size_t start = 0;
+  while (start < response.size()) {
+    size_t end = response.find('\n', start);
+    if (end == std::string::npos) {
+      end = response.size();
+    }
+    const std::string line = trim(response.substr(start, end - start));
+    if (line.find(token) != std::string::npos) {
+      outLines.push_back(line);
+    }
+    start = end + 1;
+  }
+  return outLines.size();
+}
+
 std::vector<std::string> splitFields(const std::string& payload, char sep) {
   std::vector<std::string> out;
   std::string current;
@@ -882,6 +904,376 @@ GnssPowerState parseGnssPowerState(const std::string& response) {
     return GnssPowerState::Off;
   }
   return GnssPowerState::Unknown;  // empty / non-numeric / outside 0..1
+}
+
+// ---------------------------------------------------------------------------
+// Packet-data attach state (AT+CGATT?)
+// ---------------------------------------------------------------------------
+
+AttachState parseCgatt(const std::string& response) {
+  std::string line;
+  if (!findLine(response, "+CGATT:", line)) {
+    return AttachState::Unknown;  // no attach-state line at all
+  }
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    return AttachState::Unknown;
+  }
+  const std::string payload = trim(line.substr(colon + 1));
+  if (payload.empty()) {
+    return AttachState::Unknown;
+  }
+  // Only the FIRST comma field is the attach state; any extra fields are ignored.
+  const std::vector<std::string> fields = splitFields(payload, ',');
+  const std::string first = trim(fields[0]);
+  if (first == "1") {
+    return AttachState::Attached;
+  }
+  if (first == "0") {
+    return AttachState::Detached;
+  }
+  return AttachState::Unknown;  // empty / non-numeric / outside 0..1
+}
+
+// ---------------------------------------------------------------------------
+// PDP contexts (AT+CGDCONT?) -- READ-ONLY
+// ---------------------------------------------------------------------------
+
+bool parseCgdcont(const std::string& response, PdpContexts& out) {
+  out = PdpContexts();
+
+  std::vector<std::string> lines;
+  if (findLines(response, "+CGDCONT:", lines) == 0) {
+    out.detail = "no \"+CGDCONT:\" line in the response";
+    return false;  // token absent -> caller reports UNKNOWN, not "no contexts"
+  }
+  out.present = true;
+
+  for (size_t li = 0; li < lines.size(); ++li) {
+    const std::string& line = lines[li];
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) {
+      out.detail = "missing ':' separator";
+      continue;
+    }
+    const std::string payload = trim(line.substr(colon + 1));
+    if (payload.empty()) {
+      out.detail = "empty payload";
+      continue;
+    }
+    const std::vector<std::string> raw = splitFields(payload, ',');
+    if (raw.size() < 3) {
+      out.detail = "expected <cid>,\"<PDP_type>\",\"<APN>\" but got " +
+                   std::to_string(raw.size()) + " field(s)";
+      continue;
+    }
+
+    PdpContext ctx;
+    const std::string cidField = unquote(trim(raw[0]));
+    int cid = 0;
+    // Bounded numeric conversion: an over-long/non-numeric <cid> is REJECTED
+    // (cid stays -1, parsed stays false), never wrapped into a plausible value.
+    if (!allDigits(cidField) || !toIntBounded(cidField, kMaxSmallFieldDigits, cid)) {
+      out.detail = "<cid> is not numeric: '" + cidField + "'";
+      out.items.push_back(ctx);
+      continue;
+    }
+    ctx.cid = cid;
+    ctx.pdpType = unquote(trim(raw[1]));
+    // The APN VALUE is deliberately NOT retained: only its PRESENCE is kept, so
+    // the value itself can never leak through the parser output.
+    ctx.apnPresent = !unquote(trim(raw[2])).empty();
+    ctx.parsed = !ctx.pdpType.empty();
+    if (!ctx.parsed) {
+      out.detail = "missing PDP type";
+    }
+    out.items.push_back(ctx);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// PDP context activation (AT+CGACT?) -- READ-ONLY
+// ---------------------------------------------------------------------------
+
+bool parseCgact(const std::string& response, PdpActivations& out) {
+  out = PdpActivations();
+
+  std::vector<std::string> lines;
+  if (findLines(response, "+CGACT:", lines) == 0) {
+    out.detail = "no \"+CGACT:\" line in the response";
+    return false;  // token absent -> caller reports UNKNOWN
+  }
+  out.present = true;
+
+  for (size_t li = 0; li < lines.size(); ++li) {
+    const std::string& line = lines[li];
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) {
+      out.detail = "missing ':' separator";
+      continue;
+    }
+    const std::string payload = trim(line.substr(colon + 1));
+    if (payload.empty()) {
+      out.detail = "empty payload";
+      continue;
+    }
+    const std::vector<std::string> raw = splitFields(payload, ',');
+    if (raw.size() < 2) {
+      out.detail = "expected <cid>,<state> but got " + std::to_string(raw.size()) +
+                   " field(s)";
+      continue;
+    }
+
+    PdpActivation act;
+    const std::string cidField = unquote(trim(raw[0]));
+    int cid = 0;
+    if (!allDigits(cidField) || !toIntBounded(cidField, kMaxSmallFieldDigits, cid)) {
+      out.detail = "<cid> is not numeric: '" + cidField + "'";
+      out.items.push_back(act);
+      continue;
+    }
+    act.cid = cid;
+
+    const std::string stateField = unquote(trim(raw[1]));
+    int state = 0;
+    if (allDigits(stateField) &&
+        toIntBounded(stateField, kMaxSmallFieldDigits, state) && state >= 0 &&
+        state <= 1) {
+      act.state = state;
+      act.parsed = true;
+    } else {
+      out.detail = "<state> is not 0/1: '" + stateField + "'";
+    }
+    out.items.push_back(act);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Data context state (AT+CNACT?) -- optional build, READ-ONLY
+// ---------------------------------------------------------------------------
+
+bool parseCnact(const std::string& response, DataContexts& out) {
+  out = DataContexts();
+
+  std::vector<std::string> lines;
+  if (findLines(response, "+CNACT:", lines) == 0) {
+    out.detail = "no \"+CNACT:\" line in the response (command may be unsupported)";
+    return false;  // token absent -> caller reports support/state UNKNOWN
+  }
+  out.present = true;
+
+  for (size_t li = 0; li < lines.size(); ++li) {
+    const std::string& line = lines[li];
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) {
+      out.detail = "missing ':' separator";
+      continue;
+    }
+    const std::string payload = trim(line.substr(colon + 1));
+    if (payload.empty()) {
+      out.detail = "empty payload";
+      continue;
+    }
+    const std::vector<std::string> raw = splitFields(payload, ',');
+    if (raw.size() < 2) {
+      out.detail = "expected <cid>,<state>[,<ip>] but got " +
+                   std::to_string(raw.size()) + " field(s)";
+      continue;
+    }
+
+    DataContext ctx;
+    const std::string cidField = unquote(trim(raw[0]));
+    int cid = 0;
+    if (!allDigits(cidField) || !toIntBounded(cidField, kMaxSmallFieldDigits, cid)) {
+      out.detail = "<cid> is not numeric: '" + cidField + "'";
+      out.items.push_back(ctx);
+      continue;
+    }
+    ctx.cid = cid;
+
+    const std::string stateField = unquote(trim(raw[1]));
+    int state = 0;
+    if (allDigits(stateField) &&
+        toIntBounded(stateField, kMaxSmallFieldDigits, state) && state >= 0 &&
+        state <= 1) {
+      ctx.state = state;
+      ctx.stateParsed = true;
+      ctx.parsed = true;
+    } else {
+      out.detail = "<state> is not 0/1: '" + stateField + "'";
+    }
+
+    // An address field may follow. Its VALUE is never retained -- only the fact
+    // that a non-zero address was reported is recorded, so no IP can leak.
+    if (raw.size() >= 3) {
+      const std::string ip = unquote(trim(raw[2]));
+      if (!ip.empty() && ip != "0.0.0.0" && ip != "::") {
+        ctx.ipPresent = true;
+      }
+    }
+    out.items.push_back(ctx);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Privacy helpers for the packet-data checks
+// ---------------------------------------------------------------------------
+
+std::string maskApn(const std::string& apn) {
+  // A non-empty APN collapses to a FIXED token: neither the value nor its
+  // length is revealed. An empty APN stays empty (no APN defined).
+  return trim(apn).empty() ? std::string() : std::string("***");
+}
+
+std::string maskIpAddress(const std::string& ip) {
+  const std::string t = trim(ip);
+  // The documented "no address" sentinels stay empty; a real address becomes a
+  // fixed, non-reversible token.
+  if (t.empty() || t == "0.0.0.0" || t == "::") {
+    return std::string();
+  }
+  return std::string("***");
+}
+
+namespace {
+
+// True when s[begin,end) is 1..3 digits with a value <= 255 (one IPv4 octet).
+bool isIpv4Octet(const std::string& s, size_t begin, size_t end) {
+  const size_t len = end - begin;
+  if (len < 1 || len > 3) {
+    return false;
+  }
+  int value = 0;
+  for (size_t i = begin; i < end; ++i) {
+    if (s[i] < '0' || s[i] > '9') {
+      return false;
+    }
+    value = value * 10 + (s[i] - '0');
+  }
+  return value <= 255;
+}
+
+}  // namespace
+
+std::string redactIpAddresses(const std::string& text) {
+  std::string out;
+  out.reserve(text.size());
+  const size_t n = text.size();
+  size_t i = 0;
+  while (i < n) {
+    // A match may only START on a digit that is not preceded by another digit,
+    // so a partial match inside a longer run is never produced.
+    const bool startsNumber =
+        text[i] >= '0' && text[i] <= '9' &&
+        (i == 0 || text[i - 1] < '0' || text[i - 1] > '9');
+    if (!startsNumber) {
+      out += text[i];
+      ++i;
+      continue;
+    }
+
+    // Try to match exactly four dotted octets (a.b.c.d) starting at i.
+    size_t pos = i;
+    bool matched = true;
+    for (int octet = 0; octet < 4; ++octet) {
+      const size_t groupStart = pos;
+      while (pos < n && text[pos] >= '0' && text[pos] <= '9') {
+        ++pos;
+      }
+      if (!isIpv4Octet(text, groupStart, pos)) {
+        matched = false;
+        break;
+      }
+      if (octet < 3) {
+        if (pos >= n || text[pos] != '.') {
+          matched = false;
+          break;
+        }
+        ++pos;  // consume the '.'
+      }
+    }
+    // Reject a partial match that is really the start of a longer number.
+    if (matched && pos < n && text[pos] >= '0' && text[pos] <= '9') {
+      matched = false;
+    }
+
+    if (matched) {
+      out += "***.***.***.***";
+      i = pos;
+    } else {
+      out += text[i];
+      ++i;
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP action URC (AT+HTTPACTION) -- READ-ONLY
+// ---------------------------------------------------------------------------
+
+bool parseHttpAction(const std::string& response, HttpAction& out) {
+  out = HttpAction();
+
+  std::string line;
+  if (!findLine(response, "+HTTPACTION:", line)) {
+    out.detail = "no \"+HTTPACTION:\" line in the response";
+    return false;  // URC absent -> caller reports UNKNOWN / timeout
+  }
+  out.present = true;
+
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    out.detail = "missing ':' separator";
+    return true;
+  }
+  const std::string payload = trim(line.substr(colon + 1));
+  if (payload.empty()) {
+    out.detail = "empty payload";
+    return true;
+  }
+  const std::vector<std::string> raw = splitFields(payload, ',');
+  if (raw.size() < 3) {
+    out.detail = "expected <method>,<status>,<datalen> but got " +
+                 std::to_string(raw.size()) + " field(s)";
+    return true;
+  }
+
+  // All three fields go through the bounded conversion: an over-long or
+  // non-numeric field is REJECTED (kept at its -1 sentinel), never wrapped into
+  // a plausible-looking value.
+  int method = 0;
+  const std::string methodField = unquote(trim(raw[0]));
+  if (!allDigits(methodField) ||
+      !toIntBounded(methodField, kMaxSmallFieldDigits, method)) {
+    out.detail = "<method> is not numeric: '" + methodField + "'";
+    return true;
+  }
+
+  int status = 0;
+  const std::string statusField = unquote(trim(raw[1]));
+  if (!allDigits(statusField) ||
+      !toIntBounded(statusField, kMaxSmallFieldDigits, status)) {
+    out.detail = "<status> is not numeric: '" + statusField + "'";
+    return true;
+  }
+
+  int datalen = 0;
+  const std::string datalenField = unquote(trim(raw[2]));
+  if (!allDigits(datalenField) ||
+      !toIntBounded(datalenField, kMaxSmallFieldDigits, datalen)) {
+    out.detail = "<datalen> is not numeric: '" + datalenField + "'";
+    return true;
+  }
+
+  out.method = method;
+  out.status = status;
+  out.datalen = datalen;
+  out.parsed = true;
+  return true;
 }
 
 }  // namespace parsers

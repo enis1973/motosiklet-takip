@@ -24,7 +24,10 @@ using parsers::Signal;
 // ===========================================================================
 
 std::string redact(const std::string& text) {
-  return parsers::redactLongDigitRuns(text);
+  // Two independent redactions: IMEI-like digit runs, then dotted-quad IPv4
+  // addresses (which the digit-run rule alone would not cover). This protects
+  // EVERY log path, including a raw AT+CNACT? line that carries an assigned IP.
+  return parsers::redactIpAddresses(parsers::redactLongDigitRuns(text));
 }
 
 void printLines(const std::string& response, const char* indent = "    ") {
@@ -913,6 +916,416 @@ void runGnss(AtClient& at, Report& report) {
 }
 
 // ===========================================================================
+// 5b) Packet data / PDP context (READ-ONLY)
+//
+// First, READ-ONLY stage of the IoT-SIM packet-data diagnosis. It only QUERIES:
+//   AT+CGATT?   -- is the modem attached to the packet data network?
+//   AT+CGDCONT? -- which PDP contexts exist (id + PDP type + APN present/absent)?
+//   AT+CGACT?   -- which PDP contexts are ACTIVE?
+//   AT+CNACT?   -- optional data-context state (if the build supports it).
+//
+// It NEVER writes/changes the APN, NEVER activates/deactivates a context and
+// NEVER opens a ping/DNS/HTTP/MQTT/Traccar connection. The APN VALUE and any
+// assigned IP address are masked; only the context id, the PDP type, whether an
+// APN is defined and the attached/active state are reported. Every wait is
+// bounded (AT_TIMEOUT_CMD_MS, AT_MAX_RETRIES), so this section always terminates.
+//
+// A command that returns ERROR (for example an unsupported AT+CNACT?) is
+// reported as UNKNOWN -- never as a false PASS.
+// ===========================================================================
+void runPacketData(AtClient& at, Report& report) {
+  logger::section("5b) Packet data / PDP context (READ-ONLY)");
+  logger::note("Read-only: no APN is written/changed and no PDP context is activated/");
+  logger::note("deactivated. APN values and assigned IP addresses are masked; only the");
+  logger::note("context id, PDP type, APN present/absent and the attached/active state");
+  logger::note("are shown. No ping/DNS/HTTP/MQTT/Traccar connection is made.");
+
+  std::string response;
+
+  // --- AT+CGATT?: packet-domain attach state -------------------------------
+  Serial.println(F("  > AT+CGATT?  (packet data network attach state)"));
+  report.pd_attached_queried = true;
+  if (at.send("AT+CGATT?", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
+    switch (parsers::parseCgatt(response)) {
+      case parsers::AttachState::Attached:
+        report.pd_attached = Tri::Yes;
+        Serial.println(F("    attached to the packet data network."));
+        break;
+      case parsers::AttachState::Detached:
+        report.pd_attached = Tri::No;
+        Serial.println(F("    NOT attached to the packet data network."));
+        break;
+      case parsers::AttachState::Unknown:
+        report.pd_attached = Tri::Unknown;
+        Serial.println(F("    answer present but not understood -> UNKNOWN."));
+        break;
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    report.pd_attached = Tri::Unknown;
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("Rejected -> attach state UNKNOWN (NOT 'detached', NOT a FAIL).");
+  } else {
+    report.pd_attached = Tri::Unknown;
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;  // caller reports the remaining checks as SKIP
+  }
+
+  // --- AT+CGDCONT?: defined PDP contexts -----------------------------------
+  Serial.println(F("  > AT+CGDCONT?  (defined PDP contexts: id + type + APN present)"));
+  report.pd_cgdcont_queried = true;
+  if (at.send("AT+CGDCONT?", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
+    parsers::PdpContexts contexts;
+    if (parsers::parseCgdcont(response, contexts) && contexts.present) {
+      std::string summary;
+      for (size_t i = 0; i < contexts.items.size(); ++i) {
+        const parsers::PdpContext& c = contexts.items[i];
+        if (!summary.empty()) {
+          summary += "; ";
+        }
+        summary += "cid=";
+        summary += (c.cid >= 0) ? std::to_string(c.cid) : std::string("?");
+        summary += " pdp=";
+        summary += c.pdpType.empty() ? std::string("?") : c.pdpType;
+        summary += c.apnPresent ? " apn=present" : " apn=absent";
+      }
+      report.pd_cgdcont_contexts = static_cast<int>(contexts.items.size());
+      // Stored redacted as defence-in-depth: the derived summary contains only
+      // id/type/presence, but redaction guarantees no IP-like text can leak even
+      // if a modem field carried one.
+      report.pd_cgdcont_summary = redact(summary);
+      if (report.pd_cgdcont_summary.empty()) {
+        Serial.println(F("    context line(s) present but not usable -> UNKNOWN."));
+      } else {
+        Serial.print(F("    "));
+        Serial.println(report.pd_cgdcont_summary.c_str());
+        logger::note("Only the context id, PDP type and APN present/absent are shown;");
+        logger::note("the APN value itself is never logged (masked by omission).");
+      }
+    } else {
+      Serial.println(F("    query OK but no +CGDCONT context line -> UNKNOWN."));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("CGDCONT rejected -> context list UNKNOWN (NOT an empty list).");
+  } else {
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- AT+CGACT?: PDP context activation -----------------------------------
+  Serial.println(F("  > AT+CGACT?  (PDP context activation state)"));
+  report.pd_cgact_queried = true;
+  if (at.send("AT+CGACT?", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
+    parsers::PdpActivations acts;
+    if (parsers::parseCgact(response, acts) && acts.present) {
+      int active = 0;
+      int total = 0;
+      std::string summary;
+      for (size_t i = 0; i < acts.items.size(); ++i) {
+        const parsers::PdpActivation& a = acts.items[i];
+        ++total;
+        if (a.parsed && a.state == 1) {
+          ++active;
+        }
+        if (!summary.empty()) {
+          summary += "; ";
+        }
+        summary += "cid=";
+        summary += (a.cid >= 0) ? std::to_string(a.cid) : std::string("?");
+        if (a.parsed) {
+          summary += (a.state == 1) ? " active" : " inactive";
+        } else {
+          summary += " state=?";
+        }
+      }
+      report.pd_cgact_active = active;
+      report.pd_cgact_total = total;
+      report.pd_cgact_summary = summary;
+      if (summary.empty()) {
+        Serial.println(F("    context line(s) present but not usable -> UNKNOWN."));
+      } else {
+        Serial.print(F("    "));
+        Serial.println(summary.c_str());
+      }
+    } else {
+      Serial.println(F("    query OK but no +CGACT context line -> UNKNOWN."));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("CGACT rejected -> activation state UNKNOWN (NOT 'all inactive').");
+  } else {
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- AT+CNACT? (optional build) ------------------------------------------
+  Serial.println(F("  > AT+CNACT?  (data context state, if supported)"));
+  report.pd_cnact_queried = true;
+  if (at.send("AT+CNACT?", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
+    parsers::DataContexts dcs;
+    if (parsers::parseCnact(response, dcs) && dcs.present) {
+      int active = 0;
+      std::string summary;
+      for (size_t i = 0; i < dcs.items.size(); ++i) {
+        const parsers::DataContext& d = dcs.items[i];
+        if (!summary.empty()) {
+          summary += "; ";
+        }
+        summary += "cid=";
+        summary += (d.cid >= 0) ? std::to_string(d.cid) : std::string("?");
+        if (d.stateParsed) {
+          if (d.state == 1) {
+            ++active;
+            summary += " active";
+          } else {
+            summary += " inactive";
+          }
+        } else {
+          summary += " state=?";
+        }
+      }
+      if (summary.empty()) {
+        report.pd_cnact_supported = false;
+        report.pd_cnact_active = Tri::Unknown;
+        Serial.println(F("    context line(s) present but not usable -> UNKNOWN."));
+      } else {
+        report.pd_cnact_supported = true;
+        report.pd_cnact_active = (active > 0) ? Tri::Yes : Tri::No;
+        report.pd_cnact_summary = redact(summary);
+        Serial.print(F("    "));
+        Serial.println(report.pd_cnact_summary.c_str());
+        logger::note("Any assigned IP address is masked and is not shown.");
+      }
+    } else {
+      report.pd_cnact_supported = false;
+      report.pd_cnact_active = Tri::Unknown;
+      Serial.println(F("    query OK but no +CNACT line -> support/state UNKNOWN."));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    // Unsupported/absent command: ERROR must map to UNKNOWN, never a false PASS.
+    report.pd_cnact_supported = false;
+    report.pd_cnact_active = Tri::Unknown;
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("AT+CNACT? unsupported/absent on this build -> UNKNOWN (NOT a PASS and");
+    logger::note("NOT 'context inactive').");
+  } else {
+    report.pd_cnact_supported = false;
+    report.pd_cnact_active = Tri::Unknown;
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+    logger::note("Data-context state UNKNOWN (this is not a FAIL).");
+  }
+}
+
+// ===========================================================================
+// 5c) Internet transport check (READ-ONLY HTTP status)
+//
+// Small, BOUNDED verification of REAL packet-data internet access. It runs ONLY
+// when the modem is attached (AT+CGATT? = 1) AND at least one PDP context is
+// active (AT+CGACT?). It NEVER writes/changes the APN and NEVER activates or
+// deactivates a context.
+//
+// A single GET is issued to a fixed public URL (appcfg::HTTP_TEST_URL). No IMEI,
+// coordinate, APN or other user data is sent. The HTTP response body is not read
+// from the modem or printed by the ESP32: only the HTTP status code and the
+// response LENGTH are reported.
+//
+// Flow (every step bounded): AT+HTTPINIT -> AT+HTTPPARA="URL",<url> ->
+// AT+HTTPACTION=0 -> wait for the +HTTPACTION URC (<= HTTP_URC_TIMEOUT_MS) ->
+// AT+HTTPTERM on EVERY success/error path. A valid HTTP status (100..599) is a
+// transport PASS; status 0 or a timeout is reported honestly (DNS/connection vs
+// timeout as far as the modem allows); a rejected AT+HTTPINIT is UNKNOWN -- never
+// a false PASS.
+// ===========================================================================
+bool stopHttp(AtClient& at) {
+  if (at.desynchronized()) {
+    logger::note("Could not send AT+HTTPTERM: the AT channel lost synchronisation.");
+    logger::note("Restart (power-cycle) the device to release the HTTP service.");
+    return false;
+  }
+  Serial.println(F("  > AT+HTTPTERM  (release the HTTP service)"));
+  std::string response;
+  if (at.send("AT+HTTPTERM", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    Serial.println(F("    HTTP service released."));
+    return true;
+  }
+  Serial.print(F("    AT+HTTPTERM not confirmed "));
+  printFailure("", at);
+  logger::note("If the HTTP service stays open, a later run may fail until the device");
+  logger::note("is restarted. This does not change the status already measured.");
+  return false;
+}
+
+void runHttpCheck(AtClient& at, Report& report) {
+  logger::section("5c) Internet transport check (READ-ONLY HTTP status)");
+
+  // --- Preconditions: attached AND at least one active PDP context ----------
+  if (report.pd_attached != Tri::Yes) {
+    report.http_skipped = true;
+    Serial.println(F("  [SKIP] AT+CGATT? is not 'attached' -> the HTTP test was not run."));
+    logger::note("The internet transport test runs only when the modem is attached.");
+    return;
+  }
+  if (report.pd_cgact_active < 1) {
+    report.http_skipped = true;
+    Serial.println(F("  [SKIP] no AT+CGACT context is active -> the HTTP test was not run."));
+    logger::note("The internet transport test runs only when at least one PDP context is");
+    logger::note("active. No command was sent (this stage never activates a context).");
+    return;
+  }
+
+  report.http_ran = true;
+  Serial.print(F("  URL: "));
+  Serial.println(appcfg::HTTP_TEST_URL);
+  logger::note("Read-only: no APN change and no context activation. Only the HTTP status");
+  logger::note("code and the response LENGTH are measured; the HTTP response body is not");
+  logger::note("read from the modem or printed by the ESP32, and no IMEI/coordinate/APN/");
+  logger::note("device data is sent.");
+
+  std::string response;
+
+  // --- 1) AT+HTTPINIT ------------------------------------------------------
+  Serial.println(F("  > AT+HTTPINIT  (initialise the HTTP service)"));
+  if (!at.send("AT+HTTPINIT", response, appcfg::AT_TIMEOUT_CMD_MS, appcfg::AT_MAX_RETRIES)) {
+    report.http_supported = false;
+    report.http_transport = Tri::Unknown;
+    if (at.lastStatus() == at::Status::ModemError) {
+      report.http_reason = "AT+HTTPINIT rejected (HTTP support UNKNOWN, not 'unsupported')";
+      Serial.print(F("    rejected "));
+      printFailure("", at);
+      logger::note("AT+HTTPINIT returned ERROR -> HTTP transport UNKNOWN; a rejected command");
+      logger::note("is never reported as a PASS.");
+    } else {
+      report.http_reason = "AT+HTTPINIT did not complete";
+      Serial.print(F("    failed "));
+      printFailure("", at);
+    }
+    (void)stopHttp(at);
+    return;
+  }
+
+  if (at.desynchronized()) {
+    return;  // channel lost: nothing else may be sent safely
+  }
+
+  // --- 2) AT+HTTPPARA="URL","http://example.com/" --------------------------
+  const std::string paraCmd =
+      std::string("AT+HTTPPARA=\"URL\",\"") + appcfg::HTTP_TEST_URL + "\"";
+  Serial.print(F("  > "));
+  Serial.println(paraCmd.c_str());
+  if (!at.send(paraCmd.c_str(), response, appcfg::AT_TIMEOUT_CMD_MS,
+               appcfg::AT_MAX_RETRIES)) {
+    report.http_supported = false;
+    report.http_transport = Tri::Unknown;
+    if (at.lastStatus() == at::Status::ModemError) {
+      report.http_reason = "AT+HTTPPARA rejected";
+      Serial.print(F("    rejected "));
+      printFailure("", at);
+    } else {
+      report.http_reason = "AT+HTTPPARA did not complete";
+      Serial.print(F("    failed "));
+      printFailure("", at);
+    }
+    (void)stopHttp(at);
+    return;
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- 3) AT+HTTPACTION=0 (GET) -------------------------------------------
+  Serial.println(F("  > AT+HTTPACTION=0  (GET request, status only)"));
+  parsers::HttpAction action;
+  bool haveAction = false;
+  if (!at.send("AT+HTTPACTION=0", response, appcfg::AT_TIMEOUT_CMD_MS,
+               appcfg::AT_MAX_RETRIES)) {
+    report.http_transport = Tri::Unknown;
+    if (at.lastStatus() == at::Status::ModemError) {
+      report.http_reason = "AT+HTTPACTION rejected";
+      Serial.print(F("    rejected "));
+      printFailure("", at);
+    } else {
+      report.http_reason = "AT+HTTPACTION did not complete";
+      Serial.print(F("    failed "));
+      printFailure("", at);
+    }
+    (void)stopHttp(at);
+    return;
+  }
+
+  // The URC may already have arrived together with the terminal OK.
+  if (parsers::parseHttpAction(response, action) && action.present) {
+    haveAction = true;
+  } else if (!at.desynchronized()) {
+    Serial.print(F("  Waiting up to "));
+    Serial.print(appcfg::HTTP_URC_TIMEOUT_MS / 1000);
+    Serial.println(F(" s for the +HTTPACTION result..."));
+    std::string urc;
+    if (at.waitForLine(appcfg::HTTP_URC_TIMEOUT_MS, "+HTTPACTION:", urc)) {
+      haveAction = parsers::parseHttpAction(urc, action) && action.present;
+    }
+  }
+
+  // --- 5) Interpret the result --------------------------------------------
+  if (!haveAction || !action.parsed) {
+    report.http_transport = Tri::Unknown;
+    report.http_reason = "timeout: no usable +HTTPACTION within " +
+                         std::to_string(appcfg::HTTP_URC_TIMEOUT_MS / 1000) + " s";
+    Serial.println(F("    no usable +HTTPACTION within the bounded window -> TIMEOUT."));
+    logger::note("Likely a network timeout or a stalled connection; the transport could");
+    logger::note("not be confirmed. This is NOT a PASS. (No infinite wait: the check is");
+    logger::note("bounded by HTTP_URC_TIMEOUT_MS.)");
+  } else if (action.status >= 100 && action.status <= 599) {
+    report.http_transport = Tri::Yes;
+    report.http_status = action.status;
+    report.http_datalen = action.datalen;
+    Serial.print(F("    HTTP status "));
+    Serial.print(action.status);
+    Serial.print(F(", response length "));
+    Serial.print(action.datalen);
+    Serial.println(F(" bytes (response body not read)."));
+    logger::note("A valid HTTP status was received -> internet transport PASS.");
+  } else if (action.status == 0) {
+    report.http_transport = Tri::No;
+    report.http_datalen = action.datalen;
+    report.http_reason =
+        "no HTTP status (0): the request failed before any HTTP response "
+        "(likely DNS or connection failure; the modem does not separate them)";
+    Serial.println(F("    status 0 -> the request failed before any HTTP response."));
+    logger::note("Likely DNS resolution or TCP-connection failure; AT+HTTPACTION does not");
+    logger::note("distinguish them. This is a transport failure, not a PASS.");
+  } else {
+    report.http_transport = Tri::Unknown;
+    report.http_status = action.status;
+    report.http_datalen = action.datalen;
+    report.http_reason =
+        "unexpected HTTP status value " + std::to_string(action.status);
+    Serial.print(F("    unexpected status value "));
+    Serial.println(action.status);
+  }
+
+  // --- 6) AT+HTTPTERM (always, success or error) ---------------------------
+  (void)stopHttp(at);
+}
+
+// ===========================================================================
 // Summary
 // ===========================================================================
 void summaryLine(const char* name, Outcome outcome, const std::string& reason) {
@@ -1026,6 +1439,11 @@ void printSummary(const Report& report) {
     summaryLine("Network registration", Outcome::Skip, reason);
     summaryLine("Operator (AT+COPS?)", Outcome::Skip, reason);
     summaryLine("Signal (AT+CSQ)", Outcome::Skip, reason);
+    summaryLine("Packet attach (AT+CGATT?)", Outcome::Skip, reason);
+    summaryLine("PDP contexts (AT+CGDCONT?)", Outcome::Skip, reason);
+    summaryLine("PDP active (AT+CGACT?)", Outcome::Skip, reason);
+    summaryLine("Data context (AT+CNACT?)", Outcome::Skip, reason);
+    summaryLine("Internet transport (HTTP)", Outcome::Skip, reason);
     summaryLine("GNSS power state (AT+CGNSSPWR?)", Outcome::Skip, reason);
     summaryLine("GNSS power on (AT+CGNSSPWR=1)", Outcome::Skip, reason);
     summaryLine("GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)", Outcome::Skip, reason);
@@ -1080,6 +1498,74 @@ void printSummary(const Report& report) {
   } else {
     summaryLine("Signal (AT+CSQ)", Outcome::Unknown,
                 "CSQ answered but the RSSI field was not numeric");
+  }
+
+  // Packet data / PDP context (READ-ONLY). A query that produced a usable answer
+  // is a PASS with the detail explaining the state; a rejected/absent command is
+  // UNKNOWN -- never a false PASS. "Detached" is a definite negative (FAIL).
+  if (!report.pd_attached_queried) {
+    summaryLine("Packet attach (AT+CGATT?)", Outcome::Skip,
+                "not queried / AT channel desynchronised");
+  } else {
+    summaryLine("Packet attach (AT+CGATT?)", outcomeFromTri(report.pd_attached),
+                "rejected / not understood -> UNKNOWN (not 'detached')");
+  }
+
+  if (!report.pd_cgdcont_queried || report.pd_cgdcont_summary.empty()) {
+    summaryLine("PDP contexts (AT+CGDCONT?)", Outcome::Unknown,
+                "no usable context list (rejected/unsupported or not parsed)");
+  } else {
+    summaryLine("PDP contexts (AT+CGDCONT?)", Outcome::Pass,
+                report.pd_cgdcont_summary);
+  }
+
+  if (!report.pd_cgact_queried || report.pd_cgact_summary.empty()) {
+    summaryLine("PDP active (AT+CGACT?)", Outcome::Unknown,
+                "no usable activation list (rejected or not parsed)");
+  } else {
+    summaryLine("PDP active (AT+CGACT?)", Outcome::Pass,
+                std::to_string(report.pd_cgact_active) + " of " +
+                    std::to_string(report.pd_cgact_total) + " active: " +
+                    report.pd_cgact_summary);
+  }
+
+  if (!report.pd_cnact_queried) {
+    summaryLine("Data context (AT+CNACT?)", Outcome::Skip,
+                "not queried / AT channel desynchronised");
+  } else if (!report.pd_cnact_supported || report.pd_cnact_active == Tri::Unknown) {
+    summaryLine("Data context (AT+CNACT?)", Outcome::Unknown,
+                "unsupported/absent or state not parsed (not a FAIL)");
+  } else if (report.pd_cnact_active == Tri::Yes) {
+    summaryLine("Data context (AT+CNACT?)", Outcome::Pass,
+                "an active context: " + report.pd_cnact_summary);
+  } else {
+    summaryLine("Data context (AT+CNACT?)", Outcome::Pass,
+                "no active context: " + report.pd_cnact_summary);
+  }
+
+  // Internet transport (read-only HTTP status). PASS only for a valid HTTP status
+  // (100..599); a rejected AT+HTTPINIT is UNKNOWN and a timeout/failed request is
+  // reported honestly -- never a false PASS.
+  if (report.http_skipped) {
+    summaryLine("Internet transport (HTTP)", Outcome::Skip,
+                "not run: needs AT+CGATT? attached and an active AT+CGACT context");
+  } else if (!report.http_ran) {
+    summaryLine("Internet transport (HTTP)", Outcome::Skip, "not run");
+  } else if (!report.http_supported) {
+    summaryLine("Internet transport (HTTP)", Outcome::Unknown,
+                report.http_reason.empty() ? "AT+HTTPINIT rejected (support uncertain)"
+                                           : report.http_reason);
+  } else if (report.http_transport == Tri::Yes) {
+    summaryLine("Internet transport (HTTP)", Outcome::Pass,
+                "HTTP " + std::to_string(report.http_status) + ", " +
+                    std::to_string(report.http_datalen) + " bytes");
+  } else if (report.http_transport == Tri::No) {
+    summaryLine("Internet transport (HTTP)", Outcome::Fail,
+                report.http_reason.empty() ? "request failed" : report.http_reason);
+  } else {
+    summaryLine("Internet transport (HTTP)", Outcome::Unknown,
+                report.http_reason.empty() ? "transport not confirmed"
+                                           : report.http_reason);
   }
 
   summaryLine("GNSS power state (AT+CGNSSPWR?)", outcomeFromTri(report.gnss_power_state),
@@ -1155,6 +1641,16 @@ void runAll(AtClient& at, Report& report) {
   }
 
   runNetwork(at, report);
+  if (channelLostSync(at, report)) {
+    return;
+  }
+
+  runPacketData(at, report);
+  if (channelLostSync(at, report)) {
+    return;
+  }
+
+  runHttpCheck(at, report);
   if (channelLostSync(at, report)) {
     return;
   }

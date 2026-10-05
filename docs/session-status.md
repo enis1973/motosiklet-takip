@@ -5,6 +5,13 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
 
 ## Durum
 
+- **Bu oturumda:** IoT SIM paket veri teşhisinin salt-okunur ilk aşaması
+  (`AT+CGATT?`, `AT+CGDCONT?`, `AT+CGACT?`, `AT+CNACT?`) eklendi; APN değeri ve
+  atanmış IP adresi logda maskeleniyor. Donanım testi/yükleme/commit yapılmadı.
+- **Ayrıca (bu oturumda):** Gerçek veri erişimi için sınırlı bir HTTP transport
+  testi eklendi. Yalnız `AT+CGATT?` attached **ve** en az bir `AT+CGACT?` context
+  active ise çalışır; tek `GET`, gövde okunmaz, yalnız durum kodu + yanıt
+  uzunluğu; her yolda `AT+HTTPTERM`.
 - Teşhis iyileştirmeleri mevcut, son inceleme bekliyor.
 - Önceki oturumda API zaman aşımıyla kesilen son düzeltme görevi
   (`AT+CGNSSPORTSWITCH=0,1` NMEA port yönlendirmesi ve özet satırı) bu
@@ -170,6 +177,143 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
 - **Açık gökyüzü testi bekliyor.**
 - Yorum: güç/port/NMEA yolları çalışıyor ve uydular görünüyor; sorun
   QUERY/yazılım değil, **uydu görünürlüğü/sinyal** türündedir.
+
+## IoT SIM paket verisi teşhisi — salt-okunur ilk aşama (bu oturumda yapıldı)
+
+### Kapsam
+
+- Mevcut teşhise **yalnızca sorgulayan (salt-okunur)** yeni bir bölüm eklendi:
+  `5b) Packet data / PDP context (READ-ONLY)`.
+- Eklenen komutlar:
+  - `AT+CGATT?` — paket veri şebekesine attach durumu.
+  - `AT+CGDCONT?` — tanımlı PDP context'ler (context numarası + PDP türü +
+    APN var/yok).
+  - `AT+CGACT?` — PDP context aktiflik durumu.
+  - `AT+CNACT?` — destekleniyorsa veri context durumu.
+- **Yapılmayanlar (kapsam gereği):** APN yazma/değiştirme, PDP context
+  etkinleştirme/kapatma, ping/DNS/HTTP/MQTT/Traccar bağlantısı. Hiçbir yazma
+  komutu (`AT+CGDCONT=...`, `AT+CGACT=...`, `AT+CNACT=...`) gönderilmez.
+- **Gizlilik:** APN değeri ve atanmış IP adresi logda gösterilmez.
+  - Ayrıştırıcı APN değerini **saklamaz**; yalnızca "var/yok" bilgisini tutar.
+  - `parsers::redactIpAddresses()` yeni redaksiyon zincirine bağlandı; noktalı
+    dörtlü IPv4 adresleri artık **her log yolunda** maskelenir.
+  - Yalnızca context numarası, PDP türü, APN var/yok ve attached/active durumu
+    gösterilir.
+- **Dürüstlük kuralları:**
+  - Desteklenmeyen bir komutta dönen `ERROR` (ör. `AT+CNACT?`) -> **UNKNOWN**
+    (yanlış PASS verilmez, "context pasif" de denmez).
+  - Eksik/anlaşılmayan yanıt -> **UNKNOWN**; "detached" varsayımı yapılmaz.
+  - AT kanalı desenkron ise kalan kontroller -> **SKIP**.
+- **Sınırlı bekleme:** Tüm yeni komutlar mevcut sınırlı zaman aşımını kullanır
+  (`AT_TIMEOUT_CMD_MS`, `AT_MAX_RETRIES`); bölüm her zaman sonlanır.
+- Mevcut SIM, şebeke ve GNSS teşhisleri ile AT istemci davranışı değiştirilmedi.
+
+### Kod değişiklikleri
+
+- `src/parsers.h` / `src/parsers.cpp`:
+  - `parseCgatt()`, `parseCgdcont()`, `parseCgact()`, `parseCnact()`
+  - `findLines()` (çok satırlı yanıtlar için)
+  - `maskApn()`, `maskIpAddress()`, `redactIpAddresses()`
+- `src/diagnostics.h` / `src/diagnostics.cpp`:
+  - `diag::runPacketData()` ve `Report` içine paket verisi alanları.
+  - `runAll()` içinde şebeke ile GNSS arasına eklendi.
+  - Özete 4 yeni satır: `Packet attach (AT+CGATT?)`,
+    `PDP contexts (AT+CGDCONT?)`, `PDP active (AT+CGACT?)`,
+    `Data context (AT+CNACT?)`; desenkron yolunda SKIP olarak listelenir.
+  - `redact()` artık IP redaksiyonunu da uygular.
+- `test/test_parsers/test_parsers.cpp`: 22 yeni test eklendi.
+
+### Bu oturumdaki gerçek sonuçlar
+
+- `platformio test -e native`: **128/128 PASSED**
+  (test_at_client 22, test_parsers 106).
+- `platformio run -e esp32-s3-a7670e-4g`: **SUCCESS**
+  (RAM %5.7 ≈ 18544/327680 B, Flash %9.7 ≈ 324545/3342336 B).
+- **Donanım testi yapılmadı, cihaza yükleme yapılmadı, commit/push yapılmadı.**
+  Sonuçlar yalnızca host testleri ve derleme sonuçlarıdır; gerçek modem
+  davranışını doğrulamaz.
+
+## Sınırlı HTTP internet erişim testi (bu oturumda yapıldı)
+
+### Kapsam ve ön koşullar
+
+- IoT SIM'in **gerçek veri erişimini** doğrulayan küçük, **sınırlı** bir HTTP
+  testi eklendi (`5c) Internet transport check (READ-ONLY HTTP status)`).
+- Test **yalnızca** şu iki koşul birlikte sağlanınca çalışır:
+  - `AT+CGATT?` = attached, **ve**
+  - en az bir `AT+CGACT?` context active.
+  - Koşullar sağlanmazsa test **çalıştırılmaz** (SKIP); hiçbir HTTP komutu
+    gönderilmez ve PDP context **etkinleştirilmez**.
+- APN yazma/değiştirme ve context etkinleştirme/kapatma **yapılmaz**.
+- Sabit adres kullanılır: `http://example.com/`. IMEI, koordinat, APN veya başka
+  kullanıcı verisi **gönderilmez**.
+- HTTP yanıt gövdesi **modemden okunmaz ve ESP32 tarafından yazdırılmaz**
+  (gövdeyi modem alır); yalnızca **durum kodu** ve **yanıt uzunluğu** ölçülür.
+
+### Akış (her adım sınırlı)
+
+1. `AT+HTTPINIT`
+2. `AT+HTTPPARA="URL","http://example.com/"`
+3. `AT+HTTPACTION=0` (tek GET)
+4. `+HTTPACTION` URC'si en fazla `HTTP_URC_TIMEOUT_MS` (30 s) beklenir; yeni
+   `waitForLine()` sonuç gelir gelmez **erken** döner (sonsuz bekleme yok).
+5. HTTP durum kodu ve yanıt uzunluğu raporlanır.
+6. **Her başarı/hata yolunda** `AT+HTTPTERM` gönderilir.
+
+### Sonuç kuralları (dürüstlük)
+
+- Geçerli HTTP durum kodu (100..599) -> **PASS** (taşıma çalışıyor).
+- `status = 0` -> **FAIL**: istek HTTP yanıtı almadan başarısız oldu
+  (muhtemelen DNS veya bağlantı hatası; `AT+HTTPACTION` ikisini ayırmaz).
+- 30 s içinde `+HTTPACTION` yok -> **UNKNOWN (timeout)**: taşıma teyit edilemedi,
+  **PASS değil**.
+- `AT+HTTPINIT`/`AT+HTTPPARA` reddedilirse (ERROR) -> **UNKNOWN**; komut
+  desteklenmiyorsa da UNKNOWN, yanlış PASS verilmez.
+- AT kanalı desenkron ise -> **SKIP**.
+
+### Kod değişiklikleri
+
+- `src/parsers.h` / `src/parsers.cpp`: `HttpAction` + `parseHttpAction()`
+  (`+HTTPACTION: <method>,<status>,<datalen>`; sayısal alanlar taşmaya karşı
+  sınırlı doğrulanır).
+- `src/at_client.h` / `src/at_client.cpp`: `waitForLine()` — istenen satır gelene
+  kadar **sınırlı** okuma; erken döner, desenkron **latch'lemez**, komut göndermez.
+- `src/diagnostics.h` / `src/diagnostics.cpp`: `diag::runHttpCheck()` ve
+  `stopHttp()` ile `Report` alanları; `runAll()` içinde PDP ile GNSS arasına
+  eklendi. Özete `Internet transport (HTTP)` satırı eklendi; desenkron yolunda
+  SKIP olarak listelenir.
+- `src/config.h`: `HTTP_TEST_URL`, `HTTP_URC_TIMEOUT_MS = 30000`.
+- Testler: parser `+HTTPACTION` (7 test) ve AT-client `waitForLine` (5 test).
+
+### Bu oturumdaki gerçek sonuçlar
+
+- `platformio test -e native`: **140/140 PASSED**
+  (test_at_client 27, test_parsers 113).
+- `platformio run -e esp32-s3-a7670e-4g`: **SUCCESS**
+  (RAM %5.7 ≈ 18544/327680 B, Flash %9.9 ≈ 332205/3342336 B).
+- **Upload/commit/push yapılmadı; donanım testi yapılmadı.** Sonuçlar yalnızca
+  host testleri ve derleme sonuçlarıdır; gerçek modem/DNS/HTTP davranışını
+  doğrulamaz.
+
+### Gerçek donanım sonucu (2026-10-05, COM3)
+
+- `AT+CGATT?`: **attached**.
+- `AT+CGDCONT?`: **cid 1 ve cid 8**, PDP türü **IP**, **APN present** (değer
+  maskeli; gösterilmez).
+- `AT+CGACT?`: **cid 1 ve cid 8 active**.
+- `AT+CNACT?`: **desteklenmiyor / `[UNKNOWN]`** (ERROR döndü; yanlış PASS
+  verilmedi).
+- HTTP `GET http://example.com/`: **HTTP 200**, yanıt uzunluğu **577 bayt**
+  (HTTP yanıt gövdesi modemden okunmadı ve ESP32 tarafından yazdırılmadı).
+- `AT+HTTPTERM`: **başarılı**.
+- **Internet transport = PASS.**
+- **APN değiştirilmedi, PDP context etkinleştirilmedi** (tamamen salt-okunur).
+
+Yorum: SIM'in **gerçek paket verisi internet erişimi** doğrulandı. Modem
+attached; iki PDP context (cid 1 ve cid 8) APN ile tanımlı ve active; düz bir
+HTTP `GET` genel bir sunucuya ulaştı ve **HTTP 200** döndü. Modem firmware
+sürümü `AT+CNACT?` komutunu sunmuyor; ERROR döndü ve doğru biçimde `[UNKNOWN]`
+olarak raporlandı (PASS değil).
 
 ## Kapsam Dışı / Not
 

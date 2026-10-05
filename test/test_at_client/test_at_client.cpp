@@ -553,6 +553,79 @@ static void test_begin_is_bounded_even_on_a_noisy_line() {
   TEST_ASSERT_TRUE(g_now < 5000);
 }
 
+// ===========================================================================
+// Unsolicited single-line wait: waitForLine()
+//
+// waitForLine() is the bounded primitive the HTTP transport check uses to collect
+// the +HTTPACTION URC. It must stop as soon as the awaited line arrives, time out
+// boundedly when it never does, and never latch a desync.
+// ===========================================================================
+static void test_wait_for_line_returns_the_first_matching_line_early() {
+  MockStream stream;
+  stream.feed("+HTTPACTION: 0,200,1256\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string line;
+
+  TEST_ASSERT_TRUE(client.waitForLine(5000, "+HTTPACTION:", line));
+  TEST_ASSERT_EQUAL_STRING("+HTTPACTION: 0,200,1256", line.c_str());
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Ok, (int)client.lastStatus());
+  // It stopped EARLY (well before the 5 s timeout) once the line was found.
+  TEST_ASSERT_TRUE(g_now < 1000);
+  TEST_ASSERT_FALSE(client.desynchronized());
+}
+
+static void test_wait_for_line_ignores_unrelated_lines_until_the_match() {
+  MockStream stream;
+  stream.feed("noise\r\n+HTTPACTION: 0,404,0\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string line;
+
+  TEST_ASSERT_TRUE(client.waitForLine(5000, "+HTTPACTION:", line));
+  TEST_ASSERT_EQUAL_STRING("+HTTPACTION: 0,404,0", line.c_str());
+}
+
+static void test_wait_for_line_times_out_bounded_and_does_not_latch_desync() {
+  MockStream stream;  // the awaited URC never arrives
+  stream.feed("something else\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string line;
+
+  TEST_ASSERT_FALSE(client.waitForLine(300, "+HTTPACTION:", line));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Timeout, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(g_now >= 300);  // it really waited the window...
+  TEST_ASSERT_TRUE(g_now < 2000);  // ...and then stopped (bounded, no hang)
+  TEST_ASSERT_FALSE(client.desynchronized());
+}
+
+static void test_wait_for_line_rejects_empty_token() {
+  MockStream stream;
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string line;
+
+  TEST_ASSERT_FALSE(client.waitForLine(1000, "", line));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::InvalidArgument, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(stream.tx().empty());
+}
+
+static void test_wait_for_line_on_desynced_channel_reads_nothing() {
+  MockStream stream;
+  std::string response;
+  // Force a desync: the command times out, then a stale OK arrives later.
+  stream.feedAfter(1000, "OK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  TEST_ASSERT_FALSE(client.send("AT+CGSN", response, 100, 0));
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  std::string line;
+  TEST_ASSERT_FALSE(client.waitForLine(500, "+HTTPACTION:", line));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Desynchronized, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(line.empty());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -578,6 +651,12 @@ int main(int, char**) {
   RUN_TEST(test_send_while_busy_transmits_even_on_a_busy_line);
   RUN_TEST(test_send_while_busy_returns_ok_and_clears_error);
   RUN_TEST(test_begin_is_bounded_even_on_a_noisy_line);
+
+  RUN_TEST(test_wait_for_line_returns_the_first_matching_line_early);
+  RUN_TEST(test_wait_for_line_ignores_unrelated_lines_until_the_match);
+  RUN_TEST(test_wait_for_line_times_out_bounded_and_does_not_latch_desync);
+  RUN_TEST(test_wait_for_line_rejects_empty_token);
+  RUN_TEST(test_wait_for_line_on_desynced_channel_reads_nothing);
 
   return UNITY_END();
 }

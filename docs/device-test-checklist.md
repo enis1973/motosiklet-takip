@@ -6,8 +6,12 @@
 > satellites in view but **no fix within the 600 s bounded search** in an
 > office/near-window setting. An **open-sky fix test is still pending**. The
 > firmware **does compile** (PlatformIO `pio run` → `[SUCCESS]`) and
-> **106 hardware-free host tests pass** (`pio test -e native`). The recorded
-> values are in §7 "Real hardware result (2026-10-05)" below.
+> **140 hardware-free host tests pass** (`pio test -e native`). A new
+> **read-only packet-data stage** (`AT+CGATT?`, `AT+CGDCONT?`, `AT+CGACT?`,
+> `AT+CNACT?`) and a **bounded HTTP transport check** (single `GET` to a fixed
+> URL; status code + response length only) have been added; APN values and
+> assigned IP addresses are masked. The recorded values are in §7 "Real hardware
+> result (2026-10-05)" below.
 
 The firmware under test prints a single, bounded diagnostic run after every
 boot. Every exchange is bounded in **time** and in **bytes**, so it never loops
@@ -51,7 +55,7 @@ of about **3 minutes** (full arithmetic in §5.1 of
 
 - [x] `pio run` → builds without errors — **verified** (`[SUCCESS]`, see
       [`hardware-verification.md`](hardware-verification.md#8-build-verification-status))
-- [x] `pio test -e native` → 106/106 hardware-free host tests pass — **verified**
+- [x] `pio test -e native` → 140/140 hardware-free host tests pass — **verified**
       (see [`hardware-verification.md`](hardware-verification.md#82-hardware-free-host-tests))
 - [ ] `pio run --target upload` (add `--upload-port COMx` if needed)
 - [ ] Open the monitor: `pio device monitor -b 115200`
@@ -80,8 +84,13 @@ Copy the summary block and fill in the values:
 | 5 | **Registration** (`AT+CREG?`, `AT+CGREG?`, `AT+CEREG?`) | a decoded `stat=` per domain; `registered …` only for `stat` 1 or 5. A query that answers but reports no numeric status is a **query** success, not a registration | | |
 | 6 | **Operator** (`AT+COPS?`) | operator text printed, or `[SKIP]` when not reported | | |
 | 7 | **Signal** (`AT+CSQ`) | RSSI 0–31 → dBm printed; `RSSI 99` is shown as **"signal unknown"** (never as "not attached") | | |
-| 8 | **GNSS power** (`AT+CGNSSPWR=1`) | `+CGNSSPWR: READY!`. A rejected/errored command shows `[UNKNOWN]` and must **not** be read as "GNSS unsupported" | | |
-| 9 | **GNSS fix** (`AT+CGPSINFO`) | validated coordinates (N/S/E/W + degree/minute ranges), or an explicit "no fix" / "malformed data" reason | | |
+| 8 | **Packet attach** (`AT+CGATT?`) | `+CGATT: 1` = attached, `+CGATT: 0` = detached. A rejected/unknown answer shows `[UNKNOWN]` (never a false PASS) | | |
+| 9 | **PDP contexts** (`AT+CGDCONT?`) | per line: **context id** + **PDP type** + **APN present/absent**. The APN **value** is never shown (masked) | | |
+| 10 | **PDP active** (`AT+CGACT?`) | per line: context id + **active/inactive** | | |
+| 11 | **Data context** (`AT+CNACT?`) | if supported: id + active/inactive (**assigned IP masked**). An unsupported/`ERROR` command shows `[UNKNOWN]` — not a PASS and not "inactive" | | |
+| 12 | **GNSS power** (`AT+CGNSSPWR=1`) | `+CGNSSPWR: READY!`. A rejected/errored command shows `[UNKNOWN]` and must **not** be read as "GNSS unsupported" | | |
+| 13 | **GNSS fix** (`AT+CGPSINFO`) | validated coordinates (N/S/E/W + degree/minute ranges), or an explicit "no fix" / "malformed data" reason | | |
+| 14 | **Internet transport** (`AT+CGATT?` + `AT+CGACT?` + HTTP) | runs **only** when attached AND a context is active; one `GET http://example.com/`. A valid HTTP status (100–599) shows `[PASS]` with the code and response length (**HTTP response body not read by the ESP32**). Unsupported → `[UNKNOWN]`; timeout / `status 0` → not a PASS | | |
 
 > Summary legend: `[PASS]` verified, `[FAIL]` verified failure, `[SKIP]` not
 > measured, `[UNKNOWN]` measured but inconclusive. A `[SKIP]`/`[UNKNOWN]` line
@@ -98,6 +107,11 @@ CGREG (PS)  stat      : ______________________________________________
 CEREG (EPS) stat      : ______________________________________________
 COPS                  : ______________________________________________
 CSQ (RSSI / dBm)      : ______________________________________________
+Packet attach (CGATT) : ______________________________________________
+PDP contexts (CGDCONT): ______________________________________________
+PDP active (CGACT)    : ______________________________________________
+Data context (CNACT)  : ______________________________________________
+HTTP status / length  : ______________________________________________
 GNSS power result     : PASS / FAIL / SKIP / UNKNOWN  (_________________)
 GNSS fix result       : PASS / FAIL / SKIP / UNKNOWN  (_________________)
 GNSS lat / lon        : ______________________________________________
@@ -124,6 +138,19 @@ Reminder while recording: an unanswered or inconclusive check stays
       (query success must not be reported as being registered)
 - [ ] Signal level is reported; `RSSI 99` shows as "signal unknown" and is
       **not** turned into a "not attached" verdict
+- [ ] The packet-data stage is **read-only**: no APN write/change, no PDP context
+      activation/deactivation, and no ping/DNS/HTTP/MQTT/Traccar connection
+- [ ] The APN **value** and any assigned **IP address** never appear in the log;
+      only context id, PDP type, APN present/absent and attached/active are shown
+- [ ] An unsupported command (`AT+CNACT?` → `ERROR`) is reported as `[UNKNOWN]`,
+      never as a false PASS
+- [ ] The HTTP check runs **only** when `AT+CGATT?` is attached AND a PDP context
+      is active; otherwise it is `[SKIP]` and no HTTP command is sent
+- [ ] The HTTP check sends no IMEI/coordinates/APN/device data, does not read the
+      HTTP response body from the modem or print it, and **always** sends
+      `AT+HTTPTERM` on every path
+- [ ] A valid HTTP status is `[PASS]`; a timeout or `status 0` is **not** a PASS,
+      and a rejected `AT+HTTPINIT` is `[UNKNOWN]`
 - [ ] GNSS is powered on **only if** the module accepts `AT+CGNSSPWR=1`; a
       command error is shown as `[UNKNOWN]`, not as "unsupported"
 - [ ] A GNSS fix is only claimed when the `+CGPSINFO` fields validate;
@@ -144,6 +171,12 @@ Reminder while recording: an unanswered or inconclusive check stays
 | Not registered, keeps searching | Poor coverage, or an IoT SIM with restrictions — test with a phone data SIM |
 | `[SKIP]`/`[UNKNOWN]` in the summary | That check was not measured or was inconclusive. Compare the detail lines above it; it is **not** a silent pass. |
 | `RSSI 99` | Signal level unknown to the modem. Look at the CREG/CGREG/CEREG `stat=` values instead — 99 alone says nothing about attachment. |
+| `AT+CNACT?` returned `ERROR` | Unsupported/absent on this firmware build. Shown as `[UNKNOWN]`, **not** a FAIL and **not** "context inactive". |
+| No PDP context shown | `AT+CGDCONT?` was rejected or its answer could not be parsed → `[UNKNOWN]`, never reported as "no contexts defined". |
+| HTTP `[SKIP]` | Preconditions not met: `AT+CGATT?` not attached, or no active `AT+CGACT?` context. The stage never activates a context itself. |
+| HTTP `status 0` (`[FAIL]`) | The request failed before any HTTP response (likely DNS or connection). `AT+HTTPACTION` does not separate the two. |
+| HTTP timeout (`[UNKNOWN]`) | No `+HTTPACTION` within 30 s. The check is bounded and never hangs. |
+| `AT+HTTPINIT` returned `ERROR` | HTTP is unsupported/absent on this build → `[UNKNOWN]`, never a PASS. |
 | GNSS: no fix | Connect the GNSS antenna; test outdoors or near a window; first fix can take ~1 minute (the whole section is bounded to ≈3 minutes) |
 | GNSS: "malformed data" | The `+CGPSINFO` answer failed field/range validation. It is deliberately **not** reported as a fix; re-check the module/firmware build. |
 | GNSS: `AT+CGNSSPWR` errored | Reported as `[UNKNOWN]`, **not** "unsupported": either the command is missing from this firmware build, or the module was busy/not ready. |
@@ -154,8 +187,13 @@ Reminder while recording: an unanswered or inconclusive check stays
 ## 6. Out of scope (by design — do not expect these)
 
 - IMEI writing / cloning (`AT+SIMEI` is never used)
+- APN writing/changing (`AT+CGDCONT=...`) and PDP context activation/deactivation
+  (`AT+CGACT=...` / `AT+CNACT=...`) — the packet-data stage is **read-only**
+- Ping / DNS / MQTT / Traccar connectivity tests
+- Reading the HTTP response body from the modem or printing it, or uploading data
+  to Traccar/HTTP (the HTTP check reads **only** the status code and response
+  length)
 - Free-form interactive AT console
-- HTTP / Traccar upload
 - Relay control / engine cut-off
 - Cloud/API keys, passwords or SIM PINs stored in source
 
@@ -202,3 +240,45 @@ Interpretation: the GNSS **power, port-routing and NMEA** paths all work
 visibility** situation, not a query or firmware-support problem. The bounded
 search correctly returned **UNKNOWN** (no fix) instead of a false PASS. Re-run
 the firmware outdoors with a clear sky view to obtain a real fix.
+
+---
+
+## 8. Packet data + HTTP transport result (2026-10-05, COM3)
+
+Real-hardware run of the **read-only packet-data stage** and the **bounded HTTP
+transport check** (firmware flashed over COM3, serial output transcribed below).
+The package never wrote/changed the APN and never activated/deactivated a context.
+
+| Check | Observed | Pass? |
+|---|---|---|
+| Packet attach (`AT+CGATT?`) | **attached** (`+CGATT: 1`) | PASS |
+| PDP contexts (`AT+CGDCONT?`) | **cid 1 and cid 8**, PDP type `IP`, APN **present** (value masked) | PASS |
+| PDP active (`AT+CGACT?`) | **cid 1 and cid 8 active** | PASS |
+| Data context (`AT+CNACT?`) | **unsupported / `[UNKNOWN]`** (returned ERROR; not a false PASS) | UNKNOWN |
+| Internet transport (HTTP) | `GET http://example.com/` → **HTTP 200**, response length **577 bytes** (HTTP response body not read from the modem or printed by the ESP32) | PASS |
+| HTTP service term (`AT+HTTPTERM`) | **successful** | PASS |
+
+Recorded values:
+
+```
+Packet attach (CGATT) : attached
+PDP contexts (CGDCONT): cid 1 + cid 8, type IP, APN present (value masked)
+PDP active (CGACT)    : cid 1 + cid 8 active
+Data context (CNACT)  : unsupported -> UNKNOWN
+HTTP GET              : http://example.com/
+HTTP status / length  : 200 / 577 bytes
+HTTPTERM              : successful
+Internet transport    : PASS
+APN change            : none (read-only)
+Context activation    : none (read-only)
+```
+
+Interpretation: the SIM has **real packet-data internet access**. The modem is
+attached, two PDP contexts (cid 1 and cid 8) are defined with an APN and are
+active, and a plain HTTP `GET` reached a public web server and returned **HTTP
+200** with a 577-byte body. The HTTP response body is **not read from the modem
+or printed by the ESP32** -- only the status code and response length are shown.
+The modem firmware build does not expose `AT+CNACT?`; it returned `ERROR` and was
+correctly reported as `[UNKNOWN]`, never as a PASS. The whole stage is fully
+read-only: the APN was not changed and no PDP context was activated or
+deactivated.

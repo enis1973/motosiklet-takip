@@ -201,6 +201,52 @@ bool parseDdmm(const std::string& field,
   return true;
 }
 
+// Try to read a position quartet starting at fields[i]:
+//   <lat ddmm.mmmm>,<N|S>,<long dddmm.mmmm>,<E|W>
+// Both coordinates pass through parseDdmm (exact digit counts, minute/degree
+// range checks and a bounded fraction). Used by AT+CGNSSINFO, whose leading
+// metadata fields differ between firmware builds.
+bool tryQuartetAt(const std::vector<std::string>& f,
+                  size_t i,
+                  double& lat,
+                  char& ns,
+                  double& lon,
+                  char& ew) {
+  if (i + 3 >= f.size()) {
+    return false;
+  }
+  const std::string& nsField = f[i + 1];
+  const std::string& ewField = f[i + 3];
+  if (nsField.size() != 1 || (nsField[0] != 'N' && nsField[0] != 'S')) {
+    return false;
+  }
+  if (ewField.size() != 1 || (ewField[0] != 'E' && ewField[0] != 'W')) {
+    return false;
+  }
+
+  std::string reason;
+  double latDegrees = 0.0;
+  double lonDegrees = 0.0;
+  if (!parseDdmm(f[i], kLatitudeWholeDigits, 90, latDegrees, reason)) {
+    return false;
+  }
+  if (!parseDdmm(f[i + 2], kLongitudeWholeDigits, 180, lonDegrees, reason)) {
+    return false;
+  }
+
+  const double la = (nsField[0] == 'S') ? -latDegrees : latDegrees;
+  const double lo = (ewField[0] == 'W') ? -lonDegrees : lonDegrees;
+  if (!std::isfinite(la) || !std::isfinite(lo)) {
+    return false;
+  }
+
+  lat = la;
+  lon = lo;
+  ns = nsField[0];
+  ew = ewField[0];
+  return true;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -646,6 +692,196 @@ GnssResult parseCgpsInfo(const std::string& response, GnssFix& out) {
 
   out.valid = true;
   return GnssResult::Ok;
+}
+
+// ---------------------------------------------------------------------------
+// GNSS (AT+CGNSSINFO)
+// ---------------------------------------------------------------------------
+
+CgnssInfo parseCgnssInfo(const std::string& response) {
+  CgnssInfo out;
+
+  std::string line;
+  if (!findLine(response, "+CGNSSINFO:", line)) {
+    out.reason = "no \"+CGNSSINFO:\" line in the response";
+    return out;
+  }
+  out.present = true;
+
+  const size_t colon = line.find(':');
+  const std::string payload =
+      (colon == std::string::npos) ? std::string() : trim(line.substr(colon + 1));
+
+  std::vector<std::string> fields = splitFields(payload, ',');
+  bool anyFieldPresent = false;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    fields[i] = trim(fields[i]);
+    if (!fields[i].empty()) {
+      anyFieldPresent = true;
+    }
+  }
+
+  // Documented no-fix answer: every field empty.
+  if (!anyFieldPresent) {
+    out.allEmpty = true;
+    out.reason = "all fields empty -> no fix yet";
+    return out;
+  }
+
+  // The leading fields (mode / constellation satellite counts) vary, so scan
+  // for the first valid position quartet. Leading integer counts can never be
+  // mistaken for "ddmm.mmmm" (they carry no decimal point).
+  double lat = 0.0;
+  double lon = 0.0;
+  char ns = 0;
+  char ew = 0;
+  for (size_t i = 0; i + 3 < fields.size(); ++i) {
+    if (tryQuartetAt(fields, i, lat, ns, lon, ew)) {
+      out.fix = true;
+      return out;
+    }
+  }
+
+  out.reason =
+      "non-empty payload without a valid <lat>,<N/S>,<long>,<E/W> quartet";
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// NMEA (streamed GGA / GSV / RMC)
+// ---------------------------------------------------------------------------
+
+void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
+  const std::string line = trim(rawLine);
+  if (line.size() < 6 || line[0] != '$') {
+    return;  // not a plain NMEA sentence
+  }
+
+  // Drop the optional "*hh" checksum so the last field stays clean.
+  const size_t star = line.find('*');
+  const std::string body = (star == std::string::npos) ? line : line.substr(0, star);
+
+  // The talker is 2 chars after '$', so the sentence TYPE starts at index 3.
+  const std::string type = body.substr(3, 3);
+  if (type != "GGA" && type != "GSV" && type != "RMC") {
+    return;
+  }
+
+  const std::vector<std::string> fields = splitFields(body, ',');
+  if (type == "GGA") {
+    summary.sawGga = true;
+    ++summary.sentenceCount;
+    if (fields.size() > 7) {
+      int quality = 0;
+      const std::string q = trim(fields[6]);
+      if (allDigits(q) && toIntBounded(q, kMaxSmallFieldDigits, quality) &&
+          quality > 0) {
+        summary.fix = true;
+      }
+      int used = 0;
+      const std::string u = trim(fields[7]);
+      if (allDigits(u) && toIntBounded(u, kMaxSmallFieldDigits, used)) {
+        summary.satellitesUsed = used;
+        summary.satellitesUsedValid = true;
+      }
+    }
+    return;
+  }
+
+  if (type == "GSV") {
+    summary.sawGsv = true;
+    ++summary.sentenceCount;
+    if (fields.size() > 3) {
+      int inView = 0;
+      const std::string v = trim(fields[3]);
+      if (allDigits(v) && toIntBounded(v, kMaxSmallFieldDigits, inView)) {
+        if (!summary.satellitesInViewValid || inView > summary.satellitesInView) {
+          summary.satellitesInView = inView;
+          summary.satellitesInViewValid = true;
+        }
+      }
+    }
+    return;
+  }
+
+  // RMC: field 2 is the status, 'A' = active/valid, 'V' = void.
+  summary.sawRmc = true;
+  ++summary.sentenceCount;
+  if (fields.size() > 2) {
+    const std::string status = trim(fields[2]);
+    if (status.size() == 1 && status[0] == 'A') {
+      summary.fix = true;
+    }
+  }
+}
+
+NmeaSummary parseNmea(const std::string& text) {
+  NmeaSummary summary;
+  size_t start = 0;
+  const size_t n = text.size();
+  while (start < n) {
+    size_t end = text.find('\n', start);
+    if (end == std::string::npos) {
+      end = n;
+    }
+    parseNmeaLine(text.substr(start, end - start), summary);
+    start = end + 1;
+  }
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded GNSS fix-retry schedule
+// ---------------------------------------------------------------------------
+
+bool planFixRetry(const FixRetryPlan& plan,
+                  uint8_t completedRounds,
+                  uint32_t elapsedMs,
+                  uint32_t& waitMs) {
+  waitMs = 0;
+  if (completedRounds >= plan.maxRounds) {
+    return false;  // hard round cap reached
+  }
+  if (elapsedMs >= plan.budgetMs) {
+    return false;  // total time budget reached
+  }
+  const uint32_t remaining = plan.budgetMs - elapsedMs;
+  waitMs = (plan.intervalMs < remaining) ? plan.intervalMs : remaining;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// GNSS power state (AT+CGNSSPWR?)
+// ---------------------------------------------------------------------------
+
+GnssPowerState parseGnssPowerState(const std::string& response) {
+  std::string line;
+  if (!findLine(response, "+CGNSSPWR:", line)) {
+    return GnssPowerState::Unknown;  // no power-state line at all
+  }
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    return GnssPowerState::Unknown;
+  }
+  const std::string payload = trim(line.substr(colon + 1));
+  if (payload.empty()) {
+    return GnssPowerState::Unknown;
+  }
+  const std::vector<std::string> fields = splitFields(payload, ',');
+  // Accept the documented single-field form and the extended 2..4-field form
+  // only; any other shape is not a documented power answer -> UNKNOWN.
+  if (fields.empty() || fields.size() > 4) {
+    return GnssPowerState::Unknown;
+  }
+  // ONLY the first field is the power status; the later fields are ignored.
+  const std::string first = trim(fields[0]);
+  if (first == "1") {
+    return GnssPowerState::On;
+  }
+  if (first == "0") {
+    return GnssPowerState::Off;
+  }
+  return GnssPowerState::Unknown;  // empty / non-numeric / outside 0..1
 }
 
 }  // namespace parsers

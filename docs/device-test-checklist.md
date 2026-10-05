@@ -1,12 +1,13 @@
 # Device Test Checklist — ESP32-S3-A7670E-4G diagnostics
 
-> **Status: NOT YET PERFORMED ON HARDWARE.** No physical board was available
-> when this revision was prepared. The firmware **does compile** (PlatformIO
-> `pio run` → `[SUCCESS]`, see
-> [`hardware-verification.md`](hardware-verification.md#8-build-verification-status))
-> and **54 hardware-free host tests pass** (`pio test -e native`, see §8.2 of
-> the same document), but it was **never flashed and never run on a device**.
-> Use this checklist on real hardware and fill in the results column.
+> **Status: PERFORMED ON HARDWARE (2026-10-05, COM3).** The firmware was flashed
+> and run on a real Waveshare ESP32-S3-A7670E-4G board. Modem, SIM, network and
+> the GNSS power/port/NMEA path all worked; GNSS saw GGA/GSV/RMC with 17
+> satellites in view but **no fix within the 600 s bounded search** in an
+> office/near-window setting. An **open-sky fix test is still pending**. The
+> firmware **does compile** (PlatformIO `pio run` → `[SUCCESS]`) and
+> **106 hardware-free host tests pass** (`pio test -e native`). The recorded
+> values are in §7 "Real hardware result (2026-10-05)" below.
 
 The firmware under test prints a single, bounded diagnostic run after every
 boot. Every exchange is bounded in **time** and in **bytes**, so it never loops
@@ -50,7 +51,7 @@ of about **3 minutes** (full arithmetic in §5.1 of
 
 - [x] `pio run` → builds without errors — **verified** (`[SUCCESS]`, see
       [`hardware-verification.md`](hardware-verification.md#8-build-verification-status))
-- [x] `pio test -e native` → 54/54 hardware-free host tests pass — **verified**
+- [x] `pio test -e native` → 106/106 hardware-free host tests pass — **verified**
       (see [`hardware-verification.md`](hardware-verification.md#82-hardware-free-host-tests))
 - [ ] `pio run --target upload` (add `--upload-port COMx` if needed)
 - [ ] Open the monitor: `pio device monitor -b 115200`
@@ -157,3 +158,47 @@ Reminder while recording: an unanswered or inconclusive check stays
 - HTTP / Traccar upload
 - Relay control / engine cut-off
 - Cloud/API keys, passwords or SIM PINs stored in source
+
+---
+
+## 7. Real hardware result (2026-10-05, COM3)
+
+First **real hardware** run of this firmware (flashed to a Waveshare
+ESP32-S3-A7670E-4G over COM3).
+
+| Check | Observed | Pass? |
+|---|---|---|
+| Modem AT link (`AT`) | answered `OK` | PASS |
+| Modem / firmware info | printed | PASS |
+| IMEI (`AT+CGSN`) | read, **masked** in the log | PASS |
+| SIM (`AT+CPIN?`) | `READY`, no PIN | PASS |
+| Network registration | registered (CREG/CGREG/CEREG) | PASS |
+| Operator (`AT+COPS?`) | `28602` | PASS |
+| Signal (`AT+CSQ`) | ≈ **−63 dBm** | PASS |
+| GNSS power (`AT+CGNSSPWR?`) | ON (`+CGNSSPWR: 1,0,1,0` — first field = 1) | PASS |
+| GNSS NMEA port (`AT+CGNSSPORTSWITCH=0,1`) | accepted | PASS |
+| NMEA stream (`AT+CGNSSTST`) | started and stopped cleanly | PASS |
+| NMEA sentences | **GGA, GSV and RMC** all seen | PASS |
+| Satellites | **17 in view, 0 used** for a fix | — |
+| GNSS fix | **no fix within the 600 s bounded search** (office / near window) | UNKNOWN (not a FAIL) |
+| Open-sky fix test | **pending** | — |
+
+Recorded values:
+
+```
+SIM state             : READY
+Network               : registered
+Operator (COPS)       : 28602
+CSQ (RSSI / dBm)      : ~ -63 dBm
+GNSS power            : ON  (+CGNSSPWR: 1,0,1,0)
+GNSS port / NMEA      : OK (GGA/GSV/RMC seen)
+Satellites            : 17 in view, 0 used
+GNSS fix              : none in 600 s (office/window)
+Open-sky test         : pending
+```
+
+Interpretation: the GNSS **power, port-routing and NMEA** paths all work
+(sentences flow and satellites are visible), so this is a **satellite-signal /
+visibility** situation, not a query or firmware-support problem. The bounded
+search correctly returned **UNKNOWN** (no fix) instead of a false PASS. Re-run
+the firmware outdoors with a clear sky view to obtain a real fix.

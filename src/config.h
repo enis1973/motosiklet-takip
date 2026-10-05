@@ -66,26 +66,49 @@ constexpr uint8_t  AT_RETRY_CAP           = 8;
 
 // --- GNSS ------------------------------------------------------------------
 // The A7670E has an integrated GNSS engine and is controlled through AT
-// commands on the SAME UART used for everything else. Fix data is read with
-// AT+CGPSINFO (+ optional AT+CGNSSINFO) so the AT channel stays clean; raw
-// NMEA streaming (AT+CGNSSTST / AT+CGNSSPORTSWITCH) is intentionally NOT
-// enabled by this diagnostic release.
+// commands on the SAME UART used for everything else. The diagnostic runs a
+// BOUNDED investigation that separates a QUERY/software problem from a
+// SATELLITE-signal problem:
+//   1. AT+CGNSSPWR?   reads the GNSS power state;
+//   2. AT+CGNSSPWR=1  powers the engine on when it is not already on;
+//   3. AT+CGPSINFO and AT+CGNSSINFO are queried SEPARATELY, so their support
+//      and fix results stay distinct (the two names differ by three letters and
+//      are easy to confuse);
+//   4. AT+CGNSSPORTSWITCH=0,1 routes NMEA to the UART the ESP32 is on, THEN
+//      AT+CGNSSTST=1 starts raw NMEA output, which is listened to for at most
+//      GNSS_NMEA_LISTEN_MS. AT+CGNSSTST=0 is ALWAYS sent afterwards -- on every
+//      exit and error path -- to stop the stream (re-verified in every case);
+//   5. if still no fix, GNSS is left ON and both queries are repeated at most
+//      GNSS_FIX_MAX_ROUNDS times, GNSS_FIX_ROUND_INTERVAL_MS apart, inside ONE
+//      hard absolute deadline: GNSS power-on + GNSS_FIX_RETRY_BUDGET_MS (10 min).
+//      The loop is bounded by BOTH the round cap and a millis() end time, so it
+//      can never run forever.
+// Position coordinates are NEVER logged: only fix status and satellite counts
+// are kept and reported.
 //
-// BOUNDED WORST CASE -- the documented wait is NOT just
-// GNSS_FIX_ATTEMPTS x GNSS_FIX_INTERVAL_MS, because every poll is itself an AT
-// command with its own timeout and retry. Full arithmetic is in
-// docs/hardware-verification.md, section 5.1:
-//
-//   power-on  : AT_TIMEOUT_POWER_MS x (1 + 1 retry)      = 30 s
-//   per poll  : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)      = 10 s
-//               + GNSS_FIX_INTERVAL_MS                   =  6 s
-//   8 polls   : 8 x (10 s + 6 s)                         = 128 s
-//   optional AT+CGNSSINFO poll                           = 10 s
-//   silence guards (AT_LINE_SILENCE_MAX_MS, worst case)  =  ~6 s
-//   ------------------------------------------------------------
-//   total                                                ~ 174 s  (~3 min)
-constexpr uint8_t  GNSS_FIX_ATTEMPTS    = 8;      // bounded polling attempts
-constexpr uint32_t GNSS_FIX_INTERVAL_MS = 6000;   // pause between polls
+// BOUNDED WORST CASE (every wait is bounded; the firmware never blocks forever).
+// The GNSS fix search shares ONE absolute deadline: GNSS power-on +
+// GNSS_FIX_RETRY_BUDGET_MS. The earlier GNSS steps already consume part of that
+// budget, and the loop checks the millis() deadline before every round and clips
+// its wait to the remaining time, so the search can never run past it:
+//   power-state query : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
+//   power-on          : AT_TIMEOUT_POWER_MS x (1 + 1 retry)    = 30 s
+//   AT+CGPSINFO query : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
+//   AT+CGNSSINFO query: AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
+//   port switch       : AT_TIMEOUT_CMD_MS   x (1 + 1 retry)    = 10 s
+//   NMEA listen       : GNSS_NMEA_LISTEN_MS                    = 30 s
+//   NMEA stop         : AT_TIMEOUT_CMD_MS                      =  5 s
+//   fix search loop   : bounded by GNSS_FIX_RETRY_BUDGET_MS     = 600 s (10 min)
+//   ---------------------------------------------------------------------
+//   GNSS search total from power-on                            <= 600 s (10 min)
+constexpr uint32_t GNSS_NMEA_LISTEN_MS  = 30000;  // max NMEA listen window (30 s)
+
+// Bounded GNSS fix-retry loop (only used when no fix was found after the NMEA
+// listen). The loop is capped by BOTH a round count and a total time budget, so
+// it can never run forever.
+constexpr uint8_t  GNSS_FIX_MAX_ROUNDS        = 20;      // hard round cap
+constexpr uint32_t GNSS_FIX_ROUND_INTERVAL_MS = 30000;   // ~30 s between rounds
+constexpr uint32_t GNSS_FIX_RETRY_BUDGET_MS   = 600000;  // <= 10 min from GNSS power-on
 
 // --- Modem power control (DELIBERATELY NOT ENABLED) ------------------------
 // In hardware the modem is switched with the "4G" DIP switch on the back of

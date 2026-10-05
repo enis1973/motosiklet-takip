@@ -401,172 +401,515 @@ void runNetwork(AtClient& at, Report& report) {
 
 // ===========================================================================
 // 6) GNSS (integrated in the A7670E, AT controlled)
+//
+// Bounded investigation that separates a QUERY/software problem from a
+// SATELLITE-signal problem. It routes NMEA to this UART
+// (AT+CGNSSPORTSWITCH=0,1), queries AT+CGPSINFO and AT+CGNSSINFO separately,
+// listens to NMEA (AT+CGNSSTST) for a bounded window, then -- if still no fix --
+// re-queries both commands in a bounded loop (<= 20 rounds, <= 10 min). No
+// position coordinate is ever printed; the NMEA stream is stopped
+// (AT+CGNSSTST=0) and re-verified on every exit path.
 // ===========================================================================
-void runGnss(AtClient& at, Report& report) {
-  logger::section("6) GNSS (integrated in the A7670E, controlled over AT)");
 
+// "+CGNSSPWR: <pwr>,<...>" where the FIRST field is the power state
+// (0 = off, 1 = on); the later fields are other sub-statuses and are ignored.
+// The actual field rules (single-field and 2..4-field forms, numeric checks)
+// live in parsers::parseGnssPowerState() so they are exercised by the host
+// tests. A missing/invalid answer is UNKNOWN -- never a guessed power state.
+Tri parsePowerState(const std::string& response) {
+  switch (parsers::parseGnssPowerState(response)) {
+    case parsers::GnssPowerState::On:
+      return Tri::Yes;
+    case parsers::GnssPowerState::Off:
+      return Tri::No;
+    case parsers::GnssPowerState::Unknown:
+      return Tri::Unknown;
+  }
+  return Tri::Unknown;
+}
+
+struct NmeaContext {
+  parsers::NmeaSummary summary;
+  bool sawAnyLine = false;
+};
+
+void nmeaOnLine(void* context, const std::string& line) {
+  NmeaContext* ctx = static_cast<NmeaContext*>(context);
+  ctx->sawAnyLine = true;
+  parsers::parseNmeaLine(line, ctx->summary);
+}
+
+const char* shortYesNo(bool value) { return value ? "yes" : "no"; }
+
+const char* triText(Tri value) {
+  switch (value) {
+    case Tri::Yes:
+      return "yes";
+    case Tri::No:
+      return "no";
+    case Tri::Unknown:
+      return "unknown";
+  }
+  return "unknown";
+}
+
+// Stops the NMEA stream. Uses sendWhileBusy() because the line is busy by
+// design while the stream is on; the normal silence guard would refuse. Safe to
+// call more than once (a second AT+CGNSSTST=0 is harmless). Returns true when
+// the stop was confirmed with a terminal OK.
+bool stopNmeaStream(AtClient& at) {
+  if (at.desynchronized()) {
+    logger::note("Could not stop the NMEA stream: the AT channel lost synchronisation.");
+    logger::note("Restart (power-cycle) the device to be safe.");
+    return false;
+  }
+  Serial.println(F("  > AT+CGNSSTST=0  (stop NMEA output)"));
+  std::string stopResponse;
+  if (at.sendWhileBusy("AT+CGNSSTST=0", stopResponse, appcfg::AT_TIMEOUT_CMD_MS)) {
+    Serial.println(F("    NMEA output stopped."));
+    return true;
+  }
+  Serial.print(F("    stop command could not be confirmed "));
+  printFailure("", at);
+  logger::note("If NMEA output stays on, restart (power-cycle) the device.");
+  return false;
+}
+
+// Query AT+CGPSINFO once, update the report and print the outcome. Returns the
+// tri-state fix result (also stored in the report). "Query answered" and "fix
+// present" remain separate statements.
+Tri queryCgpsInfo(AtClient& at, Report& report) {
+  Serial.println(F("  > AT+CGPSINFO  (GPS fix query)"));
   std::string response;
-  Serial.println(F("  > AT+CGNSSPWR=1  (power on GNSS)"));
-
-  if (!at.send("AT+CGNSSPWR=1", response, appcfg::AT_TIMEOUT_POWER_MS, 1)) {
-    // ERROR / UNCERTAIN. Explicitly NOT "GNSS is unsupported".
-    report.gnss_power = Tri::Unknown;
-    Serial.print(F("    command did not return OK "));
+  if (at.send("AT+CGPSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    report.cgpsinfo_supported = true;
+    parsers::GnssFix fix;
+    const GnssResult result = parsers::parseCgpsInfo(response, fix);
+    switch (result) {
+      case GnssResult::Ok:
+        report.cgpsinfo_fix = Tri::Yes;
+        report.cgpsinfo_reason.clear();
+        Serial.println(F("    -> FIX (validated; coordinates masked)"));
+        break;
+      case GnssResult::NoFix:
+        report.cgpsinfo_fix = Tri::No;
+        report.cgpsinfo_reason = "no fix yet (well-formed, empty fields)";
+        Serial.println(F("    -> no fix yet (well-formed, empty fields)"));
+        break;
+      case GnssResult::Malformed:
+        report.cgpsinfo_fix = Tri::No;
+        report.cgpsinfo_reason = "malformed +CGPSINFO data (" + fix.reason + ")";
+        Serial.print(F("    -> MALFORMED data, not a fix ("));
+        Serial.print(fix.reason.c_str());
+        Serial.println(F(")"));
+        break;
+      case GnssResult::Missing:
+        report.cgpsinfo_fix = Tri::Unknown;
+        report.cgpsinfo_reason = "query OK but no +CGPSINFO line (support uncertain)";
+        Serial.println(F("    query OK but no +CGPSINFO line -> support UNCERTAIN"));
+        printLines(response);
+        break;
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    report.cgpsinfo_fix = Tri::Unknown;
+    report.cgpsinfo_reason = "AT+CGPSINFO rejected (support uncertain, NOT unsupported)";
+    Serial.print(F("    rejected "));
     printFailure("", at);
     if (!response.empty()) {
       printLines(response);
     }
-    logger::note("This is an ERROR/UNCERTAIN result -- it does NOT prove that GNSS");
-    logger::note("is unsupported. Possibilities: the command is not implemented in");
-    logger::note("this firmware build, OR the module was busy/not ready.");
-    logger::note("GNSS support and fix status therefore stay UNKNOWN.");
-    return;
-  }
-
-  report.gnss_power = Tri::Yes;
-  printLines(response);  // typically "+CGNSSPWR: READY!"
-
-  Serial.println(F("  GNSS powered on. Polling for a fix (first outdoor fix can take ~1 minute)."));
-  logger::note("Raw NMEA streaming is intentionally NOT enabled, so the AT channel stays clean.");
-
-  bool sawWellFormedNoFix = false;
-  bool sawMalformed = false;
-  bool sawMissingLine = false;
-  bool sawQueryFailure = false;
-  std::string malformedReason;
-
-  for (uint8_t attempt = 1; attempt <= appcfg::GNSS_FIX_ATTEMPTS; ++attempt) {
-    Serial.print(F("  Fix attempt "));
-    Serial.print(attempt);
-    Serial.print('/');
-    Serial.print(appcfg::GNSS_FIX_ATTEMPTS);
-    Serial.print(F("  "));
-
-    if (!at.send("AT+CGPSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
-      sawQueryFailure = true;
-      Serial.print(F("-> query failed "));
-      printFailure("", at);
-    } else {
-      parsers::GnssFix fix;
-      const GnssResult result = parsers::parseCgpsInfo(response, fix);
-
-      switch (result) {
-        case GnssResult::Ok:
-          report.gnss_fix = Tri::Yes;
-          report.gnss_fix_reason.clear();
-          Serial.println(F("-> FIX (validated)"));
-          Serial.print(F("    lat "));
-          Serial.print(fix.latitude, 6);
-          Serial.print(F("   lon "));
-          Serial.println(fix.longitude, 6);
-          Serial.print(F("    "));
-          Serial.print(fix.ns);
-          Serial.print(F(" / "));
-          Serial.print(fix.ew);
-          // Optional measurements are printed as "unknown" unless their own
-          // validity flag is set: an absent/broken field must never be shown as
-          // a real 0. A genuine 0 (e.g. a stationary bike) is still shown as 0.
-          Serial.print(F("   alt "));
-          if (fix.altitudeValid) {
-            Serial.print(fix.altitude, 1);
-            Serial.print(F(" m"));
-          } else {
-            Serial.print(F("unknown"));
-          }
-          Serial.print(F("   speed "));
-          if (fix.speedValid) {
-            Serial.print(fix.speedKmh, 1);
-            Serial.print(F(" km/h"));
-          } else {
-            Serial.print(F("unknown"));
-          }
-          Serial.print(F("   course "));
-          if (fix.courseValid) {
-            Serial.print(fix.courseDeg, 1);
-            Serial.print(F(" deg"));
-          } else {
-            Serial.print(F("unknown"));
-          }
-          Serial.println();
-          break;
-
-        case GnssResult::NoFix:
-          sawWellFormedNoFix = true;
-          Serial.println(F("-> no fix yet (well-formed, all fields empty)"));
-          break;
-
-        case GnssResult::Malformed:
-          sawMalformed = true;
-          if (malformedReason.empty()) {
-            malformedReason = fix.reason;
-          }
-          Serial.print(F("-> MALFORMED data, not a fix ("));
-          Serial.print(fix.reason.c_str());
-          Serial.println(F(")"));
-          printLines(response);
-          break;
-
-        case GnssResult::Missing:
-          sawMissingLine = true;
-          Serial.println(F("-> no +CGPSINFO line in the answer"));
-          printLines(response);
-          break;
-      }
-
-      if (report.gnss_fix == Tri::Yes) {
-        break;
-      }
-    }
-
-    if (attempt < appcfg::GNSS_FIX_ATTEMPTS) {
-      delay(appcfg::GNSS_FIX_INTERVAL_MS);
-    }
-  }
-
-  // Optional multi-constellation report (informational only; never a fix).
-  if (report.gnss_fix != Tri::Yes &&
-      at.send("AT+CGNSSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
-    std::string line;
-    if (parsers::findLine(response, "+CGNSSINFO:", line)) {
-      const size_t colon = line.find(':');
-      Serial.print(F("  +CGNSSINFO: "));
-      Serial.println((colon == std::string::npos)
-                         ? std::string().c_str()
-                         : redact(parsers::trim(line.substr(colon + 1))).c_str());
-    }
-  }
-
-  if (report.gnss_fix == Tri::Yes) {
-    return;
-  }
-
-  // Derive the honest non-fix outcome from what we actually observed.
-  if (sawMalformed) {
-    report.gnss_fix = Tri::No;
-    report.gnss_fix_reason = "malformed +CGPSINFO data: " + malformedReason;
-    logger::note("Rejected malformed GNSS data -- it is NOT reported as a fix.");
-  } else if (sawWellFormedNoFix) {
-    report.gnss_fix = Tri::No;
-    report.gnss_fix_reason = "no fix within the bounded wait";
-  } else if (sawMissingLine) {
-    report.gnss_fix = Tri::Unknown;
-    report.gnss_fix_reason = "+CGPSINFO answers carried no fix line; support uncertain";
-    logger::note("The +CGPSINFO answer had no fix line: support is UNCERTAIN,");
-    logger::note("which is reported separately from an actual error.");
-  } else if (sawQueryFailure) {
-    report.gnss_fix = Tri::Unknown;
-    report.gnss_fix_reason = "CGPSINFO queries did not return OK";
   } else {
-    report.gnss_fix = Tri::Unknown;
-    report.gnss_fix_reason = "no usable +CGPSINFO answer";
+    report.cgpsinfo_fix = Tri::Unknown;
+    report.cgpsinfo_reason = "AT+CGPSINFO query did not complete";
+    Serial.print(F("    query failed "));
+    printFailure("", at);
+  }
+  return report.cgpsinfo_fix;
+}
+
+// Query AT+CGNSSINFO once (a DIFFERENT command). See queryCgpsInfo().
+Tri queryCgnssInfo(AtClient& at, Report& report) {
+  Serial.println(F("  > AT+CGNSSINFO  (multi-constellation fix query)"));
+  std::string response;
+  if (at.send("AT+CGNSSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    report.cgnssinfo_supported = true;
+    const parsers::CgnssInfo info = parsers::parseCgnssInfo(response);
+    if (!info.present) {
+      report.cgnssinfo_fix = Tri::Unknown;
+      report.cgnssinfo_reason = "query OK but no +CGNSSINFO line (support uncertain)";
+      Serial.println(F("    query OK but no +CGNSSINFO line -> support UNCERTAIN"));
+      printLines(response);
+    } else if (info.fix) {
+      report.cgnssinfo_fix = Tri::Yes;
+      report.cgnssinfo_reason.clear();
+      Serial.println(F("    -> FIX (validated; coordinates masked)"));
+    } else if (info.allEmpty) {
+      report.cgnssinfo_fix = Tri::No;
+      report.cgnssinfo_reason = "no fix yet (well-formed, empty fields)";
+      Serial.println(F("    -> no fix yet (well-formed, empty fields)"));
+    } else {
+      report.cgnssinfo_fix = Tri::No;
+      report.cgnssinfo_reason = info.reason;
+      Serial.print(F("    -> payload present but no valid position ("));
+      Serial.print(info.reason.c_str());
+      Serial.println(F(")"));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    report.cgnssinfo_fix = Tri::Unknown;
+    report.cgnssinfo_reason =
+        "AT+CGNSSINFO rejected (support uncertain, NOT unsupported)";
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    if (!response.empty()) {
+      printLines(response);
+    }
+  } else {
+    report.cgnssinfo_fix = Tri::Unknown;
+    report.cgnssinfo_reason = "AT+CGNSSINFO query did not complete";
+    Serial.print(F("    query failed "));
+    printFailure("", at);
+  }
+  return report.cgnssinfo_fix;
+}
+
+// Long-running, STRICTLY bounded GNSS fix search. Only called when no fix was
+// found after the NMEA listen; GNSS is left POWERED ON.
+//
+// The whole search shares ONE absolute deadline measured from the moment GNSS
+// was powered on (`gnssStartMs`): appcfg::GNSS_FIX_RETRY_BUDGET_MS (10 min).
+// Both AT+CGPSINFO and AT+CGNSSINFO are re-queried about
+// appcfg::GNSS_FIX_ROUND_INTERVAL_MS apart, at most appcfg::GNSS_FIX_MAX_ROUNDS
+// times. BOTH the round cap AND the millis() deadline are enforced inside the
+// loop, so it can never run forever. A validated fix from EITHER command ends
+// the search early; an AT error is reported per round and the loop continues
+// safely with the next round. Coordinates are never printed.
+bool runGnssFixRetries(AtClient& at, Report& report, bool& nmeaStopConfirmed,
+                       uint32_t gnssStartMs) {
+  parsers::FixRetryPlan plan;
+  plan.maxRounds = appcfg::GNSS_FIX_MAX_ROUNDS;
+  plan.intervalMs = appcfg::GNSS_FIX_ROUND_INTERVAL_MS;
+  plan.budgetMs = appcfg::GNSS_FIX_RETRY_BUDGET_MS;
+
+  // Hard absolute end time: GNSS power-on + the full 10-minute search budget.
+  const uint32_t deadlineMs = gnssStartMs + appcfg::GNSS_FIX_RETRY_BUDGET_MS;
+
+  report.gnss_search_ran = true;
+
+  logger::section(
+      "6h) GNSS fix search (bounded: <= 20 rounds, <= 10 min from GNSS power-on)");
+  Serial.print(F("  GNSS kept POWERED ON; re-querying both commands about every "));
+  Serial.print(plan.intervalMs / 1000);
+  Serial.println(F(" s (coordinates masked)."));
+  Serial.print(F("  Hard deadline: "));
+  Serial.print(appcfg::GNSS_FIX_RETRY_BUDGET_MS / 1000);
+  Serial.println(F(" s from GNSS power-on."));
+
+  bool fixed = false;
+
+  for (uint8_t round = 1; round <= plan.maxRounds; ++round) {
+    // Definite millis() end time: never start a new round at/after the deadline.
+    if ((int32_t)(deadlineMs - millis()) <= 0) {
+      Serial.println(F("    hard 10-minute deadline reached -> stopping the search."));
+      break;
+    }
+
+    const uint32_t elapsed = (uint32_t)(millis() - gnssStartMs);
+    Serial.print(F("  Round "));
+    Serial.print(round);
+    Serial.print('/');
+    Serial.print(plan.maxRounds);
+    Serial.print(F("  elapsed "));
+    Serial.print(elapsed / 1000);
+    Serial.println(F(" s"));
+
+    const Tri cgps = queryCgpsInfo(at, report);
+    if (at.desynchronized()) {
+      return fixed;  // channel lost: caller reports SKIP / restart
+    }
+    const bool busyAfterCgps = (at.lastStatus() == at::Status::BusyLine);
+
+    const Tri cgnss = queryCgnssInfo(at, report);
+    if (at.desynchronized()) {
+      return fixed;
+    }
+    const bool busyAfterCgnss = (at.lastStatus() == at::Status::BusyLine);
+
+    // Per-round status: BOTH commands' supported + fix state.
+    Serial.print(F("    AT+CGPSINFO  supported="));
+    Serial.print(shortYesNo(report.cgpsinfo_supported));
+    Serial.print(F("  fix="));
+    Serial.print(triText(cgps));
+    Serial.print(F("   AT+CGNSSINFO  supported="));
+    Serial.print(shortYesNo(report.cgnssinfo_supported));
+    Serial.print(F("  fix="));
+    Serial.println(triText(cgnss));
+
+    report.gnss_retry_rounds = round;
+    report.gnss_search_elapsed_ms = (uint32_t)(millis() - gnssStartMs);
+
+    if (cgps == Tri::Yes || cgnss == Tri::Yes) {
+      fixed = true;
+      report.gnss_search_fix = Tri::Yes;
+      Serial.println(
+          F("    -> valid FIX (coordinates masked) -> stopping the search early."));
+      break;
+    }
+    Serial.println(F("    -> no fix yet (coordinates masked)."));
+
+    // A busy line means NMEA might still be streaming: re-assert the stop.
+    if (busyAfterCgps || busyAfterCgnss) {
+      logger::note("A search query found the line busy; re-asserting AT+CGNSSTST=0.");
+      nmeaStopConfirmed = stopNmeaStream(at);
+      if (at.desynchronized()) {
+        return fixed;
+      }
+    }
+
+    uint32_t waitMs = 0;
+    if (!parsers::planFixRetry(plan, round, (uint32_t)(millis() - gnssStartMs), waitMs)) {
+      Serial.println(F("    round cap / 10-minute budget reached -> stop searching."));
+      break;
+    }
+    Serial.print(F("    waiting "));
+    Serial.print(waitMs / 1000);
+    Serial.println(F(" s before the next round..."));
+    delay(waitMs);
   }
 
-  if (report.gnss_fix == Tri::No) {
-    logger::note("No fix during the bounded wait. Common causes:");
-    logger::note("- GNSS antenna not connected to the IPEX1 GNSS connector.");
-    logger::note("- Indoors: GNSS needs an open-sky view (try a balcony / outdoors).");
-    logger::note("The firmware waits a bounded time only; it never blocks forever.");
+  if (!fixed) {
+    report.gnss_search_fix = Tri::Unknown;
   }
+  report.gnss_search_elapsed_ms = (uint32_t)(millis() - gnssStartMs);
+  return fixed;
+}
+
+void runGnss(AtClient& at, Report& report) {
+  logger::section("6) GNSS (integrated in the A7670E, controlled over AT)");
+  std::string response;
+
+  // --- 6a) Power state (AT+CGNSSPWR?) --------------------------------------
+  Serial.println(F("  > AT+CGNSSPWR?  (GNSS power state)"));
+  if (at.send("AT+CGNSSPWR?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    report.gnss_power_state = parsePowerState(response);
+    if (report.gnss_power_state == Tri::Yes) {
+      Serial.println(F("    GNSS reports: powered ON."));
+    } else if (report.gnss_power_state == Tri::No) {
+      Serial.println(F("    GNSS reports: powered OFF."));
+    } else {
+      Serial.println(F("    power-state line present but not understood -> UNKNOWN."));
+      printLines(response);
+    }
+  } else {
+    report.gnss_power_state = Tri::Unknown;
+    Serial.print(F("    power-state query did not return OK "));
+    printFailure("", at);
+    if (!response.empty()) {
+      printLines(response);
+    }
+    logger::note("This is UNCERTAIN, not proof that GNSS is unsupported.");
+  }
+
+  if (at.desynchronized()) {
+    return;  // caller reports the remaining checks as SKIP
+  }
+
+  // --- 6b) Power on if needed (AT+CGNSSPWR=1) ------------------------------
+  if (report.gnss_power_state == Tri::Yes) {
+    report.gnss_power = Tri::Yes;
+    Serial.println(F("  GNSS already powered; AT+CGNSSPWR=1 not needed."));
+  } else {
+    Serial.println(F("  > AT+CGNSSPWR=1  (power on GNSS)"));
+    if (at.send("AT+CGNSSPWR=1", response, appcfg::AT_TIMEOUT_POWER_MS, 1)) {
+      report.gnss_power = Tri::Yes;
+      printLines(response);  // typically "+CGNSSPWR: READY!"
+    } else {
+      report.gnss_power = Tri::Unknown;
+      Serial.print(F("    command did not return OK "));
+      printFailure("", at);
+      if (!response.empty()) {
+        printLines(response);
+      }
+      logger::note("ERROR/UNCERTAIN -- this does NOT prove GNSS is unsupported.");
+      logger::note("The command may be absent in this firmware, or the module was busy.");
+    }
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // The single 10-minute search budget starts NOW: GNSS has just been powered
+  // on (or was already on). Every GNSS query below -- including the bounded
+  // fix search at the end -- shares this one deadline.
+  const uint32_t gnssStartMs = millis();
+
+  // --- 6c) AT+CGPSINFO: support and fix, kept separate ---------------------
+  (void)queryCgpsInfo(at, report);
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- 6d) AT+CGNSSINFO: a DIFFERENT command, reported separately ----------
+  (void)queryCgnssInfo(at, report);
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- 6e) Route NMEA to the ESP32 UART (AT+CGNSSPORTSWITCH=0,1) -----------
+  // Done BEFORE starting the stream so the sentences reach THIS UART. A
+  // rejected/unsupported command is UNKNOWN (never a false PASS) and the
+  // sequence continues safely.
+  Serial.println(F("  > AT+CGNSSPORTSWITCH=0,1  (route NMEA to the ESP32 UART)"));
+  if (at.send("AT+CGNSSPORTSWITCH=0,1", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    report.gnss_portswitch_supported = true;
+    report.gnss_portswitch = Tri::Yes;
+    printLines(response);
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    report.gnss_portswitch = Tri::Unknown;
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("Routing errored -> UNKNOWN (NOT 'unsupported' and NOT a PASS).");
+    logger::note("Continuing safely; NMEA may still reach this UART.");
+  } else {
+    report.gnss_portswitch = Tri::Unknown;
+    Serial.print(F("    command did not complete "));
+    printFailure("", at);
+    logger::note("Routing state is UNCERTAIN. Continuing safely.");
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- 6f) NMEA listen (AT+CGNSSTST), strictly bounded ---------------------
+  // The stop command is ALWAYS issued afterwards -- on every exit and error
+  // path -- because the stream keeps the line busy by design and would
+  // otherwise stay on, hiding the AT channel from any later command.
+  bool streamStartSent = false;
+  bool streamEnabled = false;
+
+  Serial.println(F("  > AT+CGNSSTST=1  (start NMEA output)"));
+  streamStartSent = true;
+  if (at.send("AT+CGNSSTST=1", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    streamEnabled = true;
+    printLines(response);
+  } else {
+    report.nmea_stream = Tri::Unknown;
+    report.nmea_fix = Tri::Unknown;
+    Serial.print(F("    start command did not return OK "));
+    printFailure("", at);
+    if (!response.empty()) {
+      printLines(response);
+    }
+    logger::note("NMEA stream state is UNCERTAIN (it may or may not have started).");
+  }
+
+  if (streamEnabled && !at.desynchronized()) {
+    Serial.print(F("  Listening for NMEA (max "));
+    Serial.print(appcfg::GNSS_NMEA_LISTEN_MS / 1000);
+    Serial.println(F(" s); coordinates are never printed."));
+
+    NmeaContext ctx;
+    (void)at.listen(appcfg::GNSS_NMEA_LISTEN_MS, nmeaOnLine, &ctx);
+    const parsers::NmeaSummary& summary = ctx.summary;
+
+    Serial.print(F("    sentences: GGA="));
+    Serial.print(shortYesNo(summary.sawGga));
+    Serial.print(F("  GSV="));
+    Serial.print(shortYesNo(summary.sawGsv));
+    Serial.print(F("  RMC="));
+    Serial.println(shortYesNo(summary.sawRmc));
+
+    if (summary.sentenceCount > 0) {
+      report.nmea_stream = Tri::Yes;
+      report.nmea_saw_gga = summary.sawGga;
+      report.nmea_saw_gsv = summary.sawGsv;
+      report.nmea_saw_rmc = summary.sawRmc;
+      report.nmea_fix = summary.fix ? Tri::Yes : Tri::No;
+      report.nmea_satellites_in_view =
+          summary.satellitesInViewValid ? summary.satellitesInView : -1;
+      report.nmea_satellites_used =
+          summary.satellitesUsedValid ? summary.satellitesUsed : -1;
+
+      if (summary.satellitesInViewValid) {
+        Serial.print(F("    satellites in view: "));
+        Serial.println(summary.satellitesInView);
+      } else {
+        Serial.println(F("    satellites in view: not reported"));
+      }
+      if (summary.satellitesUsedValid) {
+        Serial.print(F("    satellites used for a fix: "));
+        Serial.println(summary.satellitesUsed);
+      }
+      Serial.print(F("    NMEA fix: "));
+      Serial.println(summary.fix ? F("yes")
+                                 : F("no (sentences flow, but no position fix)"));
+    } else {
+      report.nmea_stream = Tri::No;
+      report.nmea_fix = Tri::Unknown;
+      Serial.println(F("    no NMEA sentences were seen during the listen window."));
+      logger::note("No NMEA output usually means the stream was not started, the");
+      logger::note("sentence output is disabled, or the GNSS engine is not running.");
+    }
+  }
+
+  // --- 6g) ALWAYS stop the NMEA stream (every exit/error path) -------------
+  // The stop is guaranteed here and re-verified at the very end of the GNSS
+  // section, so the stream is off before any retry query runs.
+  bool nmeaStopConfirmed = false;
+  if (streamStartSent) {
+    nmeaStopConfirmed = stopNmeaStream(at);
+  }
+
+  // --- Derived explanation: query/software vs satellite-signal -------------
+  const bool anyFix = (report.cgpsinfo_fix == Tri::Yes) ||
+                      (report.cgnssinfo_fix == Tri::Yes) ||
+                      (report.nmea_fix == Tri::Yes);
+  if (anyFix) {
+    logger::note("A validated GNSS fix was obtained. Coordinates are intentionally");
+    logger::note("masked; only fix status and satellite counts are reported here.");
+  } else {
+    // No fix after the bounded listen: keep GNSS ON and re-query both commands
+    // in a bounded loop. The NMEA stream was stopped above, so the AT channel
+    // is clean for these queries.
+    logger::note("No fix after the bounded NMEA listen; GNSS is left POWERED ON.");
+    if (runGnssFixRetries(at, report, nmeaStopConfirmed, gnssStartMs)) {
+      logger::note("A validated GNSS fix was obtained during the search");
+      logger::note("(coordinates masked; only fix status is reported).");
+    }
+  }
+
+  // --- Verify the NMEA stream is OFF in EVERY case -------------------------
+  if (streamStartSent) {
+    if (at.desynchronized()) {
+      logger::note("NMEA stream state UNVERIFIED: the AT channel lost synchronisation.");
+      logger::note("Restart (power-cycle) the device to be safe.");
+    } else if (!nmeaStopConfirmed) {
+      nmeaStopConfirmed = stopNmeaStream(at);
+    }
+    if (nmeaStopConfirmed) {
+      Serial.println(F("  NMEA stream verified OFF (AT+CGNSSTST=0)."));
+    }
+  }
+
+  if (report.cgpsinfo_fix == Tri::Yes || report.cgnssinfo_fix == Tri::Yes ||
+      report.nmea_fix == Tri::Yes) {
+    return;
+  }
+
+  logger::note("No GNSS fix was obtained. The checks above separate a QUERY/software");
+  logger::note("problem from a SATELLITE-signal problem:");
+  logger::note("- an AT ERROR/UNCERTAIN on CGPSINFO/CGNSSINFO points to a query or");
+  logger::note("  firmware-support problem;");
+  logger::note("- a well-formed all-empty answer means 'no fix yet' (signal/antenna);");
+  logger::note("- NMEA sentences flowing (GSV) with satellites but no fix means weak");
+  logger::note("  or partial satellite visibility / still acquiring;");
+  logger::note("- no NMEA sentences at all means the stream/engine is not running.");
+  logger::note("Common causes: GNSS antenna not on the IPEX1 connector; indoors");
+  logger::note("(GNSS needs open sky); the module is still cold-starting. All waits");
+  logger::note("are bounded -- the firmware never blocks forever.");
 }
 
 // ===========================================================================
@@ -639,6 +982,29 @@ void printSummaryLegend() {
   logger::note("See docs/device-test-checklist.md to record the results on real hardware.");
 }
 
+// Explicit result of the long, bounded GNSS fix search (<= 10 min from GNSS
+// power-on). A search that never ran because a fix already existed is SKIP; a
+// search that ran is PASS only on a validated fix, otherwise UNKNOWN -- never a
+// false FAIL, because the satellite simply did not deliver a fix in the window.
+void summaryGnssSearch(const Report& report) {
+  if (!report.gnss_search_ran) {
+    summaryLine("GNSS 10-min fix search", Outcome::Skip,
+                "not needed: a validated fix was already obtained");
+    return;
+  }
+  const std::string rounds = std::to_string(report.gnss_retry_rounds);
+  const std::string secs = std::to_string(report.gnss_search_elapsed_ms / 1000);
+  if (report.gnss_search_fix == Tri::Yes) {
+    summaryLine("GNSS 10-min fix search", Outcome::Pass,
+                "validated fix after " + rounds + " round(s), " + secs +
+                    " s from GNSS power-on");
+    return;
+  }
+  summaryLine("GNSS 10-min fix search", Outcome::Unknown,
+              "no fix in " + rounds + " round(s) / " + secs +
+                  " s from GNSS power-on; GNSS left powered on");
+}
+
 }  // namespace
 
 void printSummary(const Report& report) {
@@ -660,8 +1026,14 @@ void printSummary(const Report& report) {
     summaryLine("Network registration", Outcome::Skip, reason);
     summaryLine("Operator (AT+COPS?)", Outcome::Skip, reason);
     summaryLine("Signal (AT+CSQ)", Outcome::Skip, reason);
-    summaryLine("GNSS power (AT+CGNSSPWR=1)", Outcome::Skip, reason);
+    summaryLine("GNSS power state (AT+CGNSSPWR?)", Outcome::Skip, reason);
+    summaryLine("GNSS power on (AT+CGNSSPWR=1)", Outcome::Skip, reason);
+    summaryLine("GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)", Outcome::Skip, reason);
     summaryLine("GNSS fix (AT+CGPSINFO)", Outcome::Skip, reason);
+    summaryLine("GNSS fix (AT+CGNSSINFO)", Outcome::Skip, reason);
+    summaryLine("GNSS NMEA stream (AT+CGNSSTST)", Outcome::Skip, reason);
+    summaryLine("GNSS NMEA fix", Outcome::Skip, reason);
+    summaryLine("GNSS 10-min fix search", Outcome::Skip, reason);
 
     Serial.println();
     logger::note("AT channel lost synchronisation: no further command was sent, because a");
@@ -710,10 +1082,42 @@ void printSummary(const Report& report) {
                 "CSQ answered but the RSSI field was not numeric");
   }
 
-  summaryLine("GNSS power (AT+CGNSSPWR=1)", outcomeFromTri(report.gnss_power),
+  summaryLine("GNSS power state (AT+CGNSSPWR?)", outcomeFromTri(report.gnss_power_state),
+              "power state not understood / not reported");
+  summaryLine("GNSS power on (AT+CGNSSPWR=1)", outcomeFromTri(report.gnss_power),
               "command errored -> support UNKNOWN (not 'unsupported')");
-  summaryLine("GNSS fix (AT+CGPSINFO)", outcomeFromTri(report.gnss_fix),
-              report.gnss_fix_reason.empty() ? "no validated fix" : report.gnss_fix_reason);
+  // AT+CGNSSPORTSWITCH=0,1 routes NMEA BEFORE AT+CGNSSTST=1. A rejected command
+  // is reported as UNKNOWN, never as a false PASS.
+  summaryLine("GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)",
+              outcomeFromTri(report.gnss_portswitch),
+              "command errored -> routing UNKNOWN (not a false PASS)");
+  summaryLine("GNSS fix (AT+CGPSINFO)", outcomeFromTri(report.cgpsinfo_fix),
+              report.cgpsinfo_reason.empty() ? "no validated fix" : report.cgpsinfo_reason);
+  summaryLine("GNSS fix (AT+CGNSSINFO)", outcomeFromTri(report.cgnssinfo_fix),
+              report.cgnssinfo_reason.empty() ? "no validated fix"
+                                              : report.cgnssinfo_reason);
+  summaryLine("GNSS NMEA stream (AT+CGNSSTST)", outcomeFromTri(report.nmea_stream),
+              "no recognised NMEA sentence within the bounded window");
+  summaryLine("GNSS NMEA fix", outcomeFromTri(report.nmea_fix),
+              "sentences seen but no position fix");
+  summaryGnssSearch(report);
+
+  // Raw NMEA evidence is printed even on a PASS, so the satellite picture is
+  // visible exactly when it matters most (no fix).
+  std::string nmeaEvidence("GGA=");
+  nmeaEvidence += shortYesNo(report.nmea_saw_gga);
+  nmeaEvidence += " GSV=";
+  nmeaEvidence += shortYesNo(report.nmea_saw_gsv);
+  nmeaEvidence += " RMC=";
+  nmeaEvidence += shortYesNo(report.nmea_saw_rmc);
+  if (report.nmea_satellites_in_view >= 0) {
+    nmeaEvidence += "  in-view=" + std::to_string(report.nmea_satellites_in_view);
+  }
+  if (report.nmea_satellites_used >= 0) {
+    nmeaEvidence += "  used=" + std::to_string(report.nmea_satellites_used);
+  }
+  Serial.print(F("  [evidence] NMEA: "));
+  Serial.println(nmeaEvidence.c_str());
 
   Serial.println();
   printSummaryLegend();

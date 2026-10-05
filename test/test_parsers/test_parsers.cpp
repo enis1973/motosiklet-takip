@@ -437,6 +437,140 @@ static void test_gnss_course_accepts_any_finite_degrees_no_range_documented() {
 }
 
 // ===========================================================================
+// GNSS -- AT+CGNSSINFO (a DIFFERENT command from AT+CGPSINFO)
+//
+// The leading metadata fields vary between firmware builds, so the parser scans
+// for a valid <lat>,<N/S>,<long>,<E/W> quartet instead of assuming indices.
+// ===========================================================================
+static void test_cgnssinfo_missing_line_is_reported_absent() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo("OK\r\n");
+  TEST_ASSERT_FALSE(info.present);
+  TEST_ASSERT_FALSE(info.fix);
+  TEST_ASSERT_TRUE(info.reason.size() > 0);
+}
+
+static void test_cgnssinfo_all_empty_fields_is_no_fix() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo("+CGNSSINFO: ,,,,,,,,\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_TRUE(info.allEmpty);
+  TEST_ASSERT_FALSE(info.fix);
+}
+
+static void test_cgnssinfo_valid_quartet_behind_metadata_is_a_fix() {
+  // mode/satellite counts are integers (no decimal point), so they can never be
+  // mistaken for the "ddmm.mmmm" coordinate that follows.
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,8,4055.2626,N,02919.8673,E,230715,120000.0,64.3,0.0,0.0\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_TRUE(info.fix);
+}
+
+static void test_cgnssinfo_non_empty_without_quartet_is_not_a_fix() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo("+CGNSSINFO: 3,8,123,45\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_FALSE(info.fix);
+  TEST_ASSERT_FALSE(info.allEmpty);
+  TEST_ASSERT_TRUE(info.reason.size() > 0);
+}
+
+static void test_cgnssinfo_rejects_out_of_range_coordinate() {
+  // 95 degrees is not a valid latitude: the quartet must be refused.
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,8,9555.0000,N,02919.8673,E\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_FALSE(info.fix);
+}
+
+// ===========================================================================
+// NMEA -- GGA / GSV / RMC summary
+// ===========================================================================
+static void test_nmea_gga_reports_fix_and_satellites_used() {
+  parsers::NmeaSummary summary;
+  parsers::parseNmeaLine(
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47", summary);
+  TEST_ASSERT_TRUE(summary.sawGga);
+  TEST_ASSERT_FALSE(summary.sawGsv);
+  TEST_ASSERT_FALSE(summary.sawRmc);
+  TEST_ASSERT_EQUAL_INT(1, summary.sentenceCount);
+  TEST_ASSERT_TRUE(summary.fix);
+  TEST_ASSERT_TRUE(summary.satellitesUsedValid);
+  TEST_ASSERT_EQUAL_INT(8, summary.satellitesUsed);
+}
+
+static void test_nmea_gga_zero_quality_is_no_fix() {
+  parsers::NmeaSummary summary;
+  parsers::parseNmeaLine(
+      "$GPGGA,123519,4807.038,N,01131.000,E,0,00,0.9,545.4,M,46.9,M,,*47", summary);
+  TEST_ASSERT_TRUE(summary.sawGga);
+  TEST_ASSERT_FALSE(summary.fix);
+  TEST_ASSERT_TRUE(summary.satellitesUsedValid);
+  TEST_ASSERT_EQUAL_INT(0, summary.satellitesUsed);
+}
+
+static void test_nmea_gsv_reports_satellites_in_view_using_the_maximum() {
+  parsers::NmeaSummary summary;
+  parsers::parseNmeaLine(
+      "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00*74",
+      summary);
+  parsers::parseNmeaLine("$GPGSV,3,2,09,15,10,200,00*7C", summary);
+  TEST_ASSERT_TRUE(summary.sawGsv);
+  TEST_ASSERT_TRUE(summary.satellitesInViewValid);
+  TEST_ASSERT_EQUAL_INT(11, summary.satellitesInView);
+  TEST_ASSERT_FALSE(summary.fix);  // GSV alone is not a fix
+}
+
+static void test_nmea_rmc_active_is_fix_and_void_is_not() {
+  parsers::NmeaSummary active;
+  parsers::parseNmeaLine(
+      "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A", active);
+  TEST_ASSERT_TRUE(active.sawRmc);
+  TEST_ASSERT_TRUE(active.fix);
+
+  parsers::NmeaSummary voidFix;
+  parsers::parseNmeaLine(
+      "$GPRMC,123519,V,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A", voidFix);
+  TEST_ASSERT_TRUE(voidFix.sawRmc);
+  TEST_ASSERT_FALSE(voidFix.fix);
+}
+
+static void test_nmea_ignores_non_nmea_and_unknown_sentence_types() {
+  parsers::NmeaSummary summary;
+  parsers::parseNmeaLine("hello world", summary);
+  parsers::parseNmeaLine("$GPGSA,A,3,04,05,,09,12,,,,,,,,1.8,1.0,1.5*33", summary);
+  parsers::parseNmeaLine("+CGPSINFO: ,,,,,,,,", summary);
+  TEST_ASSERT_EQUAL_INT(0, summary.sentenceCount);
+  TEST_ASSERT_FALSE(summary.sawGga);
+  TEST_ASSERT_FALSE(summary.sawGsv);
+  TEST_ASSERT_FALSE(summary.sawRmc);
+  TEST_ASSERT_FALSE(summary.fix);
+}
+
+static void test_nmea_over_long_satellite_field_is_not_wrapped() {
+  parsers::NmeaSummary summary;
+  parsers::parseNmeaLine("$GPGSV,1,1,99999999999999999999,x*00", summary);
+  TEST_ASSERT_TRUE(summary.sawGsv);
+  TEST_ASSERT_FALSE(summary.satellitesInViewValid);  // rejected, never wrapped
+  TEST_ASSERT_EQUAL_INT(-1, summary.satellitesInView);
+}
+
+static void test_nmea_multiline_combines_gga_gsv_rmc() {
+  const std::string block =
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n"
+      "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00*74\r\n"
+      "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+  const parsers::NmeaSummary summary = parsers::parseNmea(block);
+  TEST_ASSERT_TRUE(summary.sawGga);
+  TEST_ASSERT_TRUE(summary.sawGsv);
+  TEST_ASSERT_TRUE(summary.sawRmc);
+  TEST_ASSERT_EQUAL_INT(3, summary.sentenceCount);
+  TEST_ASSERT_TRUE(summary.fix);
+  TEST_ASSERT_TRUE(summary.satellitesInViewValid);
+  TEST_ASSERT_EQUAL_INT(11, summary.satellitesInView);
+  TEST_ASSERT_TRUE(summary.satellitesUsedValid);
+  TEST_ASSERT_EQUAL_INT(8, summary.satellitesUsed);
+}
+
+// ===========================================================================
 // Network registration
 // ===========================================================================
 static void test_registration_home_network_is_registered() {
@@ -695,6 +829,96 @@ static void test_split_fields_keeps_empty_fields() {
   TEST_ASSERT_EQUAL_STRING("", fields[1].c_str());
 }
 
+// ===========================================================================
+// GNSS power state (AT+CGNSSPWR?) -- the FIRST field only
+// ===========================================================================
+static void test_cgnsspwr_single_field_one_is_on() {
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::On,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: 1\r\nOK\r\n"));
+}
+
+static void test_cgnsspwr_single_field_zero_is_off() {
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::Off,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: 0\r\nOK\r\n"));
+}
+
+static void test_cgnsspwr_extended_first_field_one_is_on() {
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::On,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: 1,0,1,0\r\nOK\r\n"));
+}
+
+static void test_cgnsspwr_extended_first_field_zero_is_off_ignores_later_fields() {
+  // The later "1" fields are other sub-statuses and must NOT be read as the
+  // power state: the FIRST field (0) wins.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::Off,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: 0,1,1,0\r\nOK\r\n"));
+}
+
+static void test_cgnsspwr_broken_responses_are_unknown() {
+  // No power-state line at all.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::Unknown,
+      (int)parsers::parseGnssPowerState("OK\r\n"));
+  // Non-numeric first field.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::Unknown,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: x,0,1,0\r\nOK\r\n"));
+  // First field outside 0/1.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::Unknown,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: 2,0,1,0\r\nOK\r\n"));
+  // Empty payload.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::Unknown,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: \r\nOK\r\n"));
+  // Unsupported field count (> 4).
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssPowerState::Unknown,
+      (int)parsers::parseGnssPowerState("+CGNSSPWR: 1,0,1,0,1\r\nOK\r\n"));
+}
+
+// ===========================================================================
+// Bounded GNSS fix-search schedule (no infinite loop)
+// ===========================================================================
+static void test_fix_retry_plan_allows_rounds_up_to_the_cap() {
+  parsers::FixRetryPlan plan;
+  plan.maxRounds = 3;
+  plan.intervalMs = 30000;
+  plan.budgetMs = 600000;
+
+  uint32_t wait = 0;
+  // Rounds 1 and 2 are allowed a full interval before the next round.
+  TEST_ASSERT_TRUE(parsers::planFixRetry(plan, 1, 0, wait));
+  TEST_ASSERT_EQUAL_UINT32(30000, wait);
+  TEST_ASSERT_TRUE(parsers::planFixRetry(plan, 2, 30000, wait));
+  TEST_ASSERT_EQUAL_UINT32(30000, wait);
+  // After the hard round cap, no further round is allowed.
+  TEST_ASSERT_FALSE(parsers::planFixRetry(plan, 3, 60000, wait));
+  TEST_ASSERT_EQUAL_UINT32(0, wait);
+}
+
+static void test_fix_retry_plan_clips_the_wait_and_stops_at_the_deadline() {
+  parsers::FixRetryPlan plan;  // defaults: 20 rounds, 30 s, 10 min
+  uint32_t wait = 0;
+
+  // Only 5 s left of the 10-minute budget: the wait is clipped to 5 s.
+  TEST_ASSERT_TRUE(parsers::planFixRetry(plan, 5, 595000, wait));
+  TEST_ASSERT_EQUAL_UINT32(5000, wait);
+
+  // At the deadline (and beyond) no further round may run -- no infinite loop.
+  TEST_ASSERT_FALSE(parsers::planFixRetry(plan, 5, 600000, wait));
+  TEST_ASSERT_EQUAL_UINT32(0, wait);
+  TEST_ASSERT_FALSE(parsers::planFixRetry(plan, 5, 1200000, wait));
+  TEST_ASSERT_EQUAL_UINT32(0, wait);
+
+  // The round cap alone stops the loop even far from the deadline.
+  TEST_ASSERT_FALSE(parsers::planFixRetry(plan, 20, 0, wait));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -733,6 +957,20 @@ int main(int, char**) {
   RUN_TEST(test_gnss_high_speed_is_finite_after_the_unit_conversion);
   RUN_TEST(test_gnss_course_accepts_any_finite_degrees_no_range_documented);
 
+  RUN_TEST(test_cgnssinfo_missing_line_is_reported_absent);
+  RUN_TEST(test_cgnssinfo_all_empty_fields_is_no_fix);
+  RUN_TEST(test_cgnssinfo_valid_quartet_behind_metadata_is_a_fix);
+  RUN_TEST(test_cgnssinfo_non_empty_without_quartet_is_not_a_fix);
+  RUN_TEST(test_cgnssinfo_rejects_out_of_range_coordinate);
+
+  RUN_TEST(test_nmea_gga_reports_fix_and_satellites_used);
+  RUN_TEST(test_nmea_gga_zero_quality_is_no_fix);
+  RUN_TEST(test_nmea_gsv_reports_satellites_in_view_using_the_maximum);
+  RUN_TEST(test_nmea_rmc_active_is_fix_and_void_is_not);
+  RUN_TEST(test_nmea_ignores_non_nmea_and_unknown_sentence_types);
+  RUN_TEST(test_nmea_over_long_satellite_field_is_not_wrapped);
+  RUN_TEST(test_nmea_multiline_combines_gga_gsv_rmc);
+
   RUN_TEST(test_registration_home_network_is_registered);
   RUN_TEST(test_registration_roaming_counts_as_registered);
   RUN_TEST(test_registration_eps_fields_are_parsed_individually);
@@ -768,6 +1006,15 @@ int main(int, char**) {
 
   RUN_TEST(test_find_line_trims_and_matches);
   RUN_TEST(test_split_fields_keeps_empty_fields);
+
+  RUN_TEST(test_fix_retry_plan_allows_rounds_up_to_the_cap);
+  RUN_TEST(test_fix_retry_plan_clips_the_wait_and_stops_at_the_deadline);
+
+  RUN_TEST(test_cgnsspwr_single_field_one_is_on);
+  RUN_TEST(test_cgnsspwr_single_field_zero_is_off);
+  RUN_TEST(test_cgnsspwr_extended_first_field_one_is_on);
+  RUN_TEST(test_cgnsspwr_extended_first_field_zero_is_off_ignores_later_fields);
+  RUN_TEST(test_cgnsspwr_broken_responses_are_unknown);
 
   return UNITY_END();
 }

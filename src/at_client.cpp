@@ -119,24 +119,10 @@ bool AtClient::waitForSilence() {
   return false;
 }
 
-bool AtClient::sendOnce(const char* command, std::string& response, uint32_t timeoutMs) {
+at::Status AtClient::readResponse(std::string& response, uint32_t timeoutMs) {
   response.clear();
 
-  // --- Phase 1: prove the line is quiet ------------------------------------
-  if (!waitForSilence()) {
-    _lastStatus = at::Status::BusyLine;
-    _lastError = "input line never went quiet within " +
-                 std::to_string(_limits.silenceMaxWaitMs) +
-                 " ms; a late/unsolicited response may still be pending, so this "
-                 "command was not trusted";
-    return false;
-  }
-
-  // --- Phase 2: transmit ---------------------------------------------------
-  _stream.write(command, std::strlen(command));
-  _stream.write("\r\n", 2);
-
-  // --- Phase 3: bounded read ----------------------------------------------
+  // --- Bounded read --------------------------------------------------------
   const uint32_t start = _now();
   std::string line;
   line.reserve(_limits.maxLineBytes);
@@ -211,40 +197,79 @@ bool AtClient::sendOnce(const char* command, std::string& response, uint32_t tim
   }
 
   if (gotOk) {
-    _lastStatus = at::Status::Ok;
-    _lastError.clear();
-    return true;
+    return at::Status::Ok;
   }
-
   if (gotError) {
-    _lastStatus = at::Status::ModemError;
-    _lastError = "modem returned a terminal ERROR line";
-    return false;
+    return at::Status::ModemError;
   }
-
   if (overflowed) {
     // A truncated answer must never look like success.
     response.clear();
-    _lastStatus = overflowStatus;
-    if (overflowStatus == at::Status::LineOverflow) {
-      _lastError = "response line exceeded " + std::to_string(_limits.maxLineBytes) +
-                   " bytes; partial response discarded (NOT treated as success)";
-    } else {
-      _lastError = "response exceeded " + std::to_string(_limits.maxResponseBytes) +
-                   " bytes; truncated response discarded (NOT treated as success)";
-    }
-    // The rest of this answer may still be on the wire, so the channel is no
-    // longer trusted: retries stop and later commands are blocked.
-    _desynced = true;
+    return overflowStatus;
+  }
+  return at::Status::Timeout;
+}
+
+bool AtClient::sendOnce(const char* command, std::string& response, uint32_t timeoutMs) {
+  response.clear();
+
+  // --- Phase 1: prove the line is quiet ------------------------------------
+  if (!waitForSilence()) {
+    _lastStatus = at::Status::BusyLine;
+    _lastError = "input line never went quiet within " +
+                 std::to_string(_limits.silenceMaxWaitMs) +
+                 " ms; a late/unsolicited response may still be pending, so this "
+                 "command was not trusted";
     return false;
   }
 
-  _lastStatus = at::Status::Timeout;
-  _lastError = "timeout after " + std::to_string(timeoutMs) + " ms";
-  // The modem did not answer in time. It may answer LATER, so the next command
-  // would risk reading that stale answer as its own result -> lose sync.
-  _desynced = true;
-  return false;
+  // --- Phase 2: transmit ---------------------------------------------------
+  _stream.write(command, std::strlen(command));
+  _stream.write("\r\n", 2);
+
+  // --- Phase 3: bounded read ----------------------------------------------
+  const at::Status status = readResponse(response, timeoutMs);
+  switch (status) {
+    case at::Status::Ok:
+      _lastStatus = at::Status::Ok;
+      _lastError.clear();
+      return true;
+
+    case at::Status::ModemError:
+      _lastStatus = at::Status::ModemError;
+      _lastError = "modem returned a terminal ERROR line";
+      return false;
+
+    case at::Status::LineOverflow:
+      _lastStatus = at::Status::LineOverflow;
+      _lastError = "response line exceeded " + std::to_string(_limits.maxLineBytes) +
+                   " bytes; partial response discarded (NOT treated as success)";
+      // The rest of this answer may still be on the wire, so the channel is no
+      // longer trusted: retries stop and later commands are blocked.
+      _desynced = true;
+      return false;
+
+    case at::Status::ResponseOverflow:
+      _lastStatus = at::Status::ResponseOverflow;
+      _lastError = "response exceeded " + std::to_string(_limits.maxResponseBytes) +
+                   " bytes; truncated response discarded (NOT treated as success)";
+      _desynced = true;
+      return false;
+
+    case at::Status::Timeout:
+      _lastStatus = at::Status::Timeout;
+      _lastError = "timeout after " + std::to_string(timeoutMs) + " ms";
+      // The modem did not answer in time. It may answer LATER, so the next
+      // command would risk reading that stale answer as its own result -> lose
+      // sync.
+      _desynced = true;
+      return false;
+
+    default:
+      _lastStatus = status;
+      _lastError = "unexpected AT status";
+      return false;
+  }
 }
 
 bool AtClient::send(const char* command,
@@ -306,6 +331,111 @@ bool AtClient::send(const char* command,
   }
 
   response = resp;
+  return false;
+}
+
+size_t AtClient::listen(uint32_t durationMs, LineFn onLine, void* context) {
+  if (_desynced) {
+    return 0;  // nothing may be read reliably on a lost-sync channel
+  }
+
+  const uint32_t start = _now();
+  std::string line;
+  line.reserve(_limits.maxLineBytes);
+  bool dropping = false;
+  size_t count = 0;
+
+  while ((uint32_t)(_now() - start) < durationMs) {
+    bool progressed = false;
+    while (_stream.available() > 0) {
+      // Deadline re-check INSIDE the drain loop: a stream that never pauses
+      // (exactly the NMEA case) must still terminate at `durationMs`.
+      if ((uint32_t)(_now() - start) >= durationMs) {
+        break;
+      }
+      const int raw = _stream.read();
+      if (raw < 0) {
+        break;
+      }
+      progressed = true;
+      const char c = static_cast<char>(raw);
+
+      if (c == '\n') {
+        if (!dropping) {
+          const std::string complete = trim(line);
+          if (!complete.empty() && onLine != nullptr) {
+            onLine(context, complete);
+            ++count;
+          }
+        }
+        line.clear();
+        dropping = false;
+      } else if (c != '\r') {
+        if (dropping) {
+          continue;  // already discarding the rest of an over-long line
+        }
+        if (line.size() >= _limits.maxLineBytes) {
+          // Over-long line: drop the remainder instead of growing without bound.
+          line.clear();
+          dropping = true;
+        } else {
+          line += c;
+        }
+      }
+    }
+
+    if (!progressed) {
+      _delay(kPollDelayMs);
+    }
+  }
+
+  return count;
+}
+
+bool AtClient::sendWhileBusy(const char* command, std::string& response, uint32_t timeoutMs) {
+  if (_desynced) {
+    response.clear();
+    _lastStatus = at::Status::Desynchronized;
+    _lastError =
+        "AT channel desynchronised; the stop command was not sent -- restart the device";
+    return false;
+  }
+
+  if (command == nullptr || command[0] == '\0') {
+    response.clear();
+    _lastStatus = at::Status::InvalidArgument;
+    _lastError = "empty AT command";
+    return false;
+  }
+
+  // Deliberately skip waitForSilence(): the line is busy BY DESIGN (it is the
+  // stream we are stopping). Transmit immediately and read the terminal result.
+  _stream.write(command, std::strlen(command));
+  _stream.write("\r\n", 2);
+
+  const at::Status status = readResponse(response, timeoutMs);
+  if (status == at::Status::Ok) {
+    _lastStatus = at::Status::Ok;
+    _lastError.clear();
+    return true;
+  }
+
+  // The line is expected to be noisy here, so this does NOT latch desync: the
+  // caller is at the end of the sequence and will send nothing it cannot
+  // attribute. The failure is still reported honestly.
+  if (status == at::Status::ModemError) {
+    _lastStatus = at::Status::ModemError;
+    _lastError = "stop command was rejected with a terminal ERROR line";
+    return false;
+  }
+  if (status == at::Status::LineOverflow || status == at::Status::ResponseOverflow) {
+    _lastStatus = status;
+    _lastError = "response overflowed while stopping the stream; stop not confirmed";
+    return false;
+  }
+  _lastStatus = at::Status::Timeout;
+  _lastError = "timeout after " + std::to_string(timeoutMs) +
+               " ms while stopping the stream; stop not confirmed";
   return false;
 }
 

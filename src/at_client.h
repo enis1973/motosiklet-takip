@@ -57,6 +57,28 @@ class AtClient {
                           uint32_t timeoutMs,
                           uint8_t retries = 0);
 
+  // Callback invoked once per complete line read by listen().
+  using LineFn = void (*)(void* context, const std::string& line);
+
+  // Bounded read of UNSOLICITED output for up to `durationMs` (for example the
+  // NMEA stream enabled by AT+CGNSSTST=1). Complete lines are handed to `onLine`
+  // one at a time, so no unbounded buffer is needed; over-long lines are
+  // dropped rather than grown. Returns the number of complete lines read.
+  //
+  // This NEVER latches the desynchronised state: an unsolicited stream is not a
+  // lost-sync condition by itself. The caller MUST still stop the stream with
+  // the matching AT command (see sendWhileBusy()).
+  size_t listen(uint32_t durationMs, LineFn onLine, void* context);
+
+  // Transmit `command` WITHOUT requiring a quiet line and read until a terminal
+  // result or `timeoutMs`. This exists ONLY to STOP an unsolicited stream that
+  // keeps the line busy by design (AT+CGNSSTST=0): the normal silence guard
+  // would otherwise refuse to transmit, and the stream could never be stopped.
+  // A timeout/overflow here is reported but does NOT latch desync, because a
+  // purposefully noisy line is expected; the caller must send nothing it cannot
+  // attribute afterwards. Returns true only on a terminal "OK".
+  bool sendWhileBusy(const char* command, std::string& response, uint32_t timeoutMs);
+
   // Human-readable description of the most recent failure ("" when successful).
   const std::string& lastError() const { return _lastError; }
 
@@ -73,6 +95,12 @@ class AtClient {
  private:
   // Performs one attempt. Returns true only on a terminal "OK".
   bool sendOnce(const char* command, std::string& response, uint32_t timeoutMs);
+
+  // Reads a bounded response until the FIRST terminal result, a timeout or an
+  // overflow. On "OK"/terminal-error `response` holds the complete lines
+  // (excluding the terminating OK); on overflow it is cleared. Sets no status,
+  // so both sendOnce() and sendWhileBusy() can shape the outcome themselves.
+  at::Status readResponse(std::string& response, uint32_t timeoutMs);
 
   // Drains input until the line has been quiet for Limits::silenceMs, but at
   // most Limits::silenceMaxWaitMs in total. Returns false when silence could

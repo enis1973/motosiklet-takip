@@ -175,6 +175,11 @@ size_t countOccurrences(const std::string& haystack, const std::string& needle) 
   return count;
 }
 
+// Collects every line handed to AtClient::listen() into a vector.
+void collectLine(void* context, const std::string& line) {
+  static_cast<std::vector<std::string>*>(context)->push_back(line);
+}
+
 }  // namespace
 
 void setUp(void) { g_now = 0; }
@@ -473,6 +478,72 @@ static void test_send_expect_contains_uses_the_ok_terminated_response() {
   TEST_ASSERT_TRUE(response.find("READY") != std::string::npos);
 }
 
+// ===========================================================================
+// Unsolicited output: listen() and sendWhileBusy()
+//
+// listen() reads the NMEA-style stream without expecting a terminal result and
+// must never latch a desync. sendWhileBusy() exists only to STOP such a stream,
+// so it must transmit even though the silence guard would otherwise refuse.
+// ===========================================================================
+static void test_listen_collects_complete_unsolicited_lines() {
+  MockStream stream;
+  stream.feed("$GPGGA,1\r\n$GPGSV,2\r\n$GPRMC,3\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::vector<std::string> lines;
+
+  const size_t n = client.listen(500, collectLine, &lines);
+
+  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n);
+  TEST_ASSERT_EQUAL_STRING("$GPGGA,1", lines[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("$GPGSV,2", lines[1].c_str());
+  TEST_ASSERT_EQUAL_STRING("$GPRMC,3", lines[2].c_str());
+  // An unsolicited read is NOT a lost-sync condition.
+  TEST_ASSERT_FALSE(client.desynchronized());
+}
+
+static void test_listen_is_bounded_and_does_not_latch_desync_on_silence() {
+  MockStream stream;  // the modem stays silent
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::vector<std::string> lines;
+
+  const size_t n = client.listen(200, collectLine, &lines);
+
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)n);
+  TEST_ASSERT_TRUE(g_now >= 200);  // it really waited the window...
+  TEST_ASSERT_TRUE(g_now < 1000);  // ...and then stopped (bounded, no hang)
+  TEST_ASSERT_FALSE(client.desynchronized());
+}
+
+static void test_send_while_busy_transmits_even_on_a_busy_line() {
+  MockStream stream;
+  stream.permanentlyBusy('X');  // the silence guard would refuse this
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  client.sendWhileBusy("AT+CGNSSTST=0", response, 50);
+
+  // The stop command was PUT ON THE WIRE despite the busy line.
+  TEST_ASSERT_TRUE(stream.tx().find("AT+CGNSSTST=0") != std::string::npos);
+  // A noisy line is expected here, so this must NOT latch a desync.
+  TEST_ASSERT_FALSE(client.desynchronized());
+}
+
+static void test_send_while_busy_returns_ok_and_clears_error() {
+  MockStream stream;
+  stream.answerOnWrite("OK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_TRUE(client.sendWhileBusy("AT+CGNSSTST=0", response, 500));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Ok, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(client.lastError().empty());
+  TEST_ASSERT_TRUE(stream.tx().find("AT+CGNSSTST=0") != std::string::npos);
+}
+
 static void test_begin_is_bounded_even_on_a_noisy_line() {
   MockStream stream;
   stream.permanentlyBusy('Y');
@@ -502,6 +573,10 @@ int main(int, char**) {
   RUN_TEST(test_busy_line_does_not_retry);
   RUN_TEST(test_empty_command_is_rejected);
   RUN_TEST(test_send_expect_contains_uses_the_ok_terminated_response);
+  RUN_TEST(test_listen_collects_complete_unsolicited_lines);
+  RUN_TEST(test_listen_is_bounded_and_does_not_latch_desync_on_silence);
+  RUN_TEST(test_send_while_busy_transmits_even_on_a_busy_line);
+  RUN_TEST(test_send_while_busy_returns_ok_and_clears_error);
   RUN_TEST(test_begin_is_bounded_even_on_a_noisy_line);
 
   return UNITY_END();

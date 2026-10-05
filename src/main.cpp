@@ -9,7 +9,13 @@
 //   * reads the IMEI (read-only, AT+CGSN) and masks it in the log
 //   * reports SIM status (and clearly flags a required PIN without trying it)
 //   * reports network registration and signal level
-//   * powers on GNSS (if supported) and reports fix/location status
+//   * investigates GNSS in a bounded way: reads the GNSS power state, powers on
+//     if needed, queries AT+CGPSINFO and AT+CGNSSINFO separately, then listens
+//     to raw NMEA (AT+CGNSSTST) for at most 30 s and ALWAYS stops it again.
+//     If still no fix, GNSS stays on and both commands are re-queried in a
+//     bounded search (<= 20 rounds, <= 10 min from GNSS power-on). Only fix
+//     status and satellite counts are reported -- coordinates are never logged
+//     (masked by omission).
 //   * prints a clear Pass/Fail/Skip/Unknown summary with error explanations
 //
 // What this sketch deliberately does NOT do:

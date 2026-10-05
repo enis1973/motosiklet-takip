@@ -6,7 +6,9 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
 ## Durum
 
 - Teşhis iyileştirmeleri mevcut, son inceleme bekliyor.
-- Son düzeltme görevi API zaman aşımıyla kesildi.
+- Önceki oturumda API zaman aşımıyla kesilen son düzeltme görevi
+  (`AT+CGNSSPORTSWITCH=0,1` NMEA port yönlendirmesi ve özet satırı) bu
+  oturumda tamamlandı.
 - Gecikmiş AT yanıtı ve sayısal taşma düzeltmeleri önceki oturumlarda yapıldı;
   GNSS hız birimi ve isteğe bağlı ölçüm geçerliliği bu oturumda yapıldı.
 - **Donanım testi ve yükleme yapılmadı.** Bu kayıt bir cihaz testi/onayı değildir.
@@ -57,6 +59,117 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
 - **Donanım testi yapılmadı ve cihaza yükleme yapılmadı.** Yukarıdaki sonuçlar
   yalnızca host testleri ve derleme sonuçlarıdır; gerçek modem/GNSS davranışını
   doğrulamaz.
+
+## GNSS NMEA port yönlendirmesi — AT+CGNSSPORTSWITCH=0,1 (bu oturumda tamamlandı)
+
+### Değişiklik
+
+- `AT+CGNSSTST=1` (NMEA dinleme) komutundan **önce** artık
+  `AT+CGNSSPORTSWITCH=0,1` gönderiliyor; böylece NMEA cümleleri ESP32'nin
+  bağlı olduğu UART'a yönlendirilir.
+- Komut sırası: `... -> AT+CGPSINFO -> AT+CGNSSINFO ->
+  AT+CGNSSPORTSWITCH=0,1 -> AT+CGNSSTST=1 -> (sınırlı dinleme) ->
+  AT+CGNSSTST=0`.
+- Sonuç `diag::Report` içinde ayrı tutuluyor: `gnss_portswitch_supported`
+  ve üç durumlu `gnss_portswitch`.
+- Özet çıktısına ayrı bir satır eklendi:
+  `GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)`.
+  - OK -> **PASS**.
+  - `ERROR`/reddedildi -> **UNKNOWN** (yanlış PASS verilmez); akış güvenli
+    biçimde sürer ve NMEA yine de bu UART'a ulaşabilir.
+  - Diğer/eksik yanıt -> **UNKNOWN**.
+  - AT kanalı desenkron ise -> **SKIP** (ölçülmedi).
+- Mevcut NMEA durdurma ve sınırlı bekleme davranışı korunuyor:
+  `AT+CGNSSTST=0` her çıkış/hata yolunda ve son doğrulamada gönderilir;
+  sınırlı dinleme penceresi (`GNSS_NMEA_LISTEN_MS = 30 s`) ile sınırlı hata
+  tekrar döngüsü değiştirilmedi.
+
+### Bu oturumdaki gerçek sonuçlar
+
+- `platformio test -e native`: **99/99 test PASSED**
+  (test_at_client 22, test_parsers 77).
+- `platformio run -e esp32-s3-a7670e-4g`: **SUCCESS**
+  (RAM %5.7 ≈ 18544/327680 B, Flash %9.3 ≈ 310949/3342336 B).
+- **Donanım testi yapılmadı ve cihaza yükleme yapılmadı.** Yukarıdaki
+  sonuçlar yalnızca host testleri ve derleme sonuçlarıdır; gerçek modem/GNSS
+  davranışını doğrulamaz.
+
+## Uzun süreli, sınırlı GNSS fix araması (bu oturumda tamamlandı)
+
+### Değişiklik
+
+- Tek bir **kesin mutlak zaman sınırı** kullanılıyor: GNSS'in açıldığı an +
+  `GNSS_FIX_RETRY_BUDGET_MS` (10 dakika). Bu andan itibaren tüm GNSS testi
+  (ilk CGPSINFO/CGNSSINFO, port anahtarı, 30 s NMEA dinlemesi ve uzun arama)
+  aynı bütçeyi paylaşır.
+- 30 saniyelik NMEA dinlemesi bittikten sonra fix yoksa GNSS **açık bırakılır**
+  ve `AT+CGPSINFO` ile `AT+CGNSSINFO` yaklaşık `GNSS_FIX_ROUND_INTERVAL_MS`
+  (30 s) aralıkla yeniden sorgulanır.
+- Döngü **iki** bağımsız sınırla korunuyor: en fazla `GNSS_FIX_MAX_ROUNDS`
+  (20) tur **ve** `millis()` tabanlı kesin son zaman. Her turun başında
+  `deadline - millis()` kontrol edilir ve bekleme kalan süreye kırpılır;
+  hiçbir koşulda sonsuz döngü oluşmaz.
+- Her turda **tur numarası**, **geçen süre** ve **iki komutun supported/fix
+  durumu** yazılır.
+- Komutlardan biri doğrulanmış fix verirse arama **erken başarıyla** biter.
+- AT hatası (ör. `ERROR`) durumunda tur UNKNOWN olarak raporlanır ve döngü
+  güvenli biçimde sonraki tura devam eder; bir timeout kanalı desenkron
+  işaretlerse arama durur (gecikmiş yanıt PASS olamaz).
+- Koordinatlar hiçbir zaman yazdırılmaz; yalnızca "coordinates masked" gösterilir.
+- NMEA akışı arama boyunca kapalı kalır (`AT+CGNSSTST=0`; satır meşgulse tekrar
+  gönderilir) ve arama sonunda yeniden doğrulanır.
+- Özete yeni satır eklendi: `GNSS 10-min fix search` -> PASS (fix bulundu),
+  UNKNOWN (10 dk içinde fix yok; GNSS açık bırakıldı) veya SKIP (fix zaten
+  vardı / AT kanalı desenkron olduğu için ölçülmedi).
+- Modem/SIM/şebeke teşhisleri ve mevcut AT istemci davranışı değiştirilmedi.
+
+### Bu oturumdaki gerçek sonuçlar
+
+- `platformio test -e native`: **101/101 test PASSED**
+  (test_at_client 22, test_parsers 79). `planFixRetry` için tur üst sınırı,
+  zaman bütçesi ve bekleme kırpma testleri eklendi.
+- `platformio run -e esp32-s3-a7670e-4g`: **SUCCESS**
+  (RAM %5.7 ≈ 18544/327680 B, Flash %9.3 ≈ 312193/3342336 B).
+- **Donanım testi yapılmadı ve cihaza yükleme yapılmadı.** Sonuçlar yalnızca
+  host testleri ve derleme sonuçlarıdır.
+
+## +CGNSSPWR güç durumu düzeltmesi ve gerçek donanım sonucu (2026-10-05)
+
+### Düzeltme: +CGNSSPWR güç durumu ayrıştırıcısı
+
+- Gerçek modem yanıtı `+CGNSSPWR: 1,0,1,0` temel alındı: **ilk alan**
+  GNSS_Power_status'tur (0 = kapalı, 1 = açık); sonraki alanlar başka alt
+  durumlardır ve güç durumu olarak **YORUMLANMAZ**.
+- Ayrıştırma `parsers::parseGnssPowerState()` içine taşındı ve artık host
+  testleriyle doğrulanıyor:
+  - tek alanlı ve 2..4 alanlı geçerli yanıtlar desteklenir;
+  - eksik satır, boş/sayı olmayan ilk alan, ilk alan 0/1 dışında veya
+    desteklenmeyen alan sayısı (> 4) -> **UNKNOWN**.
+- `diagnostics::parsePowerState()` artık bu test edilmiş ayrıştırıcıya delege
+  ediyor; yanlış bir "açık/kapalı" sonucu üretilemez.
+
+### Bu oturumdaki gerçek sonuçlar
+
+- `platformio test -e native`: **106/106 PASSED** (test_at_client 22,
+  test_parsers 84). `+CGNSSPWR` için 5 test eklendi:
+  `1 -> ON`, `0 -> OFF`, `1,0,1,0 -> ON`, `0,1,1,0 -> OFF`, bozuk -> UNKNOWN.
+- `platformio run -e esp32-s3-a7670e-4g`: **SUCCESS**
+  (RAM %5.7 ≈ 18544/327680 B, Flash %9.3 ≈ 312425/3342336 B).
+
+### Gerçek donanım sonucu (2026-10-05, COM3)
+
+- **SIM READY**; PIN istenmedi.
+- **Şebeke kayıtlı** (CREG/CGREG/CEREG).
+- **Operatör: 28602**.
+- **Sinyal: yaklaşık -63 dBm**.
+- **GNSS güç açık** (`+CGNSSPWR: 1,0,1,0`), **port yönlendirme başarılı**
+  (`AT+CGNSSPORTSWITCH=0,1`), **NMEA akışı başlatıldı/durduruldu**.
+- NMEA'da **GGA, GSV ve RMC** görüldü; **17 uydu görünür, 0 uydu kullanıldı**.
+- Ofis/pencere testinde **600 saniye içinde fix alınamadı** -> özette
+  `GNSS 10-min fix search = UNKNOWN` (bu bir başarısızlık DEĞİLDİR).
+- **Açık gökyüzü testi bekliyor.**
+- Yorum: güç/port/NMEA yolları çalışıyor ve uydular görünüyor; sorun
+  QUERY/yazılım değil, **uydu görünürlüğü/sinyal** türündedir.
 
 ## Kapsam Dışı / Not
 

@@ -123,6 +123,20 @@ struct Signal {
 bool parseCsq(const std::string& response, Signal& out);
 
 // ---------------------------------------------------------------------------
+// GNSS power state (AT+CGNSSPWR?)
+// ---------------------------------------------------------------------------
+//
+// Real modem answer example: "+CGNSSPWR: 1,0,1,0". The FIRST field is
+// GNSS_Power_status: 0 = off, 1 = on. The later fields are OTHER sub-statuses
+// and MUST NOT be read as the power state. The documented single-field answer
+// and the extended 2..4-field answer are both accepted. A missing line, an
+// empty/non-numeric first field, a first field other than 0/1, or an
+// unsupported field count (> 4) is UNKNOWN.
+enum class GnssPowerState { Unknown, Off, On };
+
+GnssPowerState parseGnssPowerState(const std::string& response);
+
+// ---------------------------------------------------------------------------
 // GNSS (AT+CGPSINFO)
 // ---------------------------------------------------------------------------
 //
@@ -178,5 +192,78 @@ struct GnssFix {
 GnssResult parseCgpsInfo(const std::string& response, GnssFix& out);
 
 const char* gnssResultText(GnssResult result);
+
+// ---------------------------------------------------------------------------
+// GNSS (AT+CGNSSINFO)
+// ---------------------------------------------------------------------------
+//
+// AT+CGNSSINFO is a SEPARATE command from AT+CGPSINFO (the two names differ by
+// three letters and are easy to confuse). It carries multi-constellation
+// metadata and its number of leading fields varies between firmware builds, so
+// instead of hard-coding field indices this parser SCANS for the first valid
+// <lat>,<N|S>,<long>,<E|W> quartet and validates it exactly like AT+CGPSINFO.
+// ---------------------------------------------------------------------------
+
+struct CgnssInfo {
+  bool present = false;   // a "+CGNSSINFO:" line was found
+  bool allEmpty = false;  // well-formed but every field empty -> no fix yet
+  bool fix = false;       // a valid, range-checked position quartet was found
+  std::string reason;     // populated when `fix` is false
+};
+
+CgnssInfo parseCgnssInfo(const std::string& response);
+
+// ---------------------------------------------------------------------------
+// NMEA (streamed sentences: GGA / GSV / RMC)
+// ---------------------------------------------------------------------------
+//
+// The sentence type is matched on its 3-letter name, so GP/GN/GL/GB/BD talkers
+// are all accepted. Satellite counts and the fix flag use the same bounded
+// numeric rules as the rest of this header. Coordinates are deliberately NOT
+// retained: only the fix status and satellite counts are needed, so no position
+// can leak into a log through this path.
+// ---------------------------------------------------------------------------
+
+struct NmeaSummary {
+  bool sawGga = false;
+  bool sawGsv = false;
+  bool sawRmc = false;
+  int sentenceCount = 0;  // recognised GGA/GSV/RMC sentences
+  bool satellitesInViewValid = false;
+  int satellitesInView = -1;  // max <sats in view> seen across GSV sentences
+  bool satellitesUsedValid = false;
+  int satellitesUsed = -1;    // <num sats used> from the GGA sentence
+  bool fix = false;           // GGA quality > 0, or RMC status == 'A'
+};
+
+// Feed ONE line (typically "$GPGGA,...*hh"). Non-NMEA lines are ignored.
+void parseNmeaLine(const std::string& line, NmeaSummary& summary);
+
+// Convenience wrapper: split `text` into lines and summarise them.
+NmeaSummary parseNmea(const std::string& text);
+
+// ---------------------------------------------------------------------------
+// Bounded GNSS fix-retry schedule (pure, hardware-free)
+// ---------------------------------------------------------------------------
+//
+// After a bounded NMEA listen, the diagnostic re-queries AT+CGPSINFO and
+// AT+CGNSSINFO at most `maxRounds` times, `intervalMs` apart, and never for
+// longer than `budgetMs` in total. This helper decides whether another round is
+// allowed and how long to wait, so the loop can neither run forever nor exceed
+// its time budget. Keeping it pure makes those bounds host-testable.
+struct FixRetryPlan {
+  uint8_t maxRounds = 20;
+  uint32_t intervalMs = 30000;  // 30 s
+  uint32_t budgetMs = 600000;   // 10 min
+};
+
+// `completedRounds` = rounds already run. `elapsedMs` = time since the retry
+// loop started. Returns true and sets `waitMs` when another round should run;
+// false when the round cap OR the time budget is reached. `waitMs` is clipped
+// so that elapsed + wait never exceeds `budgetMs`.
+bool planFixRetry(const FixRetryPlan& plan,
+                  uint8_t completedRounds,
+                  uint32_t elapsedMs,
+                  uint32_t& waitMs);
 
 }  // namespace parsers

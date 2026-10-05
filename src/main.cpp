@@ -25,6 +25,10 @@
 //     bounded search (<= 20 rounds, <= 10 min from GNSS power-on). Only fix
 //     status and satellite counts are reported -- coordinates are never logged
 //     (masked by omission).
+//   * runs a READ-ONLY GNSS antenna/signal stage (AT+CVAUXS?, AT+CVAUXV?,
+//     AT+CGNSSMODE?, AT+CGNSSNMEA?, AT+CGPSNMEARATE?) and reports signal strength
+//     (max/avg C/N0, how many satellites carry a signal) and per-constellation
+//     satellite counts; it writes nothing and keeps no coordinates
 //   * prints a clear Pass/Fail/Skip/Unknown summary with error explanations
 //
 // What this sketch deliberately does NOT do:

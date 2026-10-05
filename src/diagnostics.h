@@ -30,6 +30,15 @@
 // HTTP status (100..599) is transport PASS; a rejected/unsupported command is
 // UNKNOWN; a timeout or a failed request is reported honestly, never as a PASS.
 //
+// A further READ-ONLY antenna/signal stage QUERIES AT+CVAUXS?, AT+CVAUXV?,
+// AT+CGNSSMODE?, AT+CGNSSNMEA? and AT+CGPSNMEARATE?, and EXTENDS the bounded
+// NMEA/GSV listen with signal strength (max/average C/N0
+// and how many satellites actually carry a signal) plus per-constellation
+// satellite counts. This separates "in view" from "usable" -- the reason a
+// receiver can see many satellites yet use none. It writes NOTHING (no
+// AT+CVAUXS=/AT+CVAUXV=/AT+CGNSSMODE=, no cold/warm/hot reset) and stores no
+// coordinates. An unsupported/ERROR query is UNKNOWN -- never a false PASS.
+//
 // The GNSS part is a BOUNDED investigation that separates a QUERY/software
 // problem from a SATELLITE-signal problem: it reads the GNSS power state
 // (AT+CGNSSPWR?), powers on if needed (AT+CGNSSPWR=1), queries BOTH
@@ -78,6 +87,26 @@ struct Report {
   // measured, so the remaining checks must be reported as SKIP -- never as a
   // FAIL (nothing failed) and never as a PASS that a late answer could fake.
   bool at_desynced = false;
+
+  // Per-stage measurement tracking. Together with parsers::resolveCheckOutcome()
+  // this guarantees that a LATER desynchronisation never downgrades a check that
+  // was already measured to SKIP. `measured` = the stage was reached; `completed`
+  // = it finished while the channel was still in sync.
+  bool modem_info_measured = false;
+  bool modem_info_completed = false;
+  bool imei_measured = false;
+  bool imei_completed = false;
+  bool sim_measured = false;
+  bool sim_completed = false;
+  bool network_measured = false;
+  bool network_completed = false;
+  bool gnss_power_state_measured = false;
+  bool gnss_power_measured = false;
+  bool gnss_portswitch_measured = false;
+  bool cgpsinfo_measured = false;
+  bool cgnssinfo_measured = false;
+  bool nmea_stream_measured = false;
+  bool gnss_search_reached = false;
 
   // GNSS -------------------------------------------------------------------
   // Tri-state throughout: a rejected/errored command is UNKNOWN support, never
@@ -179,6 +208,33 @@ struct Report {
   int http_status = -1;        // HTTP status code (0 = request failed)
   int http_datalen = -1;       // response body length in bytes (not read here)
   std::string http_reason;     // explanation for non-Pass outcomes
+
+  // GNSS antenna / signal (READ-ONLY) ---------------------------------------
+  // Read-only antenna/config queries; NO write command is ever sent.
+  Tri ant_supply = Tri::Unknown;  // AT+CVAUXS? (active-antenna aux supply)
+  bool ant_supply_measured = false;
+  int ant_voltage_mv = -1;        // AT+CVAUXV? in mV, -1 = not measured
+  bool ant_voltage_measured = false;
+  int gnss_mode = -1;             // AT+CGNSSMODE? raw value, -1 = not measured
+  bool gnss_mode_measured = false;
+  std::string gnss_nmea;          // AT+CGNSSNMEA? active list (raw text)
+  bool gnss_nmea_measured = false;
+  int gnss_nmea_rate = -1;        // AT+CGPSNMEARATE? raw value
+  bool gnss_nmea_rate_measured = false;
+
+  // GNSS signal strength from the bounded GSV listen (no coordinates kept).
+  bool nmea_signal_data = false;  // any GSV satellite reported C/N0 > 0
+  int nmea_sats_with_signal = 0;  // GSV entries with C/N0 > 0
+  int nmea_max_snr = -1;          // dBHz, -1 = not measured
+  int nmea_avg_snr = -1;          // dBHz, -1 = not measured
+  bool nmea_gps_in_view_valid = false;
+  int nmea_gps_in_view = -1;
+  bool nmea_glonass_in_view_valid = false;
+  int nmea_glonass_in_view = -1;
+  bool nmea_beidou_in_view_valid = false;
+  int nmea_beidou_in_view = -1;
+  bool nmea_galileo_in_view_valid = false;
+  int nmea_galileo_in_view = -1;
 };
 
 // Runs the full diagnostic sequence once. Bounded: it always returns.

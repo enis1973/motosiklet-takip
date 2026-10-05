@@ -773,6 +773,35 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
 // NMEA (streamed GGA / GSV / RMC)
 // ---------------------------------------------------------------------------
 
+// Record a satellite's signal into the FIXED table, keyed by (constellation, PRN),
+// so a satellite repeated across GSV cycles is counted ONCE and keeps the HIGHEST
+// C/N0 seen. Bounded: never grows beyond NmeaSummary::kMaxSignalSats.
+void recordSignalSat(NmeaSummary& summary,
+                     const std::string& constellation,
+                     int prn,
+                     int snr) {
+  const char c0 = (constellation.size() >= 1) ? constellation[0] : '?';
+  const char c1 = (constellation.size() >= 2) ? constellation[1] : '?';
+  for (int k = 0; k < summary.signalSatCount; ++k) {
+    NmeaSummary::SatSignal& e = summary.signalSats[k];
+    if (e.prn == prn && e.constellation[0] == c0 && e.constellation[1] == c1) {
+      if (snr > e.bestSnr) {
+        e.bestSnr = snr;  // keep the highest C/N0 seen for this satellite
+      }
+      return;
+    }
+  }
+  if (summary.signalSatCount >= static_cast<int>(NmeaSummary::kMaxSignalSats)) {
+    return;  // table full: stay bounded, never allocate
+  }
+  NmeaSummary::SatSignal& e = summary.signalSats[summary.signalSatCount++];
+  e.constellation[0] = c0;
+  e.constellation[1] = c1;
+  e.constellation[2] = '\0';
+  e.prn = prn;
+  e.bestSnr = snr;
+}
+
 void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
   const std::string line = trim(rawLine);
   if (line.size() < 6 || line[0] != '$') {
@@ -813,6 +842,13 @@ void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
   if (type == "GSV") {
     summary.sawGsv = true;
     ++summary.sentenceCount;
+
+    // Talker prefix: GP = GPS, GL = GLONASS, GB/BD = BeiDou, GA = Galileo.
+    const std::string talker = (body.size() >= 5) ? body.substr(1, 2) : std::string();
+    // Normalise the two BeiDou talkers to one constellation key so the same PRN is
+    // never double-counted as BeiDou.
+    const std::string constellation = (talker == "GB") ? std::string("BD") : talker;
+
     if (fields.size() > 3) {
       int inView = 0;
       const std::string v = trim(fields[3]);
@@ -821,8 +857,60 @@ void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
           summary.satellitesInView = inView;
           summary.satellitesInViewValid = true;
         }
+        if (talker == "GP") {
+          summary.gpsInView = inView;
+          summary.gpsInViewValid = true;
+        } else if (talker == "GL") {
+          summary.glonassInView = inView;
+          summary.glonassInViewValid = true;
+        } else if (talker == "GB" || talker == "BD") {
+          summary.beidouInView = inView;
+          summary.beidouInViewValid = true;
+        } else if (talker == "GA") {
+          summary.galileoInView = inView;
+          summary.galileoInViewValid = true;
+        }
       }
     }
+
+    // Satellite blocks from field 4: <prn>,<elev>,<azim>,<snr> repeated. <snr> is
+    // the C/N0 in dBHz (empty/0 = no signal). Each satellite is recorded ONCE by
+    // (constellation + PRN) with its HIGHEST C/N0, so repeated GSV cycles cannot
+    // inflate the count (the former "satellites with a signal: 60" bug).
+    for (size_t i = 4; i + 3 < fields.size(); i += 4) {
+      const std::string prnField = trim(fields[i]);
+      const std::string snrField = trim(fields[i + 3]);
+      int prn = 0;
+      int snr = 0;
+      if (!allDigits(prnField) ||
+          !toIntBounded(prnField, kMaxSmallFieldDigits, prn) || prn <= 0) {
+        continue;  // no usable satellite identity
+      }
+      // Empty or 0 C/N0 is NOT a signal.
+      if (!allDigits(snrField) ||
+          !toIntBounded(snrField, kMaxSmallFieldDigits, snr) || snr <= 0 ||
+          snr > 99) {  // documented C/N0 range is 0..99 dBHz
+        continue;
+      }
+      recordSignalSat(summary, constellation, prn, snr);
+    }
+
+    // Derive the reported values from the UNIQUE table only.
+    int best = -1;
+    int sum = 0;
+    for (int k = 0; k < summary.signalSatCount; ++k) {
+      const int s = summary.signalSats[k].bestSnr;
+      sum += s;
+      if (s > best) {
+        best = s;
+      }
+    }
+    summary.satellitesWithSignal = summary.signalSatCount;
+    summary.hasSignalData = (summary.signalSatCount > 0);
+    summary.maxSnrValid = (summary.signalSatCount > 0);
+    summary.maxSnr = (summary.signalSatCount > 0) ? best : -1;
+    summary.avgSnrValid = (summary.signalSatCount > 0);
+    summary.avgSnr = (summary.signalSatCount > 0) ? (sum / summary.signalSatCount) : -1;
     return;
   }
 
@@ -1274,6 +1362,104 @@ bool parseHttpAction(const std::string& response, HttpAction& out) {
   out.datalen = datalen;
   out.parsed = true;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// GNSS antenna / configuration READ-ONLY query parsers
+// ---------------------------------------------------------------------------
+
+SwitchState parseSwitchValue(const std::string& response, const char* token) {
+  std::string line;
+  if (!findLine(response, token, line)) {
+    return SwitchState::Unknown;  // no line at all
+  }
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    return SwitchState::Unknown;
+  }
+  const std::string payload = trim(line.substr(colon + 1));
+  if (payload.empty()) {
+    return SwitchState::Unknown;
+  }
+  const std::vector<std::string> fields = splitFields(payload, ',');
+  const std::string first = unquote(trim(fields[0]));
+  if (first == "1") {
+    return SwitchState::On;
+  }
+  if (first == "0") {
+    return SwitchState::Off;
+  }
+  return SwitchState::Unknown;  // empty / non-numeric / outside 0..1
+}
+
+UrcInt parseUrcInt(const std::string& response, const char* token) {
+  UrcInt out;
+  std::string line;
+  if (!findLine(response, token, line)) {
+    out.detail = "line not found";
+    return out;  // present stays false
+  }
+  out.present = true;
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    out.detail = "missing ':' separator";
+    return out;
+  }
+  const std::string payload = trim(line.substr(colon + 1));
+  if (payload.empty()) {
+    out.detail = "empty payload";
+    return out;
+  }
+  const std::vector<std::string> fields = splitFields(payload, ',');
+  const std::string first = unquote(trim(fields[0]));
+  int value = 0;
+  if (!allDigits(first) || !toIntBounded(first, kMaxSmallFieldDigits, value)) {
+    out.detail = "first field is not numeric: '" + first + "'";
+    return out;  // parsed stays false; value stays -1
+  }
+  out.value = value;
+  out.parsed = true;
+  return out;
+}
+
+UrcText parseUrcText(const std::string& response, const char* token) {
+  UrcText out;
+  std::string line;
+  if (!findLine(response, token, line)) {
+    out.detail = "line not found";
+    return out;  // present stays false
+  }
+  out.present = true;
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    out.detail = "missing ':' separator";
+    return out;
+  }
+  out.text = unquote(trim(line.substr(colon + 1)));
+  if (out.text.empty()) {
+    out.detail = "empty payload";
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic summary resolution
+// ---------------------------------------------------------------------------
+
+CheckOutcome resolveCheckOutcome(bool measured,
+                                 bool completed,
+                                 bool desynchronised,
+                                 CheckOutcome measuredOutcome) {
+  if (!measured) {
+    return CheckOutcome::Skip;  // the check never ran
+  }
+  if (!completed && desynchronised) {
+    // The stage started but the channel was lost before it finished, so its
+    // negative/unknown result is inconclusive -- NOT a SKIP (it WAS reached) and
+    // NOT a FAIL that could have been caused by the desynchronisation.
+    return CheckOutcome::Unknown;
+  }
+  return measuredOutcome;
 }
 
 }  // namespace parsers

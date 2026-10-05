@@ -1200,6 +1200,286 @@ static void test_httpaction_over_long_datalen_is_rejected_not_wrapped() {
   TEST_ASSERT_EQUAL_INT(-1, a.datalen);  // rejected, never wrapped
 }
 
+// ===========================================================================
+// GNSS antenna / configuration READ-ONLY query parsers
+// ===========================================================================
+static void test_switch_value_on_off_and_unknown() {
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::SwitchState::On,
+      (int)parsers::parseSwitchValue("+CVAUXS: 1\r\nOK\r\n", "+CVAUXS:"));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::SwitchState::Off,
+      (int)parsers::parseSwitchValue("+CVAUXS: 0\r\nOK\r\n", "+CVAUXS:"));
+  // Missing line, empty field, out-of-range and non-numeric -> UNKNOWN.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::SwitchState::Unknown,
+      (int)parsers::parseSwitchValue("OK\r\n", "+CVAUXS:"));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::SwitchState::Unknown,
+      (int)parsers::parseSwitchValue("+CVAUXS: \r\nOK\r\n", "+CVAUXS:"));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::SwitchState::Unknown,
+      (int)parsers::parseSwitchValue("+CVAUXS: 2\r\nOK\r\n", "+CVAUXS:"));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::SwitchState::Unknown,
+      (int)parsers::parseSwitchValue("+CVAUXS: x\r\nOK\r\n", "+CVAUXS:"));
+}
+
+static void test_urc_int_parses_first_field_and_flags_bad_values() {
+  const parsers::UrcInt v = parsers::parseUrcInt("+CVAUXV: 3300\r\nOK\r\n", "+CVAUXV:");
+  TEST_ASSERT_TRUE(v.present);
+  TEST_ASSERT_TRUE(v.parsed);
+  TEST_ASSERT_EQUAL_INT(3300, v.value);
+
+  // Present but non-numeric -> parsed false, value stays -1 (never 0).
+  const parsers::UrcInt bad = parsers::parseUrcInt("+CVAUXV: abc\r\nOK\r\n", "+CVAUXV:");
+  TEST_ASSERT_TRUE(bad.present);
+  TEST_ASSERT_FALSE(bad.parsed);
+  TEST_ASSERT_EQUAL_INT(-1, bad.value);
+
+  // Over-long run must be rejected, not wrapped.
+  const parsers::UrcInt over = parsers::parseUrcInt(
+      "+CVAUXV: 99999999999999999999\r\nOK\r\n", "+CVAUXV:");
+  TEST_ASSERT_TRUE(over.present);
+  TEST_ASSERT_FALSE(over.parsed);
+  TEST_ASSERT_EQUAL_INT(-1, over.value);
+
+  // Missing line -> present false.
+  const parsers::UrcInt none = parsers::parseUrcInt("OK\r\n", "+CVAUXV:");
+  TEST_ASSERT_FALSE(none.present);
+  TEST_ASSERT_FALSE(none.parsed);
+
+  // Only the FIRST field is read (multi-field answers).
+  const parsers::UrcInt first =
+      parsers::parseUrcInt("+CGNSSMODE: 15,1,1\r\nOK\r\n", "+CGNSSMODE:");
+  TEST_ASSERT_TRUE(first.parsed);
+  TEST_ASSERT_EQUAL_INT(15, first.value);
+}
+
+static void test_urc_text_parses_payload_and_strips_quotes() {
+  const parsers::UrcText t = parsers::parseUrcText(
+      "+CGNSSNMEA: GGA,GLL,GSV,GSA,RMC\r\nOK\r\n", "+CGNSSNMEA:");
+  TEST_ASSERT_TRUE(t.present);
+  TEST_ASSERT_EQUAL_STRING("GGA,GLL,GSV,GSA,RMC", t.text.c_str());
+
+  const parsers::UrcText quoted =
+      parsers::parseUrcText("+CGNSSPROD: \"A7670 GNSS 1.0\"\r\nOK\r\n", "+CGNSSPROD:");
+  TEST_ASSERT_TRUE(quoted.present);
+  TEST_ASSERT_EQUAL_STRING("A7670 GNSS 1.0", quoted.text.c_str());
+
+  // Missing line -> present false.
+  const parsers::UrcText none = parsers::parseUrcText("OK\r\n", "+CGNSSPROD:");
+  TEST_ASSERT_FALSE(none.present);
+
+  // Empty payload -> present true, empty text.
+  const parsers::UrcText empty =
+      parsers::parseUrcText("+CGNSSNMEA:\r\nOK\r\n", "+CGNSSNMEA:");
+  TEST_ASSERT_TRUE(empty.present);
+  TEST_ASSERT_TRUE(empty.text.empty());
+}
+
+// ===========================================================================
+// NMEA signal strength (GSV C/N0) and per-constellation counts
+//
+// This is what separates "in view" from "usable": a satellite with a C/N0 of 0
+// is in view but carries no usable signal.
+// ===========================================================================
+static void test_gsv_signal_strength_is_measured() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine(
+      "$GPGSV,3,1,11,03,03,111,40,04,15,270,35,06,01,010,00,13,06,292,22*7A", s);
+  TEST_ASSERT_TRUE(s.sawGsv);
+  TEST_ASSERT_TRUE(s.hasSignalData);
+  TEST_ASSERT_EQUAL_INT(3, s.satellitesWithSignal);  // 40, 35, 22 (00 ignored)
+  TEST_ASSERT_TRUE(s.maxSnrValid);
+  TEST_ASSERT_EQUAL_INT(40, s.maxSnr);
+  TEST_ASSERT_TRUE(s.avgSnrValid);
+  TEST_ASSERT_EQUAL_INT(32, s.avgSnr);  // (40+35+22)/3 = 32 (integer)
+  TEST_ASSERT_TRUE(s.gpsInViewValid);
+  TEST_ASSERT_EQUAL_INT(11, s.gpsInView);
+  TEST_ASSERT_EQUAL_INT(11, s.satellitesInView);
+}
+
+static void test_gsv_all_zero_signal_reports_no_signal_data() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSV,1,1,09,01,10,100,00,02,20,200,00*7A", s);
+  TEST_ASSERT_TRUE(s.sawGsv);
+  TEST_ASSERT_FALSE(s.hasSignalData);
+  TEST_ASSERT_EQUAL_INT(0, s.satellitesWithSignal);
+  TEST_ASSERT_FALSE(s.maxSnrValid);
+  TEST_ASSERT_FALSE(s.avgSnrValid);
+  TEST_ASSERT_EQUAL_INT(9, s.satellitesInView);
+}
+
+static void test_gsv_per_constellation_counts() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSV,1,1,05,01,10,100,20*7A", s);
+  parsers::parseNmeaLine("$GLGSV,1,1,07,02,20,200,30*7A", s);
+  parsers::parseNmeaLine("$GBGSV,1,1,03,03,30,300,25*7A", s);
+  parsers::parseNmeaLine("$GAGSV,1,1,04,04,40,400,35*7A", s);
+  TEST_ASSERT_TRUE(s.gpsInViewValid);
+  TEST_ASSERT_EQUAL_INT(5, s.gpsInView);
+  TEST_ASSERT_TRUE(s.glonassInViewValid);
+  TEST_ASSERT_EQUAL_INT(7, s.glonassInView);
+  TEST_ASSERT_TRUE(s.beidouInViewValid);
+  TEST_ASSERT_EQUAL_INT(3, s.beidouInView);
+  TEST_ASSERT_TRUE(s.galileoInViewValid);
+  TEST_ASSERT_EQUAL_INT(4, s.galileoInView);
+  TEST_ASSERT_EQUAL_INT(7, s.satellitesInView);  // max across constellations
+}
+
+// ===========================================================================
+// Real-hardware values (2026-10-05): CVAUXS=1, CVAUXV=3000, CGNSSMODE=3,
+// CGNSSNMEA=1,0,1,1,1,0,0,0, CGPSNMEARATE=1
+// ===========================================================================
+static void test_switch_value_real_hardware_cvauxs_is_on() {
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::SwitchState::On,
+      (int)parsers::parseSwitchValue("+CVAUXS: 1\r\nOK\r\n", "+CVAUXS:"));
+}
+
+static void test_urc_int_real_hardware_values() {
+  const parsers::UrcInt volt =
+      parsers::parseUrcInt("+CVAUXV: 3000\r\nOK\r\n", "+CVAUXV:");
+  TEST_ASSERT_TRUE(volt.parsed);
+  TEST_ASSERT_EQUAL_INT(3000, volt.value);
+
+  const parsers::UrcInt mode =
+      parsers::parseUrcInt("+CGNSSMODE: 3\r\nOK\r\n", "+CGNSSMODE:");
+  TEST_ASSERT_TRUE(mode.parsed);
+  TEST_ASSERT_EQUAL_INT(3, mode.value);
+
+  const parsers::UrcInt rate =
+      parsers::parseUrcInt("+CGPSNMEARATE: 1\r\nOK\r\n", "+CGPSNMEARATE:");
+  TEST_ASSERT_TRUE(rate.parsed);
+  TEST_ASSERT_EQUAL_INT(1, rate.value);
+}
+
+static void test_urc_text_real_hardware_cgnssnmea_list() {
+  const parsers::UrcText t = parsers::parseUrcText(
+      "+CGNSSNMEA: 1,0,1,1,1,0,0,0\r\nOK\r\n", "+CGNSSNMEA:");
+  TEST_ASSERT_TRUE(t.present);
+  TEST_ASSERT_EQUAL_STRING("1,0,1,1,1,0,0,0", t.text.c_str());
+}
+
+// ===========================================================================
+// Diagnostic summary resolution: a LATER desynchronisation must NOT downgrade an
+// already-measured result to SKIP.
+// ===========================================================================
+static void test_resolve_keeps_measured_pass_despite_later_desync() {
+  // A PASS/FAIL that was already measured is preserved even though a later
+  // command desynchronised the channel.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::CheckOutcome::Pass,
+      (int)parsers::resolveCheckOutcome(true, true, true, parsers::CheckOutcome::Pass));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::CheckOutcome::Fail,
+      (int)parsers::resolveCheckOutcome(true, true, true, parsers::CheckOutcome::Fail));
+}
+
+static void test_resolve_skips_only_checks_never_reached() {
+  // Never reached -> SKIP, even when the channel is desynchronised.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::CheckOutcome::Skip,
+      (int)parsers::resolveCheckOutcome(false, false, true, parsers::CheckOutcome::Pass));
+  // Reached but cut short by the desync -> UNKNOWN (not SKIP, not a false PASS).
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::CheckOutcome::Unknown,
+      (int)parsers::resolveCheckOutcome(true, false, true, parsers::CheckOutcome::Pass));
+  // Reached and completed with no desync -> the measured outcome.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::CheckOutcome::Pass,
+      (int)parsers::resolveCheckOutcome(true, true, false, parsers::CheckOutcome::Pass));
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::CheckOutcome::Unknown,
+      (int)parsers::resolveCheckOutcome(true, true, false, parsers::CheckOutcome::Unknown));
+}
+
+// ===========================================================================
+// NMEA signal: UNIQUE-satellite counting (identity = constellation + PRN)
+//
+// Regression for the real-hardware "satellites with a signal: 60" bug: the same
+// satellites were re-counted on every repeated GSV cycle.
+// ===========================================================================
+static void test_gsv_repeated_cycle_does_not_double_count() {
+  parsers::NmeaSummary s;
+  const char* cycle =
+      "$GPGSV,3,1,08,01,10,100,30,02,20,200,25,03,30,300,20,04,40,400,15*7A";
+  parsers::parseNmeaLine(cycle, s);
+  parsers::parseNmeaLine(cycle, s);
+  parsers::parseNmeaLine(cycle, s);
+  TEST_ASSERT_EQUAL_INT(4, s.satellitesWithSignal);  // 4 unique, NOT 12
+  TEST_ASSERT_EQUAL_INT(4, s.signalSatCount);
+}
+
+static void test_gsv_higher_cn0_updates_the_same_satellite() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,12*7A", s);
+  TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);
+  TEST_ASSERT_EQUAL_INT(12, s.maxSnr);
+  // A repeat with a HIGHER C/N0 updates the stored maximum...
+  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,41*7A", s);
+  TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);  // still one unique satellite
+  TEST_ASSERT_EQUAL_INT(41, s.maxSnr);
+  TEST_ASSERT_EQUAL_INT(41, s.avgSnr);
+  // ...and a later LOWER value must not lower it.
+  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,05*7A", s);
+  TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);
+  TEST_ASSERT_EQUAL_INT(41, s.maxSnr);
+}
+
+static void test_gsv_same_prn_in_different_constellations_is_separate() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSV,1,1,01,05,10,100,30*7A", s);  // GPS PRN 05
+  parsers::parseNmeaLine("$GLGSV,1,1,01,05,10,100,40*7A", s);  // GLONASS PRN 05
+  TEST_ASSERT_EQUAL_INT(2, s.satellitesWithSignal);  // two DIFFERENT satellites
+  TEST_ASSERT_EQUAL_INT(40, s.maxSnr);
+  TEST_ASSERT_EQUAL_INT(35, s.avgSnr);  // (30+40)/2
+}
+
+static void test_gsv_empty_or_zero_cn0_is_not_a_signal() {
+  parsers::NmeaSummary s;
+  // PRN 01: empty C/N0; PRN 02: 00; PRN 03: 25 (the only real signal).
+  parsers::parseNmeaLine("$GPGSV,1,1,03,01,10,100,,02,20,200,00,03,30,300,25*7A", s);
+  TEST_ASSERT_TRUE(s.sawGsv);
+  TEST_ASSERT_TRUE(s.hasSignalData);
+  TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);
+  TEST_ASSERT_EQUAL_INT(25, s.maxSnr);
+}
+
+static void test_gsv_multi_sentence_repeated_unique_count_and_stats() {
+  parsers::NmeaSummary s;
+  // Cycle 1: two sentences, four satellites (PRN 04 has no signal yet).
+  parsers::parseNmeaLine("$GPGSV,2,1,04,01,10,100,40,02,20,200,30*7A", s);
+  parsers::parseNmeaLine("$GPGSV,2,2,04,03,30,300,20,04,40,400,00*7A", s);
+  TEST_ASSERT_EQUAL_INT(3, s.satellitesWithSignal);  // 01, 02, 03
+  TEST_ASSERT_EQUAL_INT(40, s.maxSnr);
+  TEST_ASSERT_EQUAL_INT(30, s.avgSnr);  // (40+30+20)/3
+  // Cycle 2: same satellites again (PRN 04 now carries a signal).
+  parsers::parseNmeaLine("$GPGSV,2,1,04,01,10,100,45,02,20,200,35*7A", s);
+  parsers::parseNmeaLine("$GPGSV,2,2,04,03,30,300,25,04,40,400,50*7A", s);
+  TEST_ASSERT_EQUAL_INT(4, s.satellitesWithSignal);  // still 4 unique
+  TEST_ASSERT_EQUAL_INT(50, s.maxSnr);  // PRN 04 now carries 50 (highest)
+  TEST_ASSERT_EQUAL_INT(38, s.avgSnr);  // (45+35+25+50)/4 = 155/4 = 38
+}
+
+static void test_gsv_signal_count_never_exceeds_satellites_in_view() {
+  parsers::NmeaSummary s;
+  // 8 satellites in view, reported over two sentences and repeated twice.
+  const char* s1 =
+      "$GPGSV,2,1,08,01,10,100,30,02,20,200,31,03,30,300,32,04,40,400,33*7A";
+  const char* s2 =
+      "$GPGSV,2,2,08,05,10,100,34,06,20,200,35,07,30,300,36,08,40,400,37*7A";
+  parsers::parseNmeaLine(s1, s);
+  parsers::parseNmeaLine(s2, s);
+  parsers::parseNmeaLine(s1, s);
+  parsers::parseNmeaLine(s2, s);
+  TEST_ASSERT_TRUE(s.satellitesInViewValid);
+  TEST_ASSERT_EQUAL_INT(8, s.satellitesInView);
+  TEST_ASSERT_EQUAL_INT(8, s.satellitesWithSignal);
+  TEST_ASSERT_TRUE(s.satellitesWithSignal <= s.satellitesInView);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -1332,6 +1612,26 @@ int main(int, char**) {
   RUN_TEST(test_httpaction_incomplete_is_present_but_not_parsed);
   RUN_TEST(test_httpaction_non_numeric_is_not_parsed);
   RUN_TEST(test_httpaction_over_long_datalen_is_rejected_not_wrapped);
+
+  RUN_TEST(test_switch_value_on_off_and_unknown);
+  RUN_TEST(test_urc_int_parses_first_field_and_flags_bad_values);
+  RUN_TEST(test_urc_text_parses_payload_and_strips_quotes);
+  RUN_TEST(test_gsv_signal_strength_is_measured);
+  RUN_TEST(test_gsv_all_zero_signal_reports_no_signal_data);
+  RUN_TEST(test_gsv_per_constellation_counts);
+
+  RUN_TEST(test_switch_value_real_hardware_cvauxs_is_on);
+  RUN_TEST(test_urc_int_real_hardware_values);
+  RUN_TEST(test_urc_text_real_hardware_cgnssnmea_list);
+  RUN_TEST(test_resolve_keeps_measured_pass_despite_later_desync);
+  RUN_TEST(test_resolve_skips_only_checks_never_reached);
+
+  RUN_TEST(test_gsv_repeated_cycle_does_not_double_count);
+  RUN_TEST(test_gsv_higher_cn0_updates_the_same_satellite);
+  RUN_TEST(test_gsv_same_prn_in_different_constellations_is_separate);
+  RUN_TEST(test_gsv_empty_or_zero_cn0_is_not_a_signal);
+  RUN_TEST(test_gsv_multi_sentence_repeated_unique_count_and_stats);
+  RUN_TEST(test_gsv_signal_count_never_exceeds_satellites_in_view);
 
   return UNITY_END();
 }

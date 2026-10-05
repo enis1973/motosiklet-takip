@@ -240,6 +240,41 @@ struct NmeaSummary {
   bool satellitesUsedValid = false;
   int satellitesUsed = -1;    // <num sats used> from the GGA sentence
   bool fix = false;           // GGA quality > 0, or RMC status == 'A'
+
+  // --- Signal strength from GSV (READ-ONLY; no coordinates are kept) --------
+  // A GSV sentence is "<prn>,<elev>,<azim>,<snr>" repeated after the header.
+  // <snr> is the C/N0 in dBHz (empty or 0 = no signal). Satellites are counted
+  // by UNIQUE identity (constellation + PRN), so the same satellite repeated
+  // across GSV cycles is counted ONCE, and each entry keeps the HIGHEST valid
+  // C/N0 seen for it. Storage is a FIXED-size table (no dynamic/unbounded record).
+  bool hasSignalData = false;    // at least one UNIQUE satellite had C/N0 > 0
+  int satellitesWithSignal = 0;  // UNIQUE satellites with C/N0 > 0
+  bool maxSnrValid = false;
+  int maxSnr = -1;               // highest per-satellite C/N0 (dBHz)
+  bool avgSnrValid = false;
+  int avgSnr = -1;               // average of the per-satellite best C/N0 (dBHz)
+
+  // Fixed, bounded table of unique satellites that carried a signal.
+  static constexpr size_t kMaxSignalSats = 64;
+  struct SatSignal {
+    char constellation[3];  // normalised 2-letter key, e.g. "GP","GL","BD","GA"
+    int prn;                // satellite id within the constellation
+    int bestSnr;            // highest C/N0 (dBHz) seen for this satellite
+  };
+  SatSignal signalSats[kMaxSignalSats] = {};
+  int signalSatCount = 0;  // number of UNIQUE satellites carrying a signal
+
+  // Per-constellation satellites-in-view, taken from the GSV talker prefix
+  // (GP = GPS, GL = GLONASS, GB/BD = BeiDou, GA = Galileo). "Valid" means at
+  // least one GSV sentence of that constellation carried a <sats in view> field.
+  bool gpsInViewValid = false;
+  int gpsInView = -1;
+  bool glonassInViewValid = false;
+  int glonassInView = -1;
+  bool beidouInViewValid = false;
+  int beidouInView = -1;
+  bool galileoInViewValid = false;
+  int galileoInView = -1;
 };
 
 // Feed ONE line (typically "$GPGGA,...*hh"). Non-NMEA lines are ignored.
@@ -394,5 +429,61 @@ struct HttpAction {
 };
 
 bool parseHttpAction(const std::string& response, HttpAction& out);
+
+// ---------------------------------------------------------------------------
+// GNSS antenna / configuration READ-ONLY query parsers
+// ---------------------------------------------------------------------------
+//
+// Single "<token>: <value>" query parsers for the antenna/signal stage. They
+// never invent a value: a missing line leaves `present` false and an unusable
+// value leaves `parsed` false (the caller then reports UNKNOWN). No write
+// command (AT+CVAUXS=..., AT+CVAUXV=..., AT+CGNSSMODE=...) is ever sent.
+// ---------------------------------------------------------------------------
+
+// AT+CVAUXS? -- active-antenna auxiliary supply: "1" = on, "0" = off.
+enum class SwitchState { Unknown, Off, On };
+SwitchState parseSwitchValue(const std::string& response, const char* token);
+
+// A single bounded numeric value (first comma field):
+//   AT+CVAUXV?       -> millivolts
+//   AT+CGNSSMODE?    -> constellation-mode value (reported as-is)
+//   AT+CGPSNMEARATE? -> NMEA output rate (reported as-is)
+struct UrcInt {
+  bool present = false;  // the "<token>:" line was found
+  bool parsed = false;   // the first field was a usable number
+  int value = -1;        // -1 when absent/invalid (never a fabricated 0)
+  std::string detail;
+};
+UrcInt parseUrcInt(const std::string& response, const char* token);
+
+// A single text value (the payload after ":"):
+//   AT+CGNSSNMEA? -> the active NMEA sentence list (reported as-is)
+struct UrcText {
+  bool present = false;
+  std::string text;  // trimmed payload (surrounding quotes stripped)
+  std::string detail;
+};
+UrcText parseUrcText(const std::string& response, const char* token);
+
+// ---------------------------------------------------------------------------
+// Diagnostic summary resolution (pure, hardware-free)
+// ---------------------------------------------------------------------------
+//
+// The summary must NEVER downgrade an already-measured result to SKIP merely
+// because a LATER command desynchronised the AT channel. This pure helper
+// encodes that rule so it is exercised by the host tests:
+//   * measured == false                  -> Skip   (the check never ran)
+//   * measured but not completed while the
+//     channel is desynchronised          -> Unknown(the check was cut short)
+//   * otherwise                          -> the measured outcome
+// A measured PASS is therefore always preserved, a check that was never reached
+// is SKIP, and a stale answer can never become a PASS because the caller only
+// records a PASS after it has been measured.
+enum class CheckOutcome { Pass, Fail, Skip, Unknown };
+
+CheckOutcome resolveCheckOutcome(bool measured,
+                                 bool completed,
+                                 bool desynchronised,
+                                 CheckOutcome measuredOutcome);
 
 }  // namespace parsers

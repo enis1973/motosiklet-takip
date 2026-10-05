@@ -482,6 +482,7 @@ bool stopNmeaStream(AtClient& at) {
 // tri-state fix result (also stored in the report). "Query answered" and "fix
 // present" remain separate statements.
 Tri queryCgpsInfo(AtClient& at, Report& report) {
+  report.cgpsinfo_measured = true;
   Serial.println(F("  > AT+CGPSINFO  (GPS fix query)"));
   std::string response;
   if (at.send("AT+CGPSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
@@ -532,6 +533,7 @@ Tri queryCgpsInfo(AtClient& at, Report& report) {
 
 // Query AT+CGNSSINFO once (a DIFFERENT command). See queryCgpsInfo().
 Tri queryCgnssInfo(AtClient& at, Report& report) {
+  report.cgnssinfo_measured = true;
   Serial.println(F("  > AT+CGNSSINFO  (multi-constellation fix query)"));
   std::string response;
   if (at.send("AT+CGNSSINFO", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
@@ -686,11 +688,205 @@ bool runGnssFixRetries(AtClient& at, Report& report, bool& nmeaStopConfirmed,
   return fixed;
 }
 
+// Print the per-constellation satellites-in-view gathered from GSV talkers.
+void printConstellationCounts(const parsers::NmeaSummary& s) {
+  Serial.print(F("    in view by constellation:"));
+  bool any = false;
+  if (s.gpsInViewValid) {
+    Serial.print(F(" GPS="));
+    Serial.print(s.gpsInView);
+    any = true;
+  }
+  if (s.glonassInViewValid) {
+    Serial.print(F(" GLONASS="));
+    Serial.print(s.glonassInView);
+    any = true;
+  }
+  if (s.beidouInViewValid) {
+    Serial.print(F(" BeiDou="));
+    Serial.print(s.beidouInView);
+    any = true;
+  }
+  if (s.galileoInViewValid) {
+    Serial.print(F(" Galileo="));
+    Serial.print(s.galileoInView);
+    any = true;
+  }
+  if (!any) {
+    Serial.print(F(" (not reported)"));
+  }
+  Serial.println();
+}
+
+// ===========================================================================
+// 6b2) GNSS antenna & signal (READ-ONLY)
+//
+// Answers "why does GNSS see many satellites but use none?" using READ-ONLY
+// queries only:
+//   AT+CVAUXS?       -- is the active-antenna auxiliary supply on?
+//   AT+CVAUXV?       -- auxiliary supply voltage (mV)
+//   AT+CGNSSMODE?    -- active constellation mode (reported as-is)
+//   AT+CGNSSNMEA?    -- active NMEA sentences (reported as-is)
+//   AT+CGPSNMEARATE? -- NMEA output rate (reported as-is)
+//
+// It WRITES NOTHING: AT+CVAUXS=..., AT+CVAUXV=..., AT+CGNSSMODE=... and
+// cold/warm/hot resets are NEVER sent. Every wait is bounded and an unsupported
+// (ERROR) command is reported as UNKNOWN -- never as a false PASS.
+// ===========================================================================
+void runGnssAntennaSignal(AtClient& at, Report& report) {
+  logger::section("6b2) GNSS antenna & signal (READ-ONLY)");
+  logger::note("Read-only: no value is written. AT+CVAUXS=.../AT+CVAUXV=.../");
+  logger::note("AT+CGNSSMODE=... and cold/warm/hot resets are never sent.");
+
+  std::string response;
+
+  // --- AT+CVAUXS?: active-antenna auxiliary supply -------------------------
+  Serial.println(F("  > AT+CVAUXS?  (active-antenna auxiliary supply state)"));
+  if (at.send("AT+CVAUXS?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    report.ant_supply_measured = true;
+    switch (parsers::parseSwitchValue(response, "+CVAUXS:")) {
+      case parsers::SwitchState::On:
+        report.ant_supply = Tri::Yes;
+        Serial.println(F("    auxiliary supply: ON."));
+        break;
+      case parsers::SwitchState::Off:
+        report.ant_supply = Tri::No;
+        Serial.println(F("    auxiliary supply: OFF."));
+        break;
+      case parsers::SwitchState::Unknown:
+        report.ant_supply = Tri::Unknown;
+        Serial.println(F("    answer present but not understood -> UNKNOWN."));
+        break;
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    report.ant_supply = Tri::Unknown;
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("AT+CVAUXS? rejected -> supply state UNKNOWN (NOT 'off').");
+  } else {
+    report.ant_supply = Tri::Unknown;
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- AT+CVAUXV?: auxiliary supply voltage (mV) ---------------------------
+  Serial.println(F("  > AT+CVAUXV?  (auxiliary supply voltage, mV)"));
+  if (at.send("AT+CVAUXV?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    const parsers::UrcInt v = parsers::parseUrcInt(response, "+CVAUXV:");
+    if (v.parsed) {
+      report.ant_voltage_measured = true;
+      report.ant_voltage_mv = v.value;
+      Serial.print(F("    voltage: "));
+      Serial.print(v.value);
+      Serial.println(F(" mV."));
+    } else {
+      Serial.println(F("    answer present but not numeric -> UNKNOWN."));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("AT+CVAUXV? rejected -> voltage UNKNOWN.");
+  } else {
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- AT+CGNSSMODE?: active constellation mode (raw) ----------------------
+  Serial.println(F("  > AT+CGNSSMODE?  (active GNSS constellation mode, raw)"));
+  if (at.send("AT+CGNSSMODE?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    const parsers::UrcInt m = parsers::parseUrcInt(response, "+CGNSSMODE:");
+    if (m.parsed) {
+      report.gnss_mode_measured = true;
+      report.gnss_mode = m.value;
+      Serial.print(F("    mode value: "));
+      Serial.println(m.value);
+      logger::note("Reported as-is: this is a firmware-specific mask, so no");
+      logger::note("constellation bits are guessed here.");
+    } else {
+      Serial.println(F("    answer present but not numeric -> UNKNOWN."));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("AT+CGNSSMODE? rejected -> mode UNKNOWN (never a false PASS).");
+  } else {
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- AT+CGNSSNMEA?: active NMEA sentences (raw) --------------------------
+  Serial.println(F("  > AT+CGNSSNMEA?  (active NMEA sentences, raw)"));
+  if (at.send("AT+CGNSSNMEA?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    const parsers::UrcText t = parsers::parseUrcText(response, "+CGNSSNMEA:");
+    if (t.present && !t.text.empty()) {
+      report.gnss_nmea_measured = true;
+      report.gnss_nmea = t.text;
+      Serial.print(F("    sentences: "));
+      Serial.println(redact(t.text).c_str());
+    } else {
+      Serial.println(F("    answer present but no sentence list -> UNKNOWN."));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("AT+CGNSSNMEA? rejected -> NMEA list UNKNOWN.");
+  } else {
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- AT+CGPSNMEARATE?: NMEA output rate (raw) ---------------------------
+  Serial.println(F("  > AT+CGPSNMEARATE?  (NMEA output rate, raw)"));
+  if (at.send("AT+CGPSNMEARATE?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+    const parsers::UrcInt r = parsers::parseUrcInt(response, "+CGPSNMEARATE:");
+    if (r.parsed) {
+      report.gnss_nmea_rate_measured = true;
+      report.gnss_nmea_rate = r.value;
+      Serial.print(F("    rate value: "));
+      Serial.println(r.value);
+    } else {
+      Serial.println(F("    answer present but not numeric -> UNKNOWN."));
+    }
+  } else if (at.lastStatus() == at::Status::ModemError) {
+    Serial.print(F("    rejected "));
+    printFailure("", at);
+    logger::note("AT+CGPSNMEARATE? rejected -> rate UNKNOWN.");
+  } else {
+    Serial.print(F("    query did not complete "));
+    printFailure("", at);
+  }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // AT+CGNSSPROD is deliberately NOT queried: this A7670E firmware build did not
+  // answer it and the resulting timeout desynchronised the AT channel. GNSS
+  // product info is not required for this diagnosis, so it is left out entirely.
+}
+
 void runGnss(AtClient& at, Report& report) {
   logger::section("6) GNSS (integrated in the A7670E, controlled over AT)");
   std::string response;
 
   // --- 6a) Power state (AT+CGNSSPWR?) --------------------------------------
+  report.gnss_power_state_measured = true;
   Serial.println(F("  > AT+CGNSSPWR?  (GNSS power state)"));
   if (at.send("AT+CGNSSPWR?", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
     report.gnss_power_state = parsePowerState(response);
@@ -717,6 +913,7 @@ void runGnss(AtClient& at, Report& report) {
   }
 
   // --- 6b) Power on if needed (AT+CGNSSPWR=1) ------------------------------
+  report.gnss_power_measured = true;
   if (report.gnss_power_state == Tri::Yes) {
     report.gnss_power = Tri::Yes;
     Serial.println(F("  GNSS already powered; AT+CGNSSPWR=1 not needed."));
@@ -736,6 +933,15 @@ void runGnss(AtClient& at, Report& report) {
       logger::note("The command may be absent in this firmware, or the module was busy.");
     }
   }
+
+  if (at.desynchronized()) {
+    return;
+  }
+
+  // --- 6b2) Antenna & GNSS configuration (READ-ONLY) -----------------------
+  // Run BEFORE the fix-search budget starts so these read-only queries do not
+  // consume the 10-minute GNSS search budget.
+  runGnssAntennaSignal(at, report);
 
   if (at.desynchronized()) {
     return;
@@ -764,6 +970,7 @@ void runGnss(AtClient& at, Report& report) {
   // Done BEFORE starting the stream so the sentences reach THIS UART. A
   // rejected/unsupported command is UNKNOWN (never a false PASS) and the
   // sequence continues safely.
+  report.gnss_portswitch_measured = true;
   Serial.println(F("  > AT+CGNSSPORTSWITCH=0,1  (route NMEA to the ESP32 UART)"));
   if (at.send("AT+CGNSSPORTSWITCH=0,1", response, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
     report.gnss_portswitch_supported = true;
@@ -810,6 +1017,7 @@ void runGnss(AtClient& at, Report& report) {
   }
 
   if (streamEnabled && !at.desynchronized()) {
+    report.nmea_stream_measured = true;
     Serial.print(F("  Listening for NMEA (max "));
     Serial.print(appcfg::GNSS_NMEA_LISTEN_MS / 1000);
     Serial.println(F(" s); coordinates are never printed."));
@@ -836,19 +1044,62 @@ void runGnss(AtClient& at, Report& report) {
       report.nmea_satellites_used =
           summary.satellitesUsedValid ? summary.satellitesUsed : -1;
 
+      // Signal strength (C/N0) and per-constellation counts. This is exactly what
+      // separates "in view" from "usable" (for example 17 seen but 0 used).
+      report.nmea_signal_data = summary.hasSignalData;
+      report.nmea_sats_with_signal = summary.satellitesWithSignal;
+      report.nmea_max_snr = summary.maxSnrValid ? summary.maxSnr : -1;
+      report.nmea_avg_snr = summary.avgSnrValid ? summary.avgSnr : -1;
+      report.nmea_gps_in_view_valid = summary.gpsInViewValid;
+      report.nmea_gps_in_view = summary.gpsInViewValid ? summary.gpsInView : -1;
+      report.nmea_glonass_in_view_valid = summary.glonassInViewValid;
+      report.nmea_glonass_in_view =
+          summary.glonassInViewValid ? summary.glonassInView : -1;
+      report.nmea_beidou_in_view_valid = summary.beidouInViewValid;
+      report.nmea_beidou_in_view =
+          summary.beidouInViewValid ? summary.beidouInView : -1;
+      report.nmea_galileo_in_view_valid = summary.galileoInViewValid;
+      report.nmea_galileo_in_view =
+          summary.galileoInViewValid ? summary.galileoInView : -1;
+
       if (summary.satellitesInViewValid) {
         Serial.print(F("    satellites in view: "));
         Serial.println(summary.satellitesInView);
       } else {
         Serial.println(F("    satellites in view: not reported"));
       }
+      printConstellationCounts(summary);
       if (summary.satellitesUsedValid) {
         Serial.print(F("    satellites used for a fix: "));
         Serial.println(summary.satellitesUsed);
       }
+      Serial.print(F("    satellites with a signal (GSV C/N0>0): "));
+      Serial.println(summary.satellitesWithSignal);
+      if (summary.maxSnrValid) {
+        Serial.print(F("    C/N0  max/avg: "));
+        Serial.print(summary.maxSnr);
+        Serial.print(F(" / "));
+        Serial.print(summary.avgSnrValid ? summary.avgSnr : -1);
+        Serial.println(F(" dBHz"));
+      } else {
+        Serial.println(F("    C/N0: n/a -- NO satellite reported a signal level."));
+      }
       Serial.print(F("    NMEA fix: "));
       Serial.println(summary.fix ? F("yes")
                                  : F("no (sentences flow, but no position fix)"));
+
+      if (!summary.hasSignalData) {
+        if (summary.sawGsv) {
+          logger::note("GSV sentences were seen but NO satellite reported a signal");
+          logger::note("level (C/N0 all 0/absent): the satellites are in view but carry");
+          logger::note("no usable signal -- this points to a missing/disconnected GNSS");
+          logger::note("antenna or an unpowered active-antenna supply (check");
+          logger::note("AT+CVAUXS?/AT+CVAUXV?), NOT to a software/query problem.");
+        } else {
+          logger::note("No GSV sentences were seen, so no C/N0 signal level could be");
+          logger::note("measured in this window.");
+        }
+      }
     } else {
       report.nmea_stream = Tri::No;
       report.nmea_fix = Tri::Unknown;
@@ -867,6 +1118,7 @@ void runGnss(AtClient& at, Report& report) {
   }
 
   // --- Derived explanation: query/software vs satellite-signal -------------
+  report.gnss_search_reached = true;
   const bool anyFix = (report.cgpsinfo_fix == Tri::Yes) ||
                       (report.cgnssinfo_fix == Tri::Yes) ||
                       (report.nmea_fix == Tri::Yes);
@@ -1395,11 +1647,69 @@ void printSummaryLegend() {
   logger::note("See docs/device-test-checklist.md to record the results on real hardware.");
 }
 
+// Map between the diag and parsers outcome enums so the (host-tested) rule in
+// parsers::resolveCheckOutcome() drives the summary.
+parsers::CheckOutcome toCheckOutcome(Outcome o) {
+  switch (o) {
+    case Outcome::Pass:
+      return parsers::CheckOutcome::Pass;
+    case Outcome::Fail:
+      return parsers::CheckOutcome::Fail;
+    case Outcome::Skip:
+      return parsers::CheckOutcome::Skip;
+    case Outcome::Unknown:
+      return parsers::CheckOutcome::Unknown;
+  }
+  return parsers::CheckOutcome::Unknown;
+}
+
+Outcome fromCheckOutcome(parsers::CheckOutcome c) {
+  switch (c) {
+    case parsers::CheckOutcome::Pass:
+      return Outcome::Pass;
+    case parsers::CheckOutcome::Fail:
+      return Outcome::Fail;
+    case parsers::CheckOutcome::Skip:
+      return Outcome::Skip;
+    case parsers::CheckOutcome::Unknown:
+      return Outcome::Unknown;
+  }
+  return Outcome::Unknown;
+}
+
+// Resolve a check's summary outcome without ever downgrading an already-measured
+// result to SKIP just because a LATER command desynchronised the channel.
+Outcome settleOutcome(const Report& report, bool measured, bool completed,
+                      Outcome measuredOutcome) {
+  return fromCheckOutcome(parsers::resolveCheckOutcome(
+      measured, completed, report.at_desynced, toCheckOutcome(measuredOutcome)));
+}
+
+std::string settleReason(const Report& report, bool measured, bool completed,
+                         const std::string& normalReason) {
+  if (!measured) {
+    return report.at_desynced
+               ? std::string("not measured: AT channel desynchronised (restart the device)")
+               : std::string("not measured");
+  }
+  if (!completed && report.at_desynced) {
+    return "cut short by a channel desynchronisation";
+  }
+  return normalReason;
+}
+
 // Explicit result of the long, bounded GNSS fix search (<= 10 min from GNSS
 // power-on). A search that never ran because a fix already existed is SKIP; a
 // search that ran is PASS only on a validated fix, otherwise UNKNOWN -- never a
 // false FAIL, because the satellite simply did not deliver a fix in the window.
 void summaryGnssSearch(const Report& report) {
+  if (!report.gnss_search_reached) {
+    summaryLine("GNSS 10-min fix search", Outcome::Skip,
+                report.at_desynced
+                    ? "not measured: AT channel desynchronised (restart the device)"
+                    : "not measured");
+    return;
+  }
   if (!report.gnss_search_ran) {
     summaryLine("GNSS 10-min fix search", Outcome::Skip,
                 "not needed: a validated fix was already obtained");
@@ -1427,57 +1737,56 @@ void printSummary(const Report& report) {
                   ? "AT channel desynchronised (timeout/oversized response); restart the device"
                   : "no reply to AT; check the 4G DIP switch / power / wiring");
 
-  // If sync was lost, nothing after this point was measured. Everything is
-  // reported as SKIP -- never as FAIL (nothing failed) and never as a PASS that
-  // could have come from a late answer.
-  if (report.at_desynced) {
-    const std::string reason =
-        "not measured: AT channel desynchronised (restart the device)";
-    summaryLine("Modem & firmware info", Outcome::Skip, reason);
-    summaryLine("IMEI read (AT+CGSN)", Outcome::Skip, reason);
-    summaryLine("SIM ready", Outcome::Skip, reason);
-    summaryLine("Network registration", Outcome::Skip, reason);
-    summaryLine("Operator (AT+COPS?)", Outcome::Skip, reason);
-    summaryLine("Signal (AT+CSQ)", Outcome::Skip, reason);
-    summaryLine("Packet attach (AT+CGATT?)", Outcome::Skip, reason);
-    summaryLine("PDP contexts (AT+CGDCONT?)", Outcome::Skip, reason);
-    summaryLine("PDP active (AT+CGACT?)", Outcome::Skip, reason);
-    summaryLine("Data context (AT+CNACT?)", Outcome::Skip, reason);
-    summaryLine("Internet transport (HTTP)", Outcome::Skip, reason);
-    summaryLine("GNSS power state (AT+CGNSSPWR?)", Outcome::Skip, reason);
-    summaryLine("GNSS power on (AT+CGNSSPWR=1)", Outcome::Skip, reason);
-    summaryLine("GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)", Outcome::Skip, reason);
-    summaryLine("GNSS fix (AT+CGPSINFO)", Outcome::Skip, reason);
-    summaryLine("GNSS fix (AT+CGNSSINFO)", Outcome::Skip, reason);
-    summaryLine("GNSS NMEA stream (AT+CGNSSTST)", Outcome::Skip, reason);
-    summaryLine("GNSS NMEA fix", Outcome::Skip, reason);
-    summaryLine("GNSS 10-min fix search", Outcome::Skip, reason);
-
-    Serial.println();
-    logger::note("AT channel lost synchronisation: no further command was sent, because a");
-    logger::note("late answer from a previous command could be mistaken for the new result.");
-    logger::note("Waiting for silence is NOT a guarantee of synchronisation.");
-    logger::note("ACTION REQUIRED: restart (power-cycle) the board, then run the diagnostics again.");
-    Serial.println();
-    printSummaryLegend();
-    return;
+  // From here on EVERY check is reported from its own measured/valid state. A
+  // LATER desynchronisation must NOT turn an already-measured result into SKIP;
+  // only checks that were never reached become SKIP.
+  {
+    const Outcome o = settleOutcome(report, report.modem_info_measured,
+                                    report.modem_info_completed,
+                                    report.modem_info_ok ? Outcome::Pass : Outcome::Fail);
+    summaryLine("Modem & firmware info", o,
+                settleReason(report, report.modem_info_measured,
+                             report.modem_info_completed,
+                             "ATI / CGMI / CGMM / CGMR not answered"));
   }
-  summaryLine("Modem & firmware info", report.modem_info_ok ? Outcome::Pass : Outcome::Fail,
-              "ATI / CGMI / CGMM / CGMR not answered");
-  summaryLine("IMEI read (AT+CGSN)", report.imei_ok ? Outcome::Pass : Outcome::Fail,
-              "no valid 15-digit IMEI returned");
-  summaryLine("SIM ready", report.sim_ok ? Outcome::Pass : Outcome::Fail,
-              report.sim_pin_required ? "SIM PIN required (not attempted on purpose)"
-                                      : "SIM not ready");
+  {
+    const Outcome o = settleOutcome(report, report.imei_measured, report.imei_completed,
+                                    report.imei_ok ? Outcome::Pass : Outcome::Fail);
+    summaryLine("IMEI read (AT+CGSN)", o,
+                settleReason(report, report.imei_measured, report.imei_completed,
+                             "no valid 15-digit IMEI returned"));
+  }
+  {
+    const Outcome o = settleOutcome(report, report.sim_measured, report.sim_completed,
+                                    report.sim_ok ? Outcome::Pass : Outcome::Fail);
+    summaryLine("SIM ready", o,
+                settleReason(report, report.sim_measured, report.sim_completed,
+                             report.sim_pin_required
+                                 ? "SIM PIN required (not attempted on purpose)"
+                                 : "SIM not ready"));
+  }
 
-  // Registration: the real status, kept apart from "the query worked".
-  if (!report.any_registration_parsed() && !report.any_registered()) {
-    summaryLine("Network registration", Outcome::Skip,
-                "not queried / no numeric status reported");
-  } else if (report.any_registered()) {
-    summaryLine("Network registration", Outcome::Pass, registrationSummary(report));
-  } else {
-    summaryLine("Network registration", Outcome::Fail, registrationSummary(report));
+  // Registration: the real status, kept apart from "the query worked". A result
+  // already parsed keeps its PASS/FAIL even if a later command desynchronises.
+  {
+    Outcome measured;
+    if (report.any_registered()) {
+      measured = Outcome::Pass;
+    } else if (report.any_registration_parsed()) {
+      measured = Outcome::Fail;
+    } else {
+      measured = Outcome::Skip;
+    }
+    const Outcome o = settleOutcome(report, report.network_measured,
+                                    report.network_completed, measured);
+    if (o == Outcome::Pass || o == Outcome::Fail) {
+      summaryLine("Network registration", o, registrationSummary(report));
+    } else {
+      summaryLine("Network registration", o,
+                  settleReason(report, report.network_measured,
+                               report.network_completed,
+                               "not queried / no numeric status reported"));
+    }
   }
 
   if (!report.cops_queried || report.cops.empty()) {
@@ -1568,24 +1877,127 @@ void printSummary(const Report& report) {
                                            : report.http_reason);
   }
 
-  summaryLine("GNSS power state (AT+CGNSSPWR?)", outcomeFromTri(report.gnss_power_state),
-              "power state not understood / not reported");
-  summaryLine("GNSS power on (AT+CGNSSPWR=1)", outcomeFromTri(report.gnss_power),
-              "command errored -> support UNKNOWN (not 'unsupported')");
+  if (!report.gnss_power_state_measured) {
+    summaryLine("GNSS power state (AT+CGNSSPWR?)", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+  } else {
+    summaryLine("GNSS power state (AT+CGNSSPWR?)", outcomeFromTri(report.gnss_power_state),
+                "power state not understood / not reported");
+  }
+  if (!report.gnss_power_measured) {
+    summaryLine("GNSS power on (AT+CGNSSPWR=1)", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+  } else {
+    summaryLine("GNSS power on (AT+CGNSSPWR=1)", outcomeFromTri(report.gnss_power),
+                "command errored -> support UNKNOWN (not 'unsupported')");
+  }
   // AT+CGNSSPORTSWITCH=0,1 routes NMEA BEFORE AT+CGNSSTST=1. A rejected command
   // is reported as UNKNOWN, never as a false PASS.
-  summaryLine("GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)",
-              outcomeFromTri(report.gnss_portswitch),
-              "command errored -> routing UNKNOWN (not a false PASS)");
-  summaryLine("GNSS fix (AT+CGPSINFO)", outcomeFromTri(report.cgpsinfo_fix),
-              report.cgpsinfo_reason.empty() ? "no validated fix" : report.cgpsinfo_reason);
-  summaryLine("GNSS fix (AT+CGNSSINFO)", outcomeFromTri(report.cgnssinfo_fix),
-              report.cgnssinfo_reason.empty() ? "no validated fix"
-                                              : report.cgnssinfo_reason);
-  summaryLine("GNSS NMEA stream (AT+CGNSSTST)", outcomeFromTri(report.nmea_stream),
-              "no recognised NMEA sentence within the bounded window");
-  summaryLine("GNSS NMEA fix", outcomeFromTri(report.nmea_fix),
-              "sentences seen but no position fix");
+  if (!report.gnss_portswitch_measured) {
+    summaryLine("GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+  } else {
+    summaryLine("GNSS NMEA port routing (AT+CGNSSPORTSWITCH=0,1)",
+                outcomeFromTri(report.gnss_portswitch),
+                "command errored -> routing UNKNOWN (not a false PASS)");
+  }
+  if (!report.cgpsinfo_measured) {
+    summaryLine("GNSS fix (AT+CGPSINFO)", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+  } else {
+    summaryLine("GNSS fix (AT+CGPSINFO)", outcomeFromTri(report.cgpsinfo_fix),
+                report.cgpsinfo_reason.empty() ? "no validated fix"
+                                               : report.cgpsinfo_reason);
+  }
+  if (!report.cgnssinfo_measured) {
+    summaryLine("GNSS fix (AT+CGNSSINFO)", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+  } else {
+    summaryLine("GNSS fix (AT+CGNSSINFO)", outcomeFromTri(report.cgnssinfo_fix),
+                report.cgnssinfo_reason.empty() ? "no validated fix"
+                                                : report.cgnssinfo_reason);
+  }
+  if (!report.nmea_stream_measured) {
+    summaryLine("GNSS NMEA stream (AT+CGNSSTST)", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+    summaryLine("GNSS NMEA fix", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+    summaryLine("GNSS signal strength (GSV C/N0)", Outcome::Skip,
+                settleReason(report, false, false, "not reported"));
+  } else {
+    summaryLine("GNSS NMEA stream (AT+CGNSSTST)", outcomeFromTri(report.nmea_stream),
+                "no recognised NMEA sentence within the bounded window");
+    summaryLine("GNSS NMEA fix", outcomeFromTri(report.nmea_fix),
+                "sentences seen but no position fix");
+    // Signal strength: PASS only when a real C/N0 was measured; otherwise
+    // UNKNOWN, explicitly reporting that no signal level was available.
+    if (report.nmea_max_snr >= 0) {
+      summaryLine("GNSS signal strength (GSV C/N0)", Outcome::Pass,
+                  "max " + std::to_string(report.nmea_max_snr) + " / avg " +
+                      std::to_string(report.nmea_avg_snr) + " dBHz, " +
+                      std::to_string(report.nmea_sats_with_signal) +
+                      " satellite(s) with a signal");
+    } else {
+      summaryLine("GNSS signal strength (GSV C/N0)", Outcome::Unknown,
+                  "no signal level (C/N0) reported for any satellite");
+    }
+  }
+
+  // Antenna / configuration (READ-ONLY). Informational: PASS when a value was
+  // read; UNKNOWN when the command was rejected/unsupported -- never a false PASS.
+  if (!report.ant_supply_measured) {
+    summaryLine("GNSS antenna supply (AT+CVAUXS?/AT+CVAUXV?)", Outcome::Skip,
+                settleReason(report, false, false,
+                             "rejected/unsupported or not reported"));
+  } else {
+    std::string ant;
+    if (report.ant_supply == Tri::Yes) {
+      ant = "aux supply ON";
+    } else if (report.ant_supply == Tri::No) {
+      ant = "aux supply OFF";
+    }
+    if (report.ant_voltage_mv >= 0) {
+      if (!ant.empty()) {
+        ant += ", ";
+      }
+      ant += std::to_string(report.ant_voltage_mv) + " mV";
+    }
+    if (ant.empty()) {
+      summaryLine("GNSS antenna supply (AT+CVAUXS?/AT+CVAUXV?)", Outcome::Unknown,
+                  "state not understood / voltage not reported");
+    } else {
+      summaryLine("GNSS antenna supply (AT+CVAUXS?/AT+CVAUXV?)", Outcome::Pass, ant);
+    }
+  }
+
+  // GNSS config from MODE / NMEA / RATE only (AT+CGNSSPROD is not queried).
+  const bool gnss_cfg_measured = report.gnss_mode_measured ||
+                                 report.gnss_nmea_measured ||
+                                 report.gnss_nmea_rate_measured;
+  if (!gnss_cfg_measured) {
+    summaryLine("GNSS config (MODE/NMEA/RATE)", Outcome::Skip,
+                settleReason(report, false, false,
+                             "rejected/unsupported or not reported"));
+  } else {
+    std::string cfg;
+    if (report.gnss_mode_measured) {
+      cfg += "mode=" + std::to_string(report.gnss_mode);
+    }
+    if (report.gnss_nmea_rate_measured) {
+      if (!cfg.empty()) {
+        cfg += " ";
+      }
+      cfg += "rate=" + std::to_string(report.gnss_nmea_rate);
+    }
+    if (report.gnss_nmea_measured && !report.gnss_nmea.empty()) {
+      if (!cfg.empty()) {
+        cfg += " ";
+      }
+      cfg += "nmea=" + redact(report.gnss_nmea);
+    }
+    summaryLine("GNSS config (MODE/NMEA/RATE)", Outcome::Pass, cfg);
+  }
+
   summaryGnssSearch(report);
 
   // Raw NMEA evidence is printed even on a PASS, so the satellite picture is
@@ -1602,8 +2014,39 @@ void printSummary(const Report& report) {
   if (report.nmea_satellites_used >= 0) {
     nmeaEvidence += "  used=" + std::to_string(report.nmea_satellites_used);
   }
-  Serial.print(F("  [evidence] NMEA: "));
-  Serial.println(nmeaEvidence.c_str());
+  if (report.nmea_satellites_in_view >= 0) {
+    nmeaEvidence += "  with-signal=" + std::to_string(report.nmea_sats_with_signal);
+  }
+  if (report.nmea_max_snr >= 0) {
+    nmeaEvidence += "  C/N0 max=" + std::to_string(report.nmea_max_snr) +
+                    " avg=" + std::to_string(report.nmea_avg_snr);
+  }
+  if (report.nmea_gps_in_view_valid) {
+    nmeaEvidence += "  GPS=" + std::to_string(report.nmea_gps_in_view);
+  }
+  if (report.nmea_glonass_in_view_valid) {
+    nmeaEvidence += "  GLONASS=" + std::to_string(report.nmea_glonass_in_view);
+  }
+  if (report.nmea_beidou_in_view_valid) {
+    nmeaEvidence += "  BeiDou=" + std::to_string(report.nmea_beidou_in_view);
+  }
+  if (report.nmea_galileo_in_view_valid) {
+    nmeaEvidence += "  Galileo=" + std::to_string(report.nmea_galileo_in_view);
+  }
+  if (report.nmea_stream_measured) {
+    Serial.print(F("  [evidence] NMEA: "));
+    Serial.println(nmeaEvidence.c_str());
+  }
+
+  if (report.at_desynced) {
+    Serial.println();
+    logger::note("AT channel lost synchronisation: no further command was sent, because a");
+    logger::note("late answer from a previous command could be mistaken for the new result.");
+    logger::note("Waiting for silence is NOT a guarantee of synchronisation.");
+    logger::note("Checks measured BEFORE the desynchronisation keep their real");
+    logger::note("PASS/FAIL/UNKNOWN values; only checks that were never reached are SKIP.");
+    logger::note("ACTION REQUIRED: restart (power-cycle) the board, then run the diagnostics again.");
+  }
 
   Serial.println();
   printSummaryLegend();
@@ -1625,25 +2068,33 @@ void runAll(AtClient& at, Report& report) {
     return;
   }
 
+  report.modem_info_measured = true;
   report.modem_info_ok = runModemInfo(at);
   if (channelLostSync(at, report)) {
     return;
   }
+  report.modem_info_completed = true;
 
+  report.imei_measured = true;
   report.imei_ok = runImei(at);
   if (channelLostSync(at, report)) {
     return;
   }
+  report.imei_completed = true;
 
+  report.sim_measured = true;
   runSim(at, report);
   if (channelLostSync(at, report)) {
     return;
   }
+  report.sim_completed = true;
 
+  report.network_measured = true;
   runNetwork(at, report);
   if (channelLostSync(at, report)) {
     return;
   }
+  report.network_completed = true;
 
   runPacketData(at, report);
   if (channelLostSync(at, report)) {

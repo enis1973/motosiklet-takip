@@ -282,3 +282,55 @@ The modem firmware build does not expose `AT+CNACT?`; it returned `ERROR` and wa
 correctly reported as `[UNKNOWN]`, never as a PASS. The whole stage is fully
 read-only: the APN was not changed and no PDP context was activated or
 deactivated.
+
+---
+
+## 9. GNSS antenna / signal result (2026-10-05, COM3)
+
+Real-hardware run of the **read-only GNSS antenna/signal stage** (firmware flashed
+over COM3; the 30 s NMEA/GSV measurement is transcribed below). **No modem/GNSS
+configuration value was written.**
+
+| Check | Observed | Pass? |
+|---|---|---|
+| Antenna aux supply (`AT+CVAUXS?`) | **ON** | PASS |
+| Aux voltage (`AT+CVAUXV?`) | **3000 mV** | PASS |
+| GNSS mode (`AT+CGNSSMODE?`) | **3** | PASS |
+| NMEA sentence list (`AT+CGNSSNMEA?`) | **1,0,1,1,1,0,0,0** | PASS |
+| NMEA rate (`AT+CGPSNMEARATE?`) | **1** | PASS |
+| NMEA sentences seen | **GGA=yes, GSV=yes, RMC=yes** | PASS |
+| Satellites in view | **8** (GPS=8, GLONASS=0, Galileo=0) | — |
+| Unique satellites with signal | **2** (formerly miscounted as `60`) | PASS |
+| Satellites used for a fix | **0** | — |
+| C/N0 max / avg | **22 / 21 dBHz** (weak) | — |
+| NMEA fix | **no** | UNKNOWN (not a FAIL) |
+| Bounded 10-min search (earlier run) | **19 rounds / 600 s, no fix** | UNKNOWN (not a FAIL) |
+
+Recorded values:
+
+```
+Antenna supply (CVAUXS) : ON
+Aux voltage (CVAUXV)    : 3000 mV
+GNSS mode (CGNSSMODE)   : 3
+NMEA list (CGNSSNMEA)   : 1,0,1,1,1,0,0,0
+NMEA rate (CGPSNMEARATE): 1
+Sentences seen          : GGA=yes GSV=yes RMC=yes
+Satellites in view      : 8 (GPS=8, GLONASS=0, Galileo=0)
+Unique sats w/ signal   : 2
+Satellites used         : 0
+C/N0 max / avg          : 22 / 21 dBHz
+NMEA fix                : no
+10-min fix search       : 19 rounds / 600 s, no fix
+```
+
+Interpretation: the **antenna works and receives a signal**, but in the
+office/window setting only **2 unique satellites carried a weak signal** (C/N0
+max/avg 22/21 dBHz) and **0 satellites were used**, so no fix is possible -- a
+**satellite-signal / visibility** situation, not a query or firmware-support
+problem. The bounded 10-minute search also produced **no fix in 19 rounds /
+600 s** (reported as UNKNOWN, never a false PASS). The former `with-signal=60`
+value was a **repeated-GSV counting error**, now fixed by **unique
+(constellation + PRN) counting** and **confirmed on the device as 2**. The
+**measured-aware Summary** was also confirmed on the device: results measured
+before a later condition kept their real PASS/FAIL/UNKNOWN values. The
+**open-sky test will be done at home with a laptop**.

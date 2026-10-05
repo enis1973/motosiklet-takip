@@ -315,6 +315,65 @@ HTTP `GET` genel bir sunucuya ulaştı ve **HTTP 200** döndü. Modem firmware
 sürümü `AT+CNACT?` komutunu sunmuyor; ERROR döndü ve doğru biçimde `[UNKNOWN]`
 olarak raporlandı (PASS değil).
 
+## GNSS anten/sinyal gerçek donanım sonucu ve "with-signal" düzeltmesi (2026-10-05, COM3)
+
+### Son doğrulanmış ölçüm (30 saniyelik NMEA/GSV, 2026-10-05, COM3)
+
+- `AT+CVAUXS?`: **ON**.
+- `AT+CVAUXV?`: **3000 mV**.
+- `AT+CGNSSMODE?`: **3**.
+- `AT+CGNSSNMEA?`: **1,0,1,1,1,0,0,0**.
+- `AT+CGPSNMEARATE?`: **1**.
+- NMEA'da **GGA=yes, GSV=yes, RMC=yes** görüldü.
+- **8 uydu görüşte** (GPS=8, GLONASS=0, Galileo=0).
+- **2 benzersiz uydu sinyal taşıyor** (`unique satellites with signal: 2`).
+- **0 uydu fix için kullanıldı**; **fix yok**.
+- `C/N0` **max/avg: 22/21 dBHz** (zayıf sinyal).
+- 10 dakikalık sınırlı arama (önceki test): **19 tur / 600 saniyede fix oluşmadı**
+  (arama kesin zaman sınırında durdu; sonsuz döngü yok).
+- Yorum: **anten çalışıyor ve sinyal alıyor**, ancak ofis/pencere ortamında yalnızca
+  **2 benzersiz uydudan zayıf sinyal** geldiği için fix oluşmuyor. Sorun QUERY/
+  yazılım değil: GNSS sorguları ve NMEA akışı çalışıyor ve uydular görünüyor.
+- **Eski `with-signal=60` tekrar sayım hatası düzeltildi ve cihazda `2` olarak
+  doğrulandı.**
+- **Ölçüm-farkındalıklı (measured-aware) Summary davranışı cihazda doğrulandı.**
+- **Açık gökyüzü testi evde laptopla yapılacak.**
+
+### Düzeltme: "satellites with a signal" benzersiz sayım hatası
+
+- Gerçek çıktıda `satellites with a signal: 60` **yanlıştı**: aynı uydular
+  tekrarlanan GSV çevrimlerinde **yeniden sayılıyordu** (8 uydunun ~7,5 çevrimi).
+- Artık sinyalli uydular **benzersiz kimlik** (`constellation + PRN`) ile sayılır;
+  aynı uydu birden çok GSV cümlesinde/çevriminde görülse de **bir kez** sayılır.
+- BeiDou talker'ları (`GB`/`BD`) tek bir constellation anahtarına (`BD`) normalize
+  edilir.
+- Her benzersiz uydu için ölçüm boyunca görülen **en yüksek geçerli C/N0** saklanır;
+  `max` ve `avg` bu benzersiz değerlerden hesaplanır. Daha düşük bir tekrar değeri
+  maksimumu düşürmez.
+- **Boş veya 0 C/N0 sinyal sayılmaz.**
+- Sabit ve sınırlı bellek kullanılır (`NmeaSummary::kMaxSignalSats = 64`; dinamik
+  veya sınırsız kayıt yok).
+- Sinyalli benzersiz uydu sayısı, görüşteki benzersiz uydu sayısını **aşamaz**
+  (yalnızca GSV'de görülen PRN'ler kaydedilir).
+- Koordinatlar saklanmaz/yazdırılmaz; modem, SIM, PDP, HTTP, GNSS ve 10 dakikalık
+  arama davranışları değiştirilmedi.
+
+### Ölçüm-farkındalıklı Summary (gerçek testte doğrulandı)
+
+- 10 dakikalık arama 19 tur / 600 saniye sürdü ve fix oluşmadı; buna rağmen önce
+  ölçülen **PASS/FAIL/UNKNOWN** sonuçları Summary'de korundu ve sonraki bir durum
+  nedeniyle **SKIP'e düşmedi** (yalnızca hiç çalıştırılmayan kontroller SKIP olur).
+
+### Bu oturumdaki sonuçlar
+
+- `platformio test -e native`: **157/157 PASSED** (test_at_client 27,
+  test_parsers 130).
+- `platformio run -e esp32-s3-a7670e-4g`: **SUCCESS**
+  (RAM %5.7 ≈ 18544/327680 B, Flash %10.2 ≈ 342265/3342336 B).
+- `git diff --check`: **temiz**.
+- **Upload/commit/push yapılmadı.** Yukarıdaki sonuçlar host testleri ve derleme
+  sonuçlarıdır; gerçek modem/GNSS davranışını yeniden doğrulamaz.
+
 ## Kapsam Dışı / Not
 
 - Bu kayıt bir doğrulama veya onay beyanı değildir; yalnızca çalışma durumunu

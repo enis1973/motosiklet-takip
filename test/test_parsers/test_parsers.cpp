@@ -195,7 +195,9 @@ static void test_gnss_over_long_fraction_is_malformed_and_not_read_as_zero() {
   TEST_ASSERT_FALSE(fix.valid);
   // The result stays invalid and the coordinate is not a wrapped/partial value.
   TEST_ASSERT_EQUAL_INT(0, (int)fix.latitude);
-  TEST_ASSERT_TRUE(fix.reason.find("fraction") != std::string::npos);
+  // The reason is generic and must NOT echo the rejected coordinate.
+  TEST_ASSERT_TRUE(fix.reason.size() > 0);
+  TEST_ASSERT_TRUE(fix.reason.find("1234567890") == std::string::npos);
 }
 
 static void test_gnss_missing_decimal_point_is_malformed() {
@@ -236,6 +238,105 @@ static void test_gnss_longitude_needs_exactly_five_digits_before_the_dot() {
       (int)parsers::GnssResult::Malformed,
       (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.0000,N,029199.8673,E\r\nOK\r\n", fix));
   TEST_ASSERT_FALSE(fix.valid);
+}
+
+// ===========================================================================
+// GNSS -- coordinate precision 1..6 (A76XX ddmm.mmmmmm / dddmm.mmmmmm)
+//
+// The GNSS Application Note documents up to SIX fractional digits, so a real
+// 5- or 6-digit fix (for example 3826.28853) MUST be accepted. Seven digits,
+// minutes >= 60, degrees past 90/180 and a non-zero minute AT the 90/180 limit
+// are all rejected -- and the rejection reason NEVER echoes the coordinate.
+// ===========================================================================
+static void test_gnss_latitude_five_and_six_digit_fractions_are_valid() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 3826.28853,N,02919.8673,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 3826.288531,N,02919.8673,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_TRUE(fix.valid);
+}
+
+static void test_gnss_longitude_five_and_six_digit_fractions_are_valid() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.2626,N,02919.86735,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.2626,N,02919.867351,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_TRUE(fix.valid);
+}
+
+static void test_gnss_seven_digit_fraction_is_rejected() {
+  parsers::GnssFix fix;
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.2626512,N,02919.8673,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_FALSE(fix.valid);
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 4055.2626,N,02919.8673123,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_six_digit_boundary_minutes_must_still_be_zero() {
+  parsers::GnssFix fix;
+  // 90 deg 0.000000' / 180 deg 0.000000' are fine; the smallest non-zero minute
+  // at the boundary (0.000001') is still out of range.
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Ok,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 9000.000000,N,18000.000000,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  TEST_ASSERT_EQUAL_INT(
+      (int)parsers::GnssResult::Malformed,
+      (int)parsers::parseCgpsInfo("+CGPSINFO: 9000.000001,N,00000.000000,E\r\nOK\r\n",
+                                  fix));
+  TEST_ASSERT_FALSE(fix.valid);
+}
+
+static void test_gnss_valid_fix_does_not_leak_the_coordinate() {
+  parsers::GnssFix fix;
+  const std::string response = "+CGPSINFO: 3826.28853,N,02919.86731,E\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Ok,
+                        (int)parsers::parseCgpsInfo(response, fix));
+  TEST_ASSERT_TRUE(fix.valid);
+  // A successful parse prints no reason at all...
+  TEST_ASSERT_TRUE(fix.reason.empty());
+  // ...and no coordinate fragment may appear anywhere.
+  TEST_ASSERT_TRUE(fix.reason.find("3826") == std::string::npos);
+  TEST_ASSERT_TRUE(fix.reason.find("28853") == std::string::npos);
+}
+
+static void test_gnss_rejection_reason_never_contains_the_coordinate() {
+  parsers::GnssFix fix;
+  // Precision invalid (7 fraction digits): the reason must be generic.
+  const std::string precision = "+CGPSINFO: 4055.2626512,N,02919.8673,E\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Malformed,
+                        (int)parsers::parseCgpsInfo(precision, fix));
+  TEST_ASSERT_FALSE(fix.valid);
+  TEST_ASSERT_TRUE(fix.reason.size() > 0);
+  TEST_ASSERT_TRUE(fix.reason.find("4055") == std::string::npos);
+  TEST_ASSERT_TRUE(fix.reason.find("2626512") == std::string::npos);
+  TEST_ASSERT_TRUE(fix.reason.find("4055.2626512") == std::string::npos);
+
+  // Range invalid (95 deg): the reason must be generic too.
+  const std::string range = "+CGPSINFO: 9555.12345,N,02919.8673,E\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssResult::Malformed,
+                        (int)parsers::parseCgpsInfo(range, fix));
+  TEST_ASSERT_TRUE(fix.reason.find("9555") == std::string::npos);
+  TEST_ASSERT_TRUE(fix.reason.find("12345") == std::string::npos);
 }
 
 static void test_gnss_degree_limits_with_zero_minutes_are_valid() {
@@ -481,6 +582,28 @@ static void test_cgnssinfo_rejects_out_of_range_coordinate() {
   TEST_ASSERT_FALSE(info.fix);
 }
 
+static void test_cgnssinfo_finds_five_and_six_digit_precision_quartet() {
+  // Variable leading metadata (integer constellation counts) then the quartet.
+  const parsers::CgnssInfo five = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,8,5,3,3826.28853,N,02919.86731,E,230715,120000.0\r\nOK\r\n");
+  TEST_ASSERT_TRUE(five.present);
+  TEST_ASSERT_TRUE(five.fix);  // 5-digit fraction accepted
+
+  const parsers::CgnssInfo six = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,3826.288531,N,02919.867312,E\r\nOK\r\n");
+  TEST_ASSERT_TRUE(six.present);
+  TEST_ASSERT_TRUE(six.fix);  // 6-digit fraction accepted
+}
+
+static void test_cgnssinfo_reason_never_contains_the_coordinate() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,9555.12345,N,02919.8673,E\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_FALSE(info.fix);
+  TEST_ASSERT_TRUE(info.reason.size() > 0);
+  TEST_ASSERT_TRUE(info.reason.find("9555") == std::string::npos);
+}
+
 // ===========================================================================
 // NMEA -- GGA / GSV / RMC summary
 // ===========================================================================
@@ -507,7 +630,7 @@ static void test_nmea_gga_zero_quality_is_no_fix() {
   TEST_ASSERT_EQUAL_INT(0, summary.satellitesUsed);
 }
 
-static void test_nmea_gsv_reports_satellites_in_view_using_the_maximum() {
+static void test_nmea_gsv_counts_unique_in_view_satellites() {
   parsers::NmeaSummary summary;
   parsers::parseNmeaLine(
       "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00*74",
@@ -515,7 +638,8 @@ static void test_nmea_gsv_reports_satellites_in_view_using_the_maximum() {
   parsers::parseNmeaLine("$GPGSV,3,2,09,15,10,200,00*7C", summary);
   TEST_ASSERT_TRUE(summary.sawGsv);
   TEST_ASSERT_TRUE(summary.satellitesInViewValid);
-  TEST_ASSERT_EQUAL_INT(11, summary.satellitesInView);
+  // Unique PRNs 03, 04, 06, 13 and 15 -> 5, NOT the largest header (11).
+  TEST_ASSERT_EQUAL_INT(5, summary.satellitesInView);
   TEST_ASSERT_FALSE(summary.fix);  // GSV alone is not a fix
 }
 
@@ -565,7 +689,8 @@ static void test_nmea_multiline_combines_gga_gsv_rmc() {
   TEST_ASSERT_EQUAL_INT(3, summary.sentenceCount);
   TEST_ASSERT_TRUE(summary.fix);
   TEST_ASSERT_TRUE(summary.satellitesInViewValid);
-  TEST_ASSERT_EQUAL_INT(11, summary.satellitesInView);
+  // The single GSV sentence lists 4 unique PRNs (03, 04, 06, 13).
+  TEST_ASSERT_EQUAL_INT(4, summary.satellitesInView);
   TEST_ASSERT_TRUE(summary.satellitesUsedValid);
   TEST_ASSERT_EQUAL_INT(8, summary.satellitesUsed);
 }
@@ -1296,8 +1421,10 @@ static void test_gsv_signal_strength_is_measured() {
   TEST_ASSERT_TRUE(s.avgSnrValid);
   TEST_ASSERT_EQUAL_INT(32, s.avgSnr);  // (40+35+22)/3 = 32 (integer)
   TEST_ASSERT_TRUE(s.gpsInViewValid);
-  TEST_ASSERT_EQUAL_INT(11, s.gpsInView);
-  TEST_ASSERT_EQUAL_INT(11, s.satellitesInView);
+  // Four PRNs are listed, so four GPS satellites are in view (PRN 06 has no C/N0
+  // but is still in view); the header "11" is NOT used for the count.
+  TEST_ASSERT_EQUAL_INT(4, s.gpsInView);
+  TEST_ASSERT_EQUAL_INT(4, s.satellitesInView);
 }
 
 static void test_gsv_all_zero_signal_reports_no_signal_data() {
@@ -1308,7 +1435,8 @@ static void test_gsv_all_zero_signal_reports_no_signal_data() {
   TEST_ASSERT_EQUAL_INT(0, s.satellitesWithSignal);
   TEST_ASSERT_FALSE(s.maxSnrValid);
   TEST_ASSERT_FALSE(s.avgSnrValid);
-  TEST_ASSERT_EQUAL_INT(9, s.satellitesInView);
+  // Two unique PRNs are in view even though neither carries a signal.
+  TEST_ASSERT_EQUAL_INT(2, s.satellitesInView);
 }
 
 static void test_gsv_per_constellation_counts() {
@@ -1317,15 +1445,17 @@ static void test_gsv_per_constellation_counts() {
   parsers::parseNmeaLine("$GLGSV,1,1,07,02,20,200,30*7A", s);
   parsers::parseNmeaLine("$GBGSV,1,1,03,03,30,300,25*7A", s);
   parsers::parseNmeaLine("$GAGSV,1,1,04,04,40,400,35*7A", s);
+  // Each sentence lists exactly ONE unique PRN; the counts come from the table,
+  // not from the (larger) per-constellation headers.
   TEST_ASSERT_TRUE(s.gpsInViewValid);
-  TEST_ASSERT_EQUAL_INT(5, s.gpsInView);
+  TEST_ASSERT_EQUAL_INT(1, s.gpsInView);
   TEST_ASSERT_TRUE(s.glonassInViewValid);
-  TEST_ASSERT_EQUAL_INT(7, s.glonassInView);
+  TEST_ASSERT_EQUAL_INT(1, s.glonassInView);
   TEST_ASSERT_TRUE(s.beidouInViewValid);
-  TEST_ASSERT_EQUAL_INT(3, s.beidouInView);
+  TEST_ASSERT_EQUAL_INT(1, s.beidouInView);
   TEST_ASSERT_TRUE(s.galileoInViewValid);
-  TEST_ASSERT_EQUAL_INT(4, s.galileoInView);
-  TEST_ASSERT_EQUAL_INT(7, s.satellitesInView);  // max across constellations
+  TEST_ASSERT_EQUAL_INT(1, s.galileoInView);
+  TEST_ASSERT_EQUAL_INT(4, s.satellitesInView);  // unique sum, one per constellation
 }
 
 // ===========================================================================
@@ -1409,7 +1539,8 @@ static void test_gsv_repeated_cycle_does_not_double_count() {
   parsers::parseNmeaLine(cycle, s);
   parsers::parseNmeaLine(cycle, s);
   TEST_ASSERT_EQUAL_INT(4, s.satellitesWithSignal);  // 4 unique, NOT 12
-  TEST_ASSERT_EQUAL_INT(4, s.signalSatCount);
+  TEST_ASSERT_EQUAL_INT(4, s.trackedSatCount);
+  TEST_ASSERT_EQUAL_INT(4, s.satellitesInView);
 }
 
 static void test_gsv_higher_cn0_updates_the_same_satellite() {
@@ -1477,6 +1608,72 @@ static void test_gsv_signal_count_never_exceeds_satellites_in_view() {
   TEST_ASSERT_TRUE(s.satellitesInViewValid);
   TEST_ASSERT_EQUAL_INT(8, s.satellitesInView);
   TEST_ASSERT_EQUAL_INT(8, s.satellitesWithSignal);
+  TEST_ASSERT_TRUE(s.satellitesWithSignal <= s.satellitesInView);
+}
+
+// ===========================================================================
+// NMEA -- multi-constellation "satellites in view" TOTAL
+//
+// The real-hardware bug: GPS=5 and GLONASS=3 were reported as "in view: 5"
+// because the code kept the LARGEST single constellation header. Every GSV
+// satellite is now tracked UNIQUELY by (constellation + PRN) and the total is
+// their sum -> 8.
+// ===========================================================================
+static void test_nmea_in_view_total_sums_across_constellations() {
+  parsers::NmeaSummary s;
+  // GPS: five unique PRNs (01..05) over two sentences.
+  parsers::parseNmeaLine(
+      "$GPGSV,2,1,05,01,10,100,30,02,20,200,31,03,30,300,32,04,40,400,33*7A", s);
+  parsers::parseNmeaLine("$GPGSV,2,2,05,05,50,500,34*7A", s);
+  // GLONASS: three unique PRNs (11..13).
+  parsers::parseNmeaLine(
+      "$GLGSV,1,1,03,11,10,100,35,12,20,200,36,13,30,300,37*7A", s);
+  TEST_ASSERT_TRUE(s.satellitesInViewValid);
+  TEST_ASSERT_EQUAL_INT(8, s.satellitesInView);  // 5 + 3, NOT the max header
+  TEST_ASSERT_EQUAL_INT(5, s.gpsInView);
+  TEST_ASSERT_EQUAL_INT(3, s.glonassInView);
+  TEST_ASSERT_EQUAL_INT(8, s.satellitesWithSignal);
+  TEST_ASSERT_TRUE(s.satellitesWithSignal <= s.satellitesInView);
+}
+
+static void test_nmea_gb_and_bd_share_one_beidou_key() {
+  parsers::NmeaSummary s;
+  // The same BeiDou PRN 07 arriving as GB and as BD must be ONE satellite.
+  parsers::parseNmeaLine("$GBGSV,1,1,01,07,10,100,30*7A", s);
+  parsers::parseNmeaLine("$BDGSV,1,1,01,07,10,100,40*7A", s);
+  TEST_ASSERT_EQUAL_INT(1, s.beidouInView);
+  TEST_ASSERT_EQUAL_INT(1, s.satellitesInView);
+  TEST_ASSERT_EQUAL_INT(40, s.maxSnr);  // highest C/N0 kept across the aliases
+}
+
+static void test_nmea_repeated_gsv_cycle_does_not_inflate_in_view() {
+  parsers::NmeaSummary s;
+  const char* cycle =
+      "$GPGSV,1,1,05,01,10,100,30,02,20,200,31,03,30,300,00,04,40,400,33,05,50,500,00*7A";
+  parsers::parseNmeaLine(cycle, s);
+  parsers::parseNmeaLine(cycle, s);
+  parsers::parseNmeaLine(cycle, s);
+  TEST_ASSERT_EQUAL_INT(5, s.satellitesInView);  // NOT 15
+  TEST_ASSERT_EQUAL_INT(3, s.satellitesWithSignal);
+}
+
+static void test_nmea_signal_less_prn_is_in_view_but_not_with_signal() {
+  parsers::NmeaSummary s;
+  // PRN 01 has an EMPTY C/N0 and PRN 02 has C/N0 00: both are in view, neither
+  // carries a usable signal.
+  parsers::parseNmeaLine("$GPGSV,1,1,02,01,10,100,,02,20,200,00*7A", s);
+  TEST_ASSERT_TRUE(s.satellitesInViewValid);
+  TEST_ASSERT_EQUAL_INT(2, s.satellitesInView);
+  TEST_ASSERT_EQUAL_INT(0, s.satellitesWithSignal);
+  TEST_ASSERT_FALSE(s.hasSignalData);
+}
+
+static void test_nmea_with_signal_never_exceeds_in_view() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine(
+      "$GPGSV,1,1,04,01,10,100,30,02,20,200,00,03,30,300,,04,40,400,45*7A", s);
+  TEST_ASSERT_EQUAL_INT(4, s.satellitesInView);
+  TEST_ASSERT_EQUAL_INT(2, s.satellitesWithSignal);  // only PRN 01 and PRN 04
   TEST_ASSERT_TRUE(s.satellitesWithSignal <= s.satellitesInView);
 }
 
@@ -1728,7 +1925,7 @@ int main(int, char**) {
 
   RUN_TEST(test_nmea_gga_reports_fix_and_satellites_used);
   RUN_TEST(test_nmea_gga_zero_quality_is_no_fix);
-  RUN_TEST(test_nmea_gsv_reports_satellites_in_view_using_the_maximum);
+  RUN_TEST(test_nmea_gsv_counts_unique_in_view_satellites);
   RUN_TEST(test_nmea_rmc_active_is_fix_and_void_is_not);
   RUN_TEST(test_nmea_ignores_non_nmea_and_unknown_sentence_types);
   RUN_TEST(test_nmea_over_long_satellite_field_is_not_wrapped);
@@ -1846,6 +2043,21 @@ int main(int, char**) {
   RUN_TEST(test_gnss_initial_power_state_text_states_off_plainly);
   RUN_TEST(test_gnss_nmea_fix_reason_never_claims_sentences_when_none_seen);
   RUN_TEST(test_gnss_ready_reason_text_distinguishes_the_two_paths);
+
+  RUN_TEST(test_gnss_latitude_five_and_six_digit_fractions_are_valid);
+  RUN_TEST(test_gnss_longitude_five_and_six_digit_fractions_are_valid);
+  RUN_TEST(test_gnss_seven_digit_fraction_is_rejected);
+  RUN_TEST(test_gnss_six_digit_boundary_minutes_must_still_be_zero);
+  RUN_TEST(test_gnss_valid_fix_does_not_leak_the_coordinate);
+  RUN_TEST(test_gnss_rejection_reason_never_contains_the_coordinate);
+  RUN_TEST(test_cgnssinfo_finds_five_and_six_digit_precision_quartet);
+  RUN_TEST(test_cgnssinfo_reason_never_contains_the_coordinate);
+  RUN_TEST(test_nmea_gsv_counts_unique_in_view_satellites);
+  RUN_TEST(test_nmea_in_view_total_sums_across_constellations);
+  RUN_TEST(test_nmea_gb_and_bd_share_one_beidou_key);
+  RUN_TEST(test_nmea_repeated_gsv_cycle_does_not_inflate_in_view);
+  RUN_TEST(test_nmea_signal_less_prn_is_in_view_but_not_with_signal);
+  RUN_TEST(test_nmea_with_signal_never_exceeds_in_view);
 
   return UNITY_END();
 }

@@ -10,7 +10,9 @@ namespace {
 // instead of an integer overflow that would wrap to a bogus (or zero) value.
 constexpr size_t kLatitudeWholeDigits = 4;     // ddmm
 constexpr size_t kLongitudeWholeDigits = 5;    // dddmm
-constexpr size_t kMaxCoordinateFractionDigits = 4;  // documented .mmmm
+// The A76XX GNSS Application Note documents ddmm.mmmmmm / dddmm.mmmmmm, so a
+// valid position may carry as many as SIX fractional digits. 1..6 is accepted.
+constexpr size_t kMaxCoordinateFractionDigits = 6;
 constexpr size_t kMaxSmallFieldDigits = 9;     // stat/tac/ci/rssi/ber
 constexpr size_t kMaxFlagDigits = 2;           // <n> (0..2 in practice)
 constexpr size_t kMaxMetricIntDigits = 6;      // alt/speed/course whole part
@@ -112,8 +114,8 @@ std::string unquote(const std::string& s) {
 }
 
 // Parse the documented coordinate field:
-//   * latitude  -> "ddmm.mmmm"  (EXACTLY 4 digits before the decimal point)
-//   * longitude -> "dddmm.mmmm" (EXACTLY 5 digits before the decimal point)
+//   * latitude  -> "ddmm.mmmmmm"  (EXACTLY 4 digits before the decimal point)
+//   * longitude -> "dddmm.mmmmmm" (EXACTLY 5 digits before the decimal point)
 // `wholeDigits` is 4 or 5 accordingly, `maxDegrees` is 90 for latitude and 180
 // for longitude.
 //
@@ -121,23 +123,29 @@ std::string unquote(const std::string& s) {
 //   * the whole part must have exactly `wholeDigits` digits -- too short, too
 //     long or non-numeric is rejected (an over-long run can never be truncated
 //     into a plausible-looking value);
-//   * the fraction is parsed digit by digit with a hard 1..4 digit cap. It is
-//     NEVER converted to an unbounded integer, so a 30-digit run cannot wrap;
+//   * the fraction is parsed digit by digit with a hard 1..6 digit cap (the
+//     A76XX format is ddmm.mmmmmm). It is NEVER converted to an unbounded
+//     integer, so a 30-digit run cannot wrap;
 //   * the result must be finite, minutes < 60 and degrees <= maxDegrees; at the
 //     90/180 boundary the minutes must be exactly zero.
+//
+// PRIVACY: on ANY failure the SAME generic reason is reported and the field's
+// own digits are NEVER copied into it. A rejected position therefore cannot leak
+// back through a log line, a report reason string or an error message.
 bool parseDdmm(const std::string& field,
                size_t wholeDigits,
                int maxDegrees,
                double& outDegrees,
                std::string& reason) {
+  static const char kInvalid[] = "coordinate precision/range invalid";
+  reason = kInvalid;
+
   if (field.empty()) {
-    reason = "empty coordinate field";
     return false;
   }
 
   const size_t dot = field.find('.');
   if (dot == std::string::npos) {
-    reason = "coordinate has no decimal point (expected ddmm.mmmm): '" + field + "'";
     return false;
   }
 
@@ -145,27 +153,20 @@ bool parseDdmm(const std::string& field,
   const std::string fracPart = field.substr(dot + 1);
 
   if (intPart.size() != wholeDigits) {
-    reason = "coordinate must have exactly " + std::to_string(wholeDigits) +
-             " digits before the decimal point: '" + field + "'";
     return false;
   }
   if (!allDigits(intPart)) {
-    reason = "coordinate whole part is not numeric: '" + field + "'";
     return false;
   }
   if (fracPart.empty() || fracPart.size() > kMaxCoordinateFractionDigits) {
-    reason = "coordinate fraction must be 1.." +
-             std::to_string(kMaxCoordinateFractionDigits) + " digits: '" + field + "'";
     return false;
   }
   if (!allDigits(fracPart)) {
-    reason = "coordinate fractional part is not numeric: '" + field + "'";
     return false;
   }
 
   int packed = 0;
   if (!toIntBounded(intPart, wholeDigits, packed)) {
-    reason = "coordinate whole part is unusable: '" + field + "'";
     return false;
   }
 
@@ -181,19 +182,15 @@ bool parseDdmm(const std::string& field,
   }
 
   if (minutes < 0.0 || minutes >= 60.0) {
-    reason = "minutes out of range in '" + field + "'";
     return false;
   }
   if (degrees > maxDegrees || (degrees == maxDegrees && minutes > 0.0)) {
-    reason = "degrees out of range in '" + field + "' (max " +
-             std::to_string(maxDegrees) + "; minutes must be 0 at the limit)";
     return false;
   }
 
   const double result = static_cast<double>(degrees) + minutes / 60.0;
   if (!std::isfinite(result) || result < 0.0 ||
       result > static_cast<double>(maxDegrees)) {
-    reason = "coordinate result out of range or not finite: '" + field + "'";
     return false;
   }
 
@@ -646,8 +643,9 @@ GnssResult parseCgpsInfo(const std::string& response, GnssFix& out) {
   std::string reason;
   double latDegrees = 0.0;
   double lonDegrees = 0.0;
-  // Latitude is the documented "ddmm.mmmm" (EXACTLY 4 digits before the dot),
-  // longitude "dddmm.mmmm" (EXACTLY 5). The fraction cap lives inside parseDdmm.
+  // Latitude is the documented "ddmm.mmmmmm" (EXACTLY 4 digits before the dot),
+  // longitude "dddmm.mmmmmm" (EXACTLY 5). The 1..6 fraction cap and the generic,
+  // coordinate-free rejection reason live inside parseDdmm.
   if (!parseDdmm(latField, kLatitudeWholeDigits, 90, latDegrees, reason)) {
     out.reason = reason;
     return GnssResult::Malformed;
@@ -773,17 +771,18 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
 // NMEA (streamed GGA / GSV / RMC)
 // ---------------------------------------------------------------------------
 
-// Record a satellite's signal into the FIXED table, keyed by (constellation, PRN),
-// so a satellite repeated across GSV cycles is counted ONCE and keeps the HIGHEST
-// C/N0 seen. Bounded: never grows beyond NmeaSummary::kMaxSignalSats.
-void recordSignalSat(NmeaSummary& summary,
-                     const std::string& constellation,
-                     int prn,
-                     int snr) {
+// Record an IN-VIEW satellite into the FIXED table, keyed by (constellation,
+// PRN). A satellite is recorded EVEN WHEN its C/N0 is empty/0 (in view but not
+// "with signal"); a repeat entry only ever RAISES its stored C/N0. Bounded:
+// never grows beyond NmeaSummary::kMaxTrackedSats.
+void recordSat(NmeaSummary& summary,
+               const std::string& constellation,
+               int prn,
+               int snr) {
   const char c0 = (constellation.size() >= 1) ? constellation[0] : '?';
   const char c1 = (constellation.size() >= 2) ? constellation[1] : '?';
-  for (int k = 0; k < summary.signalSatCount; ++k) {
-    NmeaSummary::SatSignal& e = summary.signalSats[k];
+  for (int k = 0; k < summary.trackedSatCount; ++k) {
+    NmeaSummary::SatEntry& e = summary.sats[k];
     if (e.prn == prn && e.constellation[0] == c0 && e.constellation[1] == c1) {
       if (snr > e.bestSnr) {
         e.bestSnr = snr;  // keep the highest C/N0 seen for this satellite
@@ -791,15 +790,69 @@ void recordSignalSat(NmeaSummary& summary,
       return;
     }
   }
-  if (summary.signalSatCount >= static_cast<int>(NmeaSummary::kMaxSignalSats)) {
+  if (summary.trackedSatCount >= static_cast<int>(NmeaSummary::kMaxTrackedSats)) {
     return;  // table full: stay bounded, never allocate
   }
-  NmeaSummary::SatSignal& e = summary.signalSats[summary.signalSatCount++];
+  NmeaSummary::SatEntry& e = summary.sats[summary.trackedSatCount++];
   e.constellation[0] = c0;
   e.constellation[1] = c1;
   e.constellation[2] = '\0';
   e.prn = prn;
   e.bestSnr = snr;
+}
+
+// Derive EVERY reported satellite number from the ONE unique in-view table: the
+// total, the per-constellation counts and the signal statistics. This is what
+// makes GPS(5)+GLONASS(3) report a total of 8, prevents a repeated GSV cycle
+// from inflating any count, and guarantees with-signal <= in-view.
+void recomputeSatDerived(NmeaSummary& summary) {
+  const int total = summary.trackedSatCount;
+  int withSignal = 0;
+  int gps = 0;
+  int glonass = 0;
+  int beidou = 0;
+  int galileo = 0;
+  int best = -1;
+  int sum = 0;
+  for (int k = 0; k < total; ++k) {
+    const NmeaSummary::SatEntry& e = summary.sats[k];
+    if (e.bestSnr > 0) {  // only satellites with a usable C/N0 count as "seen"
+      ++withSignal;
+      sum += e.bestSnr;
+      if (e.bestSnr > best) {
+        best = e.bestSnr;
+      }
+    }
+    const char c0 = e.constellation[0];
+    const char c1 = e.constellation[1];
+    if (c0 == 'G' && c1 == 'P') {
+      ++gps;
+    } else if (c0 == 'G' && c1 == 'L') {
+      ++glonass;
+    } else if (c0 == 'B' && c1 == 'D') {  // GB and BD are normalised to "BD"
+      ++beidou;
+    } else if (c0 == 'G' && c1 == 'A') {
+      ++galileo;
+    }
+  }
+
+  summary.satellitesInViewValid = (total > 0);
+  summary.satellitesInView = (total > 0) ? total : -1;
+  summary.satellitesWithSignal = withSignal;
+  summary.hasSignalData = (withSignal > 0);
+  summary.maxSnrValid = (withSignal > 0);
+  summary.maxSnr = (withSignal > 0) ? best : -1;
+  summary.avgSnrValid = (withSignal > 0);
+  summary.avgSnr = (withSignal > 0) ? (sum / withSignal) : -1;
+
+  summary.gpsInViewValid = (gps > 0);
+  summary.gpsInView = (gps > 0) ? gps : -1;
+  summary.glonassInViewValid = (glonass > 0);
+  summary.glonassInView = (glonass > 0) ? glonass : -1;
+  summary.beidouInViewValid = (beidou > 0);
+  summary.beidouInView = (beidou > 0) ? beidou : -1;
+  summary.galileoInViewValid = (galileo > 0);
+  summary.galileoInView = (galileo > 0) ? galileo : -1;
 }
 
 void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
@@ -849,68 +902,30 @@ void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
     // never double-counted as BeiDou.
     const std::string constellation = (talker == "GB") ? std::string("BD") : talker;
 
-    if (fields.size() > 3) {
-      int inView = 0;
-      const std::string v = trim(fields[3]);
-      if (allDigits(v) && toIntBounded(v, kMaxSmallFieldDigits, inView)) {
-        if (!summary.satellitesInViewValid || inView > summary.satellitesInView) {
-          summary.satellitesInView = inView;
-          summary.satellitesInViewValid = true;
-        }
-        if (talker == "GP") {
-          summary.gpsInView = inView;
-          summary.gpsInViewValid = true;
-        } else if (talker == "GL") {
-          summary.glonassInView = inView;
-          summary.glonassInViewValid = true;
-        } else if (talker == "GB" || talker == "BD") {
-          summary.beidouInView = inView;
-          summary.beidouInViewValid = true;
-        } else if (talker == "GA") {
-          summary.galileoInView = inView;
-          summary.galileoInViewValid = true;
-        }
-      }
-    }
-
     // Satellite blocks from field 4: <prn>,<elev>,<azim>,<snr> repeated. <snr> is
-    // the C/N0 in dBHz (empty/0 = no signal). Each satellite is recorded ONCE by
-    // (constellation + PRN) with its HIGHEST C/N0, so repeated GSV cycles cannot
-    // inflate the count (the former "satellites with a signal: 60" bug).
+    // the C/N0 in dBHz (empty/0 = in view but NO usable signal). EVERY valid PRN
+    // is recorded, so a signal-less satellite still counts as in view; the total,
+    // the per-constellation counts and the signal numbers are ALL derived from
+    // this one bounded table (see recomputeSatDerived), so a repeated GSV cycle
+    // cannot inflate any count and with-signal can never exceed in-view.
     for (size_t i = 4; i + 3 < fields.size(); i += 4) {
       const std::string prnField = trim(fields[i]);
       const std::string snrField = trim(fields[i + 3]);
       int prn = 0;
-      int snr = 0;
       if (!allDigits(prnField) ||
           !toIntBounded(prnField, kMaxSmallFieldDigits, prn) || prn <= 0) {
         continue;  // no usable satellite identity
       }
-      // Empty or 0 C/N0 is NOT a signal.
-      if (!allDigits(snrField) ||
-          !toIntBounded(snrField, kMaxSmallFieldDigits, snr) || snr <= 0 ||
-          snr > 99) {  // documented C/N0 range is 0..99 dBHz
-        continue;
+      int snr = 0;
+      if (!(allDigits(snrField) &&
+            toIntBounded(snrField, kMaxSmallFieldDigits, snr) && snr > 0 &&
+            snr <= 99)) {  // documented C/N0 range is 0..99 dBHz
+        snr = 0;  // empty/0/out-of-range C/N0: in view, but not a signal
       }
-      recordSignalSat(summary, constellation, prn, snr);
+      recordSat(summary, constellation, prn, snr);
     }
 
-    // Derive the reported values from the UNIQUE table only.
-    int best = -1;
-    int sum = 0;
-    for (int k = 0; k < summary.signalSatCount; ++k) {
-      const int s = summary.signalSats[k].bestSnr;
-      sum += s;
-      if (s > best) {
-        best = s;
-      }
-    }
-    summary.satellitesWithSignal = summary.signalSatCount;
-    summary.hasSignalData = (summary.signalSatCount > 0);
-    summary.maxSnrValid = (summary.signalSatCount > 0);
-    summary.maxSnr = (summary.signalSatCount > 0) ? best : -1;
-    summary.avgSnrValid = (summary.signalSatCount > 0);
-    summary.avgSnr = (summary.signalSatCount > 0) ? (sum / summary.signalSatCount) : -1;
+    recomputeSatDerived(summary);
     return;
   }
 

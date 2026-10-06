@@ -1,17 +1,16 @@
 # Device Test Checklist — ESP32-S3-A7670E-4G diagnostics
 
-> **Status: PERFORMED ON HARDWARE (2026-10-05, COM3).** The firmware was flashed
-> and run on a real Waveshare ESP32-S3-A7670E-4G board. Modem, SIM, network and
-> the GNSS power/port/NMEA path all worked; GNSS saw GGA/GSV/RMC with 17
-> satellites in view but **no fix within the 600 s bounded search** in an
-> office/near-window setting. An **open-sky fix test is still pending**. The
-> firmware **does compile** (PlatformIO `pio run` → `[SUCCESS]`) and
-> **140 hardware-free host tests pass** (`pio test -e native`). A new
-> **read-only packet-data stage** (`AT+CGATT?`, `AT+CGDCONT?`, `AT+CGACT?`,
-> `AT+CNACT?`) and a **bounded HTTP transport check** (single `GET` to a fixed
-> URL; status code + response length only) have been added; APN values and
-> assigned IP addresses are masked. The recorded values are in §7 "Real hardware
-> result (2026-10-05)" below.
+> **Status: PERFORMED ON HARDWARE (2026-10-05, COM3; near-window fix test
+> 2026-10-06, COM5).** The firmware was flashed and run on a real Waveshare
+> ESP32-S3-A7670E-4G board. Modem, SIM, network, the GNSS power/port/NMEA path,
+> the read-only packet-data stage and the bounded HTTP transport check all
+> worked. The 2026-10-05 office/near-window run saw GGA/GSV/RMC with 17
+> satellites in view but no fix inside the 600 s bounded search; the 2026-10-06
+> near-window run produced a **validated GNSS fix** (`AT+CGPSINFO`) with **25
+> satellites in view** (GPS 15, GLONASS 9, Galileo 1), **10 used** and **16
+> unique satellites with signal** (C/N0 max/avg 42/33 dBHz). The firmware **does
+> compile** (PlatformIO `pio run` → `[SUCCESS]`) and **183 hardware-free host
+> tests pass** (`pio test -e native`). The recorded values are in §7-§10 below.
 
 The firmware under test prints a single, bounded diagnostic run after every
 boot. Every exchange is bounded in **time** and in **bytes**, so it never loops
@@ -55,9 +54,10 @@ of about **3 minutes** (full arithmetic in §5.1 of
 
 - [x] `pio run` → builds without errors — **verified** (`[SUCCESS]`, see
       [`hardware-verification.md`](hardware-verification.md#8-build-verification-status))
-- [x] `pio test -e native` → 140/140 hardware-free host tests pass — **verified**
+- [x] `pio test -e native` → 183/183 hardware-free host tests pass — **verified**
       (see [`hardware-verification.md`](hardware-verification.md#82-hardware-free-host-tests))
-- [ ] `pio run --target upload` (add `--upload-port COMx` if needed)
+- [x] `pio run --target upload` — **verified on hardware** (COM5, 2026-10-06;
+      esptool reported `Hash of data verified.` for every written region)
 - [ ] Open the monitor: `pio device monitor -b 115200`
 - [ ] (If flashing fails: hold **BOOT**, press **RESET**, release **RESET**,
       then release **BOOT** to force download mode)
@@ -332,5 +332,54 @@ problem. The bounded 10-minute search also produced **no fix in 19 rounds /
 value was a **repeated-GSV counting error**, now fixed by **unique
 (constellation + PRN) counting** and **confirmed on the device as 2**. The
 **measured-aware Summary** was also confirmed on the device: results measured
-before a later condition kept their real PASS/FAIL/UNKNOWN values. The
-**open-sky test will be done at home with a laptop**.
+before a later condition kept their real PASS/FAIL/UNKNOWN values.
+
+---
+
+## 10. Near-window GNSS fix result (2026-10-06, COM5)
+
+Real-hardware run of this firmware, flashed over **COM5** (esptool reported
+`Hash of data verified.` for every written region). The GNSS engine reached
+**READY** after `AT+CGNSSPWR=1`, and a **validated fix** was obtained. The
+multi-constellation satellite counting, the 5/6-digit coordinate parser fix and
+the GNSS readiness flow were all confirmed on the device. **No coordinate was
+printed** (all coordinates are masked).
+
+| Check | Observed | Pass? |
+|---|---|---|
+| GNSS engine readiness (`AT+CGNSSPWR=1` → `+CGNSSPWR: READY!`) | **READY** | PASS |
+| GNSS fix (`AT+CGPSINFO`) | **validated FIX** (coordinates masked; a **5-digit** coordinate was accepted) | PASS |
+| NMEA sentences seen | **GGA=yes, GSV=yes, RMC=yes** | PASS |
+| Satellites in view | **25** (GPS=15, GLONASS=9, Galileo=1) | PASS |
+| Satellites used for fix | **10** | PASS |
+| Unique satellites with signal | **16** | PASS |
+| C/N0 max / avg | **42 / 33 dBHz** | PASS |
+| NMEA fix | **yes** | PASS |
+| Antenna aux supply (`AT+CVAUXS?`) / aux voltage (`AT+CVAUXV?`) | **ON / 3000 mV** | PASS |
+| Bounded 10-minute fix search | **SKIP** (a fix was already obtained) | — |
+| `AT+CGNSSINFO` field layout | non-empty payload, but the current parser found **no valid quartet** → recorded as a **separate parser-compatibility item**; **not** a hardware GNSS fault and does **not** invalidate the validated fix | UNKNOWN (follow-up) |
+
+Recorded values:
+
+```
+GNSS engine            : READY
+CGPSINFO               : validated FIX (coordinates masked)
+NMEA sentences         : GGA=yes GSV=yes RMC=yes
+Satellites in view     : 25 (GPS=15, GLONASS=9, Galileo=1)
+Satellites used        : 10
+Unique sats w/ signal  : 16
+C/N0 max / avg         : 42 / 33 dBHz
+NMEA fix               : yes
+Antenna supply         : ON / 3000 mV
+10-min fix search      : SKIP (fix already obtained)
+Coordinates printed    : none (masked)
+```
+
+Interpretation: with a better sky view the GNSS path produced a **real fix**, so
+the earlier "no fix" was a satellite-signal / visibility situation, not a query
+or firmware-support problem. The multi-constellation total (15 + 9 + 1 = 25)
+confirms the **unique (constellation + PRN)** counting on the device, and the
+accepted 5-digit coordinate confirms the **1..6-digit precision** parser fix. The
+`AT+CGNSSINFO` answer needs a **separate parser-compatibility review** for its
+firmware-specific field layout; it is recorded as a follow-up and does **not**
+call the hardware fix into question. Coordinates are never printed (masked).

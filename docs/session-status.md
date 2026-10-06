@@ -21,6 +21,11 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
 - **Donanım testi ve yükleme yapılmadı.** Bu kayıt bir cihaz testi/onayı değildir.
 - Önceki test sonuçları güncel dosyaların doğrulaması sayılmamalı; aşağıdaki
   sonuçlar yalnızca bu oturumda, bu çalışma kopyası üzerinde alınmıştır.
+- **Son oturum (2026-10-06, COM5):** Koordinat kesri 1..6 basamağa genişletildi
+  ve reddetme nedenleri koordinat-ücretsiz hale getirildi; çoklu constellation
+  "satellites in view" toplamı benzersiz (constellation + PRN) tabloya taşındı.
+  **Gerçek donanım testi ve COM5'e yükleme yapıldı; validated GNSS FIX alındı.**
+  Ayrıntı, aşağıda `Kapsam Dışı / Not` öncesindeki bölümdedir.
 
 ## GNSS hız birimi ve isteğe bağlı ölçüm geçerliliği (bu oturumda yapıldı)
 
@@ -373,6 +378,64 @@ olarak raporlandı (PASS değil).
 - `git diff --check`: **temiz**.
 - **Upload/commit/push yapılmadı.** Yukarıdaki sonuçlar host testleri ve derleme
   sonuçlarıdır; gerçek modem/GNSS davranışını yeniden doğrulamaz.
+
+## Koordinat doğrulama + benzersiz in-view sayımı — gerçek donanım sonucu (2026-10-06, COM5)
+
+### Kod değişiklikleri (bu oturumda)
+
+- **Koordinat parser düzeltmesi:** `AT+CGPSINFO` / `AT+CGNSSINFO` için latitude
+  `ddmm.mmmmmm`, longitude `dddmm.mmmmmm` biçiminde kesir artık **1..6 basamak**
+  kabul edilir. Önceki 1..4 kısıtı, gerçek `3826.28853` gibi 5 basamaklı geçerli
+  bir koordinatı yanlış reddediyordu.
+- Derece/dakika aralık doğrulaması korunur: latitude `0..90`, longitude `0..180`,
+  dakika `0..<60`; sınır derecede (90/180) dakika tam sıfır olmalıdır.
+- **Mahremiyet:** Reddedilen bir koordinatın rakamları artık hiçbir reason/log/
+  hata metnine konmaz; yalnızca genel bir neden kullanılır
+  (`coordinate precision/range invalid`). Koordinatlar `Report` içinde tutulmaz
+  ve Summary'de yazdırılmaz.
+- **Çoklu constellation "satellites in view" toplamı:** Görüşteki uydular
+  benzersiz `(constellation + PRN)` ile **tek sabit boyutlu tabloda** takip
+  edilir; toplam ve GPS/GLONASS/BeiDou/Galileo sayıları bu tablodan türetilir.
+  C/N0 boş/0 olsa bile geçerli PRN in-view sayılır; `GB`/`BD` tek BeiDou
+  anahtarına normalize edilir; tekrarlanan GSV çevrimleri toplamı şişirmez ve
+  `satellitesWithSignal <= satellitesInView` garanti edilir.
+
+### Gerçek donanım sonucu (2026-10-06, COM5 — açık gökyüzü / pencere kenarı)
+
+- **GNSS engine: READY** (`AT+CGNSSPWR=1` sonrası `+CGNSSPWR: READY!`).
+- **`AT+CGPSINFO`: validated FIX** (koordinatlar maskeli; terminale koordinat
+  yazılmadı). **5 basamaklı koordinat geçerli fix olarak kabul edildi.**
+- **NMEA: GGA=yes, GSV=yes, RMC=yes.**
+- **satellites in view: 25** → GPS=15, GLONASS=9, Galileo=1
+  (çoklu constellation benzersiz toplamı cihazda doğrulandı: 15+9+1 = 25).
+- **satellites used for fix: 10.**
+- **unique satellites with signal: 16.**
+- **C/N0 max/avg: 42/33 dBHz.**
+- **NMEA fix: yes.**
+- **GNSS antenna supply: ON / 3000 mV.**
+- **10-minute fix search: SKIP** (fix zaten alınmıştı; arama çalıştırılmadı).
+- Koordinatlar hiçbir log satırında gösterilmedi.
+- **GNSS hazır-olma (readiness) akışı doğrulandı.**
+- **Ayrı uyumluluk takibi (donanım arızası DEĞİL):** `AT+CGNSSINFO` boş olmayan
+  bir payload döndürdü ancak mevcut parser geçerli bir
+  `<lat>,<N/S>,<long>,<E/W>` quartet bulamadı. Bu, firmware'e özgü
+  `AT+CGNSSINFO` biçimi için **ayrı bir parser uyumluluk incelemesi** olarak
+  kaydedilir; **donanım GNSS arızası olarak yorumlanmaz** ve **doğrulanmış
+  donanım fix sonucunu geçersiz kılmaz** (fix `AT+CGPSINFO` + NMEA üzerinden
+  doğrulandı).
+
+### Host testleri ve derleme (bu oturumda)
+
+- `platformio test -e native`: **183/183 PASSED** (test_at_client 28,
+  test_parsers 155). 5/6 basamaklı koordinat geçerliliği, 7 basamak reddi,
+  aralık/sınır reddi, koordinat sızdırmama, `AT+CGNSSINFO` 5/6 basamak dörtlü
+  bulma, GPS 5 + GLONASS 3 → toplam 8, tekrar çevrimde şişmeme, sinyalsiz PRN'in
+  in-view ama with-signal olmaması ve `with-signal <= in-view` testleri eklendi.
+- `platformio run -e esp32-s3-a7670e-4g`: **SUCCESS**
+  (RAM %5.7 ≈ 18544/327680 B, Flash %10.3 ≈ 345057/3342336 B).
+- **COM5'e yükleme yapıldı**; esptool dört flash bölgesinde de
+  `Hash of data verified.` bildirdi.
+- `git diff --check`: **temiz**.
 
 ## Kapsam Dışı / Not
 

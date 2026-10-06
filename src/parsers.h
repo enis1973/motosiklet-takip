@@ -16,10 +16,13 @@
 //     that answered does not imply that the modem is registered.
 //   * CSQ: 99 means "signal unknown" -- not "not attached".
 //   * GNSS: +CGPSINFO fields are parsed and range-checked. The coordinate
-//     formats are validated separately (ddmm.mmmm for latitude, dddmm.mmmm for
-//     longitude), the fraction is parsed with a fixed digit cap instead of an
-//     unbounded integer conversion, and every numeric conversion is
-//     overflow-checked. Empty, missing or malformed data never yields a FIX.
+//     formats are validated separately (ddmm.mmmmmm for latitude, dddmm.mmmmmm
+//     for longitude): 1..6 fraction digits are accepted, the degree and minute
+//     ranges are enforced (latitude 0..90, longitude 0..180, minutes 0..<60, and
+//     zero minutes at the 90/180 boundary), and the fraction is parsed with a
+//     fixed digit cap instead of an unbounded integer conversion. A rejected
+//     coordinate NEVER echoes its own digits into the reason/log path.
+//     Empty, missing or malformed data never yields a FIX.
 //   * Numbers: an over-long or non-numeric field is REJECTED (reported as not
 //     measured / UNKNOWN). It is never wrapped by integer overflow and is never
 //     silently read as 0.
@@ -236,37 +239,45 @@ struct NmeaSummary {
   bool sawRmc = false;
   int sentenceCount = 0;  // recognised GGA/GSV/RMC sentences
   bool satellitesInViewValid = false;
-  int satellitesInView = -1;  // max <sats in view> seen across GSV sentences
+  int satellitesInView = -1;  // UNIQUE constellation+PRN satellites seen in GSV
   bool satellitesUsedValid = false;
   int satellitesUsed = -1;    // <num sats used> from the GGA sentence
   bool fix = false;           // GGA quality > 0, or RMC status == 'A'
 
-  // --- Signal strength from GSV (READ-ONLY; no coordinates are kept) --------
+  // --- Satellite tracking from GSV (READ-ONLY; no coordinates are kept) -----
   // A GSV sentence is "<prn>,<elev>,<azim>,<snr>" repeated after the header.
-  // <snr> is the C/N0 in dBHz (empty or 0 = no signal). Satellites are counted
-  // by UNIQUE identity (constellation + PRN), so the same satellite repeated
-  // across GSV cycles is counted ONCE, and each entry keeps the HIGHEST valid
-  // C/N0 seen for it. Storage is a FIXED-size table (no dynamic/unbounded record).
+  // <snr> is the C/N0 in dBHz (empty or 0 = no usable signal). EVERY satellite
+  // with a valid PRN is an IN-VIEW satellite -- even when its C/N0 is empty/0,
+  // exactly as the constellation "<sats in view>" header counts it.
+  //
+  // Satellites are tracked by UNIQUE identity (constellation + PRN) in ONE
+  // fixed-size table, so the same satellite repeated across GSV cycles (and the
+  // same PRN reused by a different constellation) is counted ONCE, and each
+  // entry keeps the HIGHEST C/N0 seen for it. satellitesInView and EVERY
+  // per-constellation count are DERIVED from this one table, so GPS(5) +
+  // GLONASS(3) reports a TOTAL of 8 -- never the largest single constellation
+  // header. satellitesWithSignal can therefore never exceed satellitesInView.
+  // Storage is FIXED (no dynamic/unbounded record).
   bool hasSignalData = false;    // at least one UNIQUE satellite had C/N0 > 0
-  int satellitesWithSignal = 0;  // UNIQUE satellites with C/N0 > 0
+  int satellitesWithSignal = 0;  // UNIQUE satellites with C/N0 > 0 (<= in view)
   bool maxSnrValid = false;
   int maxSnr = -1;               // highest per-satellite C/N0 (dBHz)
   bool avgSnrValid = false;
   int avgSnr = -1;               // average of the per-satellite best C/N0 (dBHz)
 
-  // Fixed, bounded table of unique satellites that carried a signal.
-  static constexpr size_t kMaxSignalSats = 64;
-  struct SatSignal {
+  // Fixed, bounded table of UNIQUE in-view satellites (C/N0 may be 0).
+  static constexpr size_t kMaxTrackedSats = 128;
+  struct SatEntry {
     char constellation[3];  // normalised 2-letter key, e.g. "GP","GL","BD","GA"
     int prn;                // satellite id within the constellation
-    int bestSnr;            // highest C/N0 (dBHz) seen for this satellite
+    int bestSnr;            // highest C/N0 (dBHz) seen; 0 = in view, no signal
   };
-  SatSignal signalSats[kMaxSignalSats] = {};
-  int signalSatCount = 0;  // number of UNIQUE satellites carrying a signal
+  SatEntry sats[kMaxTrackedSats] = {};
+  int trackedSatCount = 0;  // number of UNIQUE in-view satellites (bounded)
 
-  // Per-constellation satellites-in-view, taken from the GSV talker prefix
+  // Per-constellation UNIQUE satellites-in-view, DERIVED from the table above
   // (GP = GPS, GL = GLONASS, GB/BD = BeiDou, GA = Galileo). "Valid" means at
-  // least one GSV sentence of that constellation carried a <sats in view> field.
+  // least one satellite of that constellation was tracked.
   bool gpsInViewValid = false;
   int gpsInView = -1;
   bool glonassInViewValid = false;

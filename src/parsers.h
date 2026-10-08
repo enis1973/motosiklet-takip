@@ -442,6 +442,85 @@ struct HttpAction {
 bool parseHttpAction(const std::string& response, HttpAction& out);
 
 // ---------------------------------------------------------------------------
+// TLS / certificate READ-ONLY query parsers (A76XX AT manual, chapter 19)
+// ---------------------------------------------------------------------------
+//
+// The A76XX HTTP(S) service selects a TLS context with
+//   AT+HTTPPARA="SSLCFG",<sslcfg_id>          (default <sslcfg_id> = 0)
+// and a context is configured with AT+CSSLCFG. Everything below only READS the
+// current configuration; NOTHING here writes a context, a certificate or the
+// clock, and no HTTPS request is made.
+//
+// Documented read forms (A76XX AT Command Manual V1.09):
+//   AT+CSSLCFG=<ssl_ctx_index> -> +CSSLCFG:<idx>,<sslversion>,<authmode>,
+//       <ignorelocaltime>,<negotiatetime>,<ca_file>,<clientcert_file>,
+//       <clientkey_file>,<password_file>,<enableSNI_flag>
+//   AT+CCLK?                   -> +CCLK:"yy/MM/dd,hh:mm:ss+zz"
+//   AT+CCERTLIST               -> [+CCERTLIST:"<file_name>" ...]
+//
+// CORRECTION (important): <ca_file> is a certificate FILE NAME (.pem/.der,
+// 5..108 CHARACTERS long), for example "ca.pem". It is NOT a numeric index; the
+// "5..108" in the manual is the FILE NAME LENGTH range, not a value to pass.
+
+// AT+CSSLCFG=<idx> -- the TLS context a "SSLCFG" id points at.
+//   <sslversion>     : 0=SSL3.0, 1=TLS1.0, 2=TLS1.1, 3=TLS1.2, 4=All
+//   <authmode>       : 0=none, 1=server (root CA needed), 2=server+client, 3=client
+//   <ignorelocaltime>: 0=check the certificate against the modem clock, 1=ignore
+//   <negotiatetime>  : 10..300 seconds
+//   <enableSNI_flag> : 0=SNI off, 1=SNI on
+struct CsslcfgContext {
+  bool present = false;      // a "+CSSLCFG:" line was found
+  bool parsed = false;       // the numeric core fields were usable
+  int index = -1;            // <ssl_ctx_index>
+  int sslversion = -1;       // -1 when absent/invalid
+  int authmode = -1;         // -1 when absent/invalid
+  int ignorelocaltime = -1;  // -1 when absent/invalid
+  int negotiatetime = -1;    // seconds, -1 when absent/invalid
+  std::string caFile;        // <ca_file> FILE NAME; empty = none assigned
+  std::string clientCertFile;
+  std::string clientKeyFile;
+  std::string passwordFile;
+  int enableSni = -1;        // -1 when absent/invalid
+  std::string detail;
+
+  // A CA file name is actually assigned to this context. This is the ONLY thing
+  // that can enable server-certificate verification (together with authmode
+  // 1..3); authmode 0 never verifies anything.
+  bool caAssigned() const { return !caFile.empty(); }
+};
+
+bool parseCsslcfg(const std::string& response, CsslcfgContext& out);
+
+// AT+CCLK? -- the modem real-time clock. `<time>` is "yy/MM/dd,hh:mm:ss+zz"
+// (the sign before zz may be '+' or '-').
+struct ModemClock {
+  bool present = false;  // a "+CCLK:" line was found
+  bool parsed = false;   // the payload matched the documented format
+  std::string clock;     // the raw payload (surrounding quotes stripped)
+  bool looksUnset = false;  // HEURISTIC: the documented power-on default
+                            // (year 80 and 00:00:00) -- a hint, never a proof
+  std::string detail;
+};
+
+bool parseCclk(const std::string& response, ModemClock& out);
+
+// AT+CCERTLIST -- the certificate files stored on the module. When no
+// certificate is stored the module answers with a bare "OK" and NO
+// "+CCERTLIST:" line, so an empty list is NOT an error (the caller decides).
+struct CertList {
+  size_t lineCount = 0;            // "+CCERTLIST:" lines seen
+  bool wellFormed = false;         // every line carried a non-empty file name
+  std::vector<std::string> files;  // the file names, in order
+  std::string detail;
+};
+
+bool parseCertList(const std::string& response, CertList& out);
+
+// Human-readable text for the numeric TLS fields (reporting only).
+const char* sslVersionText(int v);
+const char* sslAuthModeText(int m);
+
+// ---------------------------------------------------------------------------
 // GNSS antenna / configuration READ-ONLY query parsers
 // ---------------------------------------------------------------------------
 //

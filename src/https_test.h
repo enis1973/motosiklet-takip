@@ -1,0 +1,158 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "at_client.h"
+
+// ---------------------------------------------------------------------------
+// Bounded HTTPS reachability diagnostic (Arduino-free).
+//
+// This is a SEPARATE, opt-in test (its own PlatformIO environment). It does NOT
+// track and it does NOT send any position, device identifier, APN or IMEI.
+//
+// What it does, and only this:
+//   * a bounded AT handshake (fixed commands "AT" / "ATE0");
+//   * a READ-ONLY packet-data precondition check (AT+CGATT? / AT+CGACT?): it
+//     never activates/deactivates a context and never writes/changes the APN;
+//   * ONE bounded HTTP GET to a FIXED https:// web root:
+//       AT+HTTPINIT -> AT+HTTPPARA="URL",<fixed url> -> AT+HTTPACTION=0
+//       -> bounded wait for the +HTTPACTION URC -> interpret the status code
+//       -> AT+HTTPTERM on every non-desynchronised exit path.
+//
+// Honesty / safety rules encoded here:
+//   * the fixed URL is the ONLY thing requested; no query string, no device id
+//     and no coordinates are ever added. The URL is NEVER logged: the caller
+//     prints only the status code and the test stage;
+//   * every command and the URC wait are bounded (time + bytes, in AtClient);
+//   * after a lost-sync (desync) latch NOTHING further is transmitted;
+//   * reaching an HTTP status over https:// proves the round trip only. It does
+//     NOT prove that the server certificate (CA chain + hostname) was verified
+//     by the modem. The two are ALWAYS reported separately, and verification is
+//     never disabled to force a pass.
+//
+// HTTPS is requested via the module's HTTP service by using an https:// URL.
+// The EXACT A76XX HTTPS/SSL command (if any) and the certificate-verification
+// configuration MUST be taken from the official A76XX AT manual and confirmed on
+// the device; they are deliberately NOT hard-coded here, because such commands
+// differ between SIMCom families and must never be assumed.
+// ---------------------------------------------------------------------------
+
+namespace httpstest {
+
+// Outcome of one HTTPS attempt. Mirrors the project's summary vocabulary.
+enum class Outcome { Pass, Fail, Skip, Unknown };
+
+// Bounded parameters, injected by the caller so this module stays Arduino-free
+// and fully host-testable (like AtClient's Limits).
+struct Plan {
+  std::string url;                 // fixed https:// web root (never logged here)
+  // When >= 0 the HTTP service is bound to this TLS context with the documented
+  // AT+HTTPPARA="SSLCFG",<id> of the A76XX AT manual (chapter 16/19). -1 leaves
+  // the module default (context 0) unchanged.
+  int sslCfgId = -1;
+  uint32_t handshakeTimeoutMs = 2000;
+  uint8_t handshakeTries = 5;
+  uint32_t commandTimeoutMs = 5000;
+  uint32_t urcTimeoutMs = 30000;   // bounded wait for the +HTTPACTION URC
+  uint8_t retries = 1;             // ADDITIONAL attempts per command (clamped)
+};
+
+// Everything the caller needs to report the test WITHOUT the URL.
+struct Result {
+  bool ran = false;
+  bool handshakeOk = false;
+  bool attached = false;             // AT+CGATT? read-only
+  bool contextActive = false;        // AT+CGACT? read-only (an active context)
+  bool precheckInconclusive = false; // a precondition query did not complete
+  bool httpInitOk = false;
+  bool sslCfgSetOk = false;          // AT+HTTPPARA="SSLCFG",<id> was accepted
+  bool urlSetOk = false;
+  bool actionAccepted = false;       // AT+HTTPACTION returned a terminal OK
+  bool urcSeen = false;              // a +HTTPACTION line was seen
+  bool parsed = false;               // that line carried a usable status
+  int status = -1;                   // HTTP status code (0 = request failed)
+  int datalen = -1;                  // response body length in bytes (body unread)
+  bool termSent = false;             // AT+HTTPTERM was transmitted
+  bool termOk = false;               // and confirmed with a terminal OK
+  bool desynced = false;             // the AT channel lost sync (nothing sent after)
+
+  // Transport reachability ONLY ("a valid HTTP status came back over the https
+  // URL"). Certificate verification is a SEPARATE, hardware-confirmed statement
+  // and is never inferred from this outcome.
+  Outcome tlsTransport = Outcome::Skip;
+  std::string reason;
+};
+
+// Optional progress callback: invoked once per stage with a short, URL-free
+// stage name (for serial logging). May be nullptr.
+using StageFn = void (*)(void* ctx, const char* stage);
+
+// Runs the bounded HTTPS diagnostic. Never sends coordinates/device id; only a
+// fixed URL GET. Cleans up via AT+HTTPTERM on every non-desync path. Sends
+// nothing after a desync latch.
+void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage = nullptr,
+         void* ctx = nullptr);
+
+const char* outcomeText(Outcome o);
+
+// ---------------------------------------------------------------------------
+// READ-ONLY TLS precheck (A76XX AT manual, chapter 19)
+// ---------------------------------------------------------------------------
+//
+// A SEPARATE, bounded, READ-ONLY stage that runs BEFORE any HTTPS request. It
+// sends EXACTLY three queries and NOTHING else:
+//   AT+CSSLCFG=0   -- read the default TLS context (the one the HTTP service
+//                     uses when AT+HTTPPARA="SSLCFG",<id> was never set)
+//   AT+CCLK?       -- read the modem real-time clock
+//   AT+CCERTLIST   -- list the certificate files stored on the module
+//
+// Rules: no SSL/certificate/clock is ever WRITTEN; NO HTTPS request (no
+// AT+HTTPINIT / AT+HTTPPARA / AT+HTTPACTION) is sent; every wait is bounded;
+// after a lost-sync (desync) latch NOTHING further is transmitted.
+//
+// The precheck only REPORTS the current configuration; it fixes nothing. It
+// exists so a later 715 (TLS handshake failure) can be explained: it shows the
+// TLS version, whether the server certificate is verified (authmode + CA),
+// whether the modem-clock check is on, and whether SNI is enabled.
+struct TlsPrecheck {
+  bool ran = false;
+  bool handshakeOk = false;
+  bool desynced = false;
+
+  // AT+CSSLCFG=0
+  bool sslcfgRead = false;     // the command returned a terminal OK
+  bool sslcfgPresent = false;  // a "+CSSLCFG:" line was seen
+  bool sslcfgParsed = false;   // the numeric core fields were usable
+  int contextIndex = 0;        // the index read (always 0 in this stage)
+  int sslversion = -1;         // 0..4, -1 = unknown
+  int authmode = -1;           // 0..3, -1 = unknown
+  int ignorelocaltime = -1;    // 0/1, -1 = unknown
+  int negotiatetime = -1;      // seconds, -1 = unknown
+  std::string caFile;          // <ca_file> FILE NAME; empty = not assigned
+  int enableSni = -1;          // 0/1, -1 = unknown
+  bool caAssigned = false;     // a CA file name is assigned
+
+  // AT+CCLK?
+  bool clockRead = false;
+  bool clockParsed = false;
+  std::string clock;             // raw "yy/MM/dd,hh:mm:ss+zz"
+  bool clockLooksUnset = false;  // heuristic (year 80, 00:00:00)
+
+  // AT+CCERTLIST
+  bool certListRead = false;  // the command returned a terminal OK
+  size_t certCount = 0;       // certificate files listed (0 = none)
+  bool certListWellFormed = false;
+  std::string certListDetail;
+
+  bool precheckInconclusive = false;  // a query could not complete (read-only)
+  std::string reason;
+};
+
+// Runs the bounded, read-only TLS precheck. Never writes anything and never
+// sends an HTTPS request. Sends nothing after a desync latch.
+void runTlsPrecheck(AtClient& at, const Plan& plan, TlsPrecheck& out,
+                    StageFn onStage = nullptr, void* ctx = nullptr);
+
+}  // namespace httpstest

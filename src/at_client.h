@@ -87,6 +87,21 @@ class AtClient {
   // attribute afterwards. Returns true only on a terminal "OK".
   bool sendWhileBusy(const char* command, std::string& response, uint32_t timeoutMs);
 
+  // Downloads a payload that uses the module's ">" prompt flow (AT+CCERTDOWN).
+  // Sends `command`, waits up to `promptTimeoutMs` for the '>' prompt, then
+  // writes EXACTLY `len` bytes and waits up to `resultTimeoutMs` for the
+  // terminal result. Returns true only on a terminal "OK".
+  //
+  // Safety: at most `len` bytes are ever transmitted; a missing prompt latches
+  // the desynchronised state (nothing is transmitted afterwards), because the
+  // module may be silently waiting for data that would desynchronise the link.
+  bool sendDataAfterPrompt(const char* command,
+                           const uint8_t* data,
+                           size_t len,
+                           std::string& response,
+                           uint32_t promptTimeoutMs,
+                           uint32_t resultTimeoutMs);
+
   // Human-readable description of the most recent failure ("" when successful).
   const std::string& lastError() const { return _lastError; }
 

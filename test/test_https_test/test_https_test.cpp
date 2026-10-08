@@ -1,0 +1,902 @@
+// ---------------------------------------------------------------------------
+// Hardware-free tests for src/https_test.cpp.
+//
+// Run with:  pio test -e native
+//
+// A scripted in-memory stream plus a simulated clock drive the bounded HTTPS
+// diagnostic without a modem. The tests encode the safety rules:
+//   * only a FIXED url is requested; no device id and no coordinates appear in
+//     ANY transmitted byte;
+//   * the packet-data preconditions are READ-ONLY (no context is activated, no
+//     HTTP command is sent when they are not met);
+//   * every command and the +HTTPACTION URC wait are bounded;
+//   * the HTTP service is cleaned up (AT+HTTPTERM) on the non-desync paths;
+//   * after a lost-sync (desync) NOTHING further is transmitted;
+//   * an HTTP status over https:// is reported as transport reachability only --
+//     the module NEVER asserts that the certificate was verified.
+// ---------------------------------------------------------------------------
+
+#include <unity.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "at_client.h"
+#include "at_stream.h"
+#include "gnss_time.h"
+#include "https_test.h"
+#include "isrg_root_x2_pem.h"
+#include "time_feed.h"
+#include "tls_context.h"
+
+namespace {
+
+// --- Simulated time --------------------------------------------------------
+uint32_t g_now = 0;
+uint32_t mockNow() { return g_now; }
+void mockDelay(uint32_t ms) { g_now += ms; }
+
+// --- Scripted stream -------------------------------------------------------
+class ScriptedStream : public at::ByteStream {
+ public:
+  struct Rule {
+    std::string token;
+    std::string response;
+    uint32_t afterMs;
+    std::string afterText;
+    bool exact;
+    bool once;
+  };
+
+  void begin() override {}
+
+  // Rules are matched IN ORDER on the transmitted command. `exact` matches the
+  // whole command (needed for the bare "AT" handshake); otherwise a prefix of
+  // the command is matched. Add the most specific tokens first.
+  void addRule(const std::string& token,
+               const std::string& response,
+               uint32_t afterMs = 0,
+               const std::string& afterText = std::string(),
+               bool exact = false,
+               bool once = false) {
+    Rule r;
+    r.token = token;
+    r.response = response;
+    r.afterMs = afterMs;
+    r.afterText = afterText;
+    r.exact = exact;
+    r.once = once;
+    _rules.push_back(r);
+  }
+
+  int available() override {
+    fire();
+    return static_cast<int>(_rx.size() - _pos);
+  }
+
+  int read() override {
+    g_now += 1;  // time passes while bytes are shifted out
+    fire();
+    if (_pos >= _rx.size()) {
+      return -1;
+    }
+    return static_cast<unsigned char>(_rx[_pos++]);
+  }
+
+  void write(const char* data, size_t len) override {
+    _tx.append(data, len);
+    const std::string chunk(data, len);
+    for (size_t i = 0; i < _rules.size(); ++i) {
+      const Rule r = _rules[i];
+      const bool match =
+          r.exact ? (chunk == r.token)
+                  : (chunk.size() >= r.token.size() &&
+                     chunk.compare(0, r.token.size(), r.token) == 0);
+      if (match) {
+        _rx += r.response;
+        if (r.afterMs > 0) {
+          _sched.push_back({g_now + r.afterMs, r.afterText, false});
+        }
+        if (r.once) {
+          _rules.erase(_rules.begin() + static_cast<long>(i));
+        }
+        break;
+      }
+    }
+  }
+
+  const std::string& tx() const { return _tx; }
+
+ private:
+  struct Scheduled {
+    uint32_t atMs;
+    std::string text;
+    bool fired;
+  };
+
+  void fire() {
+    for (size_t i = 0; i < _sched.size(); ++i) {
+      if (!_sched[i].fired && g_now >= _sched[i].atMs) {
+        _rx += _sched[i].text;
+        _sched[i].fired = true;
+      }
+    }
+  }
+
+  std::string _rx;
+  size_t _pos = 0;
+  std::string _tx;
+  std::vector<Rule> _rules;
+  std::vector<Scheduled> _sched;
+};
+
+at::Limits testLimits() {
+  at::Limits limits;
+  limits.maxLineBytes = 128;
+  limits.maxResponseBytes = 512;
+  limits.silenceMs = 100;
+  limits.silenceMaxWaitMs = 1000;
+  limits.retryCap = 8;
+  return limits;
+}
+
+httpstest::Plan testPlan() {
+  httpstest::Plan plan;
+  plan.url = "https://example.test/";  // a placeholder, never the real host
+  plan.handshakeTimeoutMs = 300;
+  plan.handshakeTries = 2;
+  plan.commandTimeoutMs = 300;
+  plan.urcTimeoutMs = 500;
+  plan.retries = 1;
+  return plan;
+}
+
+// A full set of well-behaved answers (attached + active context + HTTP 200).
+void addCommonRules(ScriptedStream& s) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+void runAndCollect(ScriptedStream& s, httpstest::Result& out) {
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  const httpstest::Plan plan = testPlan();
+  httpstest::run(client, plan, out, nullptr, nullptr);
+}
+
+void runPrecheck(ScriptedStream& s, httpstest::TlsPrecheck& out) {
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  const httpstest::Plan plan = testPlan();
+  httpstest::runTlsPrecheck(client, plan, out, nullptr, nullptr);
+}
+
+tlsctx::Plan testTlsPlan() {
+  tlsctx::Plan plan;
+  plan.contextId = 1;
+  plan.caFileName = "isrgrootx2.pem";
+  plan.caPem = tlsctx::kIsrgRootX2Pem;
+  plan.caPemLen = tlsctx::kIsrgRootX2PemLen;
+  plan.handshakeTimeoutMs = 300;
+  plan.handshakeTries = 2;
+  plan.commandTimeoutMs = 300;
+  plan.promptTimeoutMs = 300;
+  plan.certDownTimeoutMs = 500;
+  plan.retries = 1;
+  return plan;
+}
+
+void runProvision(ScriptedStream& s, const tlsctx::Plan& plan,
+                  tlsctx::Result& out) {
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  tlsctx::runProvision(client, plan, out, nullptr, nullptr);
+}
+
+// Well-behaved rules for a full provisioning run with an ALREADY usable clock.
+void addProvisionRules(ScriptedStream& s) {
+  s.addRule("AT+CCERTDOWN", ">\r\n");  // the documented '>' prompt
+  s.addRule("-----BEGIN CERTIFICATE-----", "OK\r\n");  // result after the data
+  s.addRule("AT+CSSLCFG=\"", "OK\r\n");                // the five context writes
+  s.addRule("AT+CSSLCFG=1",
+            "+CSSLCFG: 1,3,1,0,300,\"isrgrootx2.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  // First list (before the download) is empty; after the download it lists the
+  // file. Both are one-shot so the order is deterministic.
+  s.addRule("AT+CCERTLIST", "OK\r\n", 0, std::string(), false, /*once=*/true);
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx2.pem\"\r\nOK\r\n", 0,
+            std::string(), false, /*once=*/true);
+  s.addRule("AT+CCLK?", "+CCLK: \"25/06/07,08:09:10+00\"\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+gnsstime::Plan testGnssPlan() {
+  gnsstime::Plan p;
+  p.maxWaitMs = 4000;
+  p.pollIntervalMs = 100;
+  p.readyWaitMs = 200;
+  p.offConfirmWaitMs = 200;
+  p.probeTimeoutMs = 300;
+  p.commandTimeoutMs = 300;
+  p.powerTimeoutMs = 300;
+  p.retries = 1;
+  return p;
+}
+
+void runGnssTime(ScriptedStream& s, const gnsstime::Plan& plan,
+                 gnsstime::Result& out) {
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  gnsstime::run(client, mockNow, mockDelay, plan, out, nullptr, nullptr);
+}
+
+// A +CGPSINFO answer carrying a valid fix and a valid UTC date/time (010124 =
+// 2024-01-01, 000000 = 00:00:00).
+const char* kCgpsFixed2024() {
+  return "+CGPSINFO: 4100.0000,N,02900.0000,E,010124,000000.0,10.0,0.0,0.0\r\nOK\r\n";
+}
+
+size_t countOccurrences(const std::string& haystack, const std::string& needle) {
+  size_t count = 0;
+  size_t pos = 0;
+  while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+    ++count;
+    pos += needle.size();
+  }
+  return count;
+}
+
+}  // namespace
+
+void setUp(void) { g_now = 0; }
+void tearDown(void) {}
+
+// ===========================================================================
+// Happy path: status reachability vs. certificate verification are separate
+// ===========================================================================
+static void test_success_reports_status_and_never_claims_verification() {
+  ScriptedStream s;
+  addCommonRules(s);
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_TRUE(out.ran);
+  TEST_ASSERT_TRUE(out.handshakeOk);
+  TEST_ASSERT_TRUE(out.attached);
+  TEST_ASSERT_TRUE(out.contextActive);
+  TEST_ASSERT_TRUE(out.httpInitOk);
+  TEST_ASSERT_TRUE(out.urlSetOk);
+  TEST_ASSERT_TRUE(out.actionAccepted);
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_EQUAL_INT(200, out.status);
+  TEST_ASSERT_EQUAL_INT(42, out.datalen);
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Pass, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(out.termSent);
+  TEST_ASSERT_TRUE(out.termOk);
+  TEST_ASSERT_FALSE(out.desynced);
+
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPPARA=\"URL\",\"https://example.test/\"") !=
+                  std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPACTION=0") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPTERM") != std::string::npos);
+}
+
+static void test_no_device_id_or_coordinates_are_ever_transmitted() {
+  ScriptedStream s;
+  addCommonRules(s);
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  // No device identifier and no position fields in ANY transmitted byte.
+  TEST_ASSERT_TRUE(s.tx().find("tuareg") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("id=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("lat=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("lon=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("gps") == std::string::npos);
+}
+
+static void test_urc_arriving_later_is_read_with_a_bounded_wait() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  // The +HTTPACTION URC is NOT in the action answer; it arrives 50 ms later.
+  s.addRule("AT+HTTPACTION", "OK\r\n", 50, "+HTTPACTION: 0,200,7\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_TRUE(out.urcSeen);
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_EQUAL_INT(200, out.status);
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Pass, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(out.termOk);
+}
+
+// ===========================================================================
+// Read-only preconditions gate the test
+// ===========================================================================
+static void test_not_attached_is_skip_and_sends_no_http_commands() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 0\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,0\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Skip, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPINIT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPPARA") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPACTION") == std::string::npos);
+}
+
+static void test_no_active_context_is_skip_and_sends_no_http_commands() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,0\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Skip, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPINIT") == std::string::npos);
+}
+
+// ===========================================================================
+// Result interpretation
+// ===========================================================================
+static void test_status_zero_is_a_tls_transport_failure() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,0,0\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_EQUAL_INT(0, out.status);
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Fail, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(out.termOk);
+}
+
+static void test_urc_timeout_is_unknown_and_httpterm_is_still_sent() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "OK\r\n");  // no URC ever arrives
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_FALSE(out.parsed);
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Unknown, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(out.termSent);
+  TEST_ASSERT_TRUE(out.termOk);
+  // Bounded: the simulated clock never ran away.
+  TEST_ASSERT_TRUE(g_now < 60000u);
+}
+
+static void test_httpaction_rejected_cleans_up_and_is_not_a_pass() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+CME ERROR: 3\r\n");  // terminal error, channel in sync
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_FALSE(out.actionAccepted);
+  TEST_ASSERT_TRUE(out.tlsTransport != httpstest::Outcome::Pass);
+  TEST_ASSERT_TRUE(out.termSent);  // HTTP was initialised, so it must be released
+}
+
+// ===========================================================================
+// Desync: nothing may be sent after a lost-sync latch
+// ===========================================================================
+static void test_desync_at_init_sends_nothing_afterwards() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  // No rule for AT+HTTPINIT: it times out and latches a desync.
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_TRUE(out.desynced);
+  TEST_ASSERT_TRUE(out.tlsTransport != httpstest::Outcome::Pass);
+  // Nothing after the lost-sync latch: no URL, no action, no term.
+  TEST_ASSERT_TRUE(s.tx().find("HTTPPARA") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPACTION") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPTERM") == std::string::npos);
+}
+
+static void test_desync_before_precheck_sends_no_http_or_packet_commands() {
+  ScriptedStream s;  // nothing ever answers, not even "AT" -> handshake desync
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_FALSE(out.handshakeOk);
+  TEST_ASSERT_TRUE(out.desynced);
+  TEST_ASSERT_TRUE(s.tx().find("CGATT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPINIT") == std::string::npos);
+}
+
+static void test_httpterm_confirmed_on_the_happy_path_only_once() {
+  ScriptedStream s;
+  addCommonRules(s);
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)countOccurrences(s.tx(), "AT+HTTPTERM"));
+  TEST_ASSERT_TRUE(out.termOk);
+}
+
+// ===========================================================================
+// READ-ONLY TLS precheck (AT+CSSLCFG=0 / AT+CCLK? / AT+CCERTLIST)
+// ===========================================================================
+static void test_tls_precheck_reads_only_and_sends_no_https_request() {
+  ScriptedStream s;
+  s.addRule("AT+CSSLCFG=0",
+            "+CSSLCFG: 0,4,0,1,300,\"\",\"\",\"\",\"\",0\r\nOK\r\n");
+  s.addRule("AT+CCLK?", "+CCLK: \"25/01/02,03:04:05+12\"\r\nOK\r\n");
+  s.addRule("AT+CCERTLIST", "OK\r\n");  // no certificate stored
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::TlsPrecheck out;
+  runPrecheck(s, out);
+
+  TEST_ASSERT_TRUE(out.ran);
+  TEST_ASSERT_TRUE(out.handshakeOk);
+  TEST_ASSERT_TRUE(out.sslcfgRead);
+  TEST_ASSERT_TRUE(out.sslcfgParsed);
+  TEST_ASSERT_EQUAL_INT(0, out.contextIndex);
+  TEST_ASSERT_EQUAL_INT(4, out.sslversion);       // 4 = "All"
+  TEST_ASSERT_EQUAL_INT(0, out.authmode);         // 0 = no verification
+  TEST_ASSERT_EQUAL_INT(1, out.ignorelocaltime);
+  TEST_ASSERT_EQUAL_INT(300, out.negotiatetime);
+  TEST_ASSERT_FALSE(out.caAssigned);
+  TEST_ASSERT_EQUAL_INT(0, out.enableSni);
+  TEST_ASSERT_TRUE(out.clockRead);
+  TEST_ASSERT_TRUE(out.clockParsed);
+  TEST_ASSERT_TRUE(out.clock == "25/01/02,03:04:05+12");
+  TEST_ASSERT_FALSE(out.clockLooksUnset);
+  TEST_ASSERT_TRUE(out.certListRead);
+  TEST_ASSERT_EQUAL_INT(0, (int)out.certCount);
+  TEST_ASSERT_FALSE(out.desynced);
+  // authmode 0 must be reported as "no verification", never as OK.
+  TEST_ASSERT_TRUE(out.reason.find("authmode 0") != std::string::npos);
+
+  // Exactly the three documented READ commands were transmitted.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=0") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCLK?") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTLIST") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)countOccurrences(s.tx(), "AT+CSSLCFG"));
+
+  // NO write command and NO HTTPS request (no URL is ever sent).
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCLK=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDOWN") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDELE") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTMOVE") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPINIT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPPARA") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPACTION") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=0,") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("https://") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("motosiklet-takip") == std::string::npos);
+}
+
+static void test_tls_precheck_reports_authmode_needing_a_ca() {
+  ScriptedStream s;
+  // authmode 1 (server/root CA) but NO CA file assigned.
+  s.addRule("AT+CSSLCFG=0",
+            "+CSSLCFG: 0,4,1,1,300,\"\",\"\",\"\",\"\",0\r\nOK\r\n");
+  s.addRule("AT+CCLK?", "+CCLK: \"25/06/07,08:09:10-05\"\r\nOK\r\n");
+  s.addRule("AT+CCERTLIST", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::TlsPrecheck out;
+  runPrecheck(s, out);
+
+  TEST_ASSERT_TRUE(out.sslcfgParsed);
+  TEST_ASSERT_EQUAL_INT(1, out.authmode);
+  TEST_ASSERT_FALSE(out.caAssigned);
+  // The report must flag the missing CA, not hide it.
+  TEST_ASSERT_TRUE(out.reason.find("CA") != std::string::npos);
+}
+
+static void test_tls_precheck_parses_ca_sni_and_lists_certificates() {
+  ScriptedStream s;
+  s.addRule("AT+CSSLCFG=0",
+            "+CSSLCFG: 0,3,1,0,120,\"ca.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  s.addRule("AT+CCLK?", "+CCLK: \"80/01/01,00:00:00+00\"\r\nOK\r\n");
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"ca.pem\"\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::TlsPrecheck out;
+  runPrecheck(s, out);
+
+  TEST_ASSERT_TRUE(out.sslcfgParsed);
+  TEST_ASSERT_EQUAL_INT(3, out.sslversion);   // TLS1.2 only
+  TEST_ASSERT_EQUAL_INT(1, out.authmode);     // server (root CA)
+  TEST_ASSERT_EQUAL_INT(0, out.ignorelocaltime);
+  TEST_ASSERT_EQUAL_INT(120, out.negotiatetime);
+  TEST_ASSERT_TRUE(out.caAssigned);
+  TEST_ASSERT_TRUE(out.caFile == "ca.pem");   // a FILE NAME, never an index
+  TEST_ASSERT_EQUAL_INT(1, out.enableSni);    // SNI on
+  TEST_ASSERT_TRUE(out.clockParsed);
+  TEST_ASSERT_TRUE(out.clockLooksUnset);      // year 80 / 00:00:00 -> heuristic
+  TEST_ASSERT_TRUE(out.certListRead);
+  TEST_ASSERT_EQUAL_INT(1, (int)out.certCount);
+  TEST_ASSERT_TRUE(out.certListWellFormed);
+}
+
+static void test_tls_precheck_desync_sends_nothing_afterwards() {
+  ScriptedStream s;
+  // No rule for AT+CSSLCFG=0: it times out and latches a desync.
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::TlsPrecheck out;
+  runPrecheck(s, out);
+
+  TEST_ASSERT_TRUE(out.desynced);
+  TEST_ASSERT_FALSE(out.sslcfgRead);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=0") != std::string::npos);
+  // Nothing after the lost-sync latch.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCLK") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTLIST") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPINIT") == std::string::npos);
+}
+
+// ===========================================================================
+// Certificate-verified provisioning (TLS context 1)
+// ===========================================================================
+static void test_ca_pem_is_the_real_isrg_root_x2() {
+  TEST_ASSERT_EQUAL_UINT32(790u, (uint32_t)tlsctx::kIsrgRootX2PemLen);
+  const std::string pem(tlsctx::kIsrgRootX2Pem, tlsctx::kIsrgRootX2PemLen);
+  const std::string endMarker = "-----END CERTIFICATE-----\n";
+  TEST_ASSERT_TRUE(pem.rfind("-----BEGIN CERTIFICATE-----\n", 0) == 0);
+  TEST_ASSERT_TRUE(pem.size() >= endMarker.size() &&
+                   pem.compare(pem.size() - endMarker.size(), endMarker.size(),
+                               endMarker) == 0);
+}
+
+static void test_cclk_format_and_usability() {
+  std::string s;
+  TEST_ASSERT_FALSE(tlsctx::formatCclk(0, s));          // unknown -> refuse
+  TEST_ASSERT_TRUE(tlsctx::formatCclk(1704067200u, s)); // 2024-01-01T00:00:00Z
+  TEST_ASSERT_TRUE(s == "24/01/01,00:00:00+00");
+
+  TEST_ASSERT_TRUE(tlsctx::clockUsable("25/06/07,08:09:10+00"));
+  TEST_ASSERT_FALSE(tlsctx::clockUsable("80/01/01,00:00:00+00"));  // SIMCom default
+  TEST_ASSERT_FALSE(tlsctx::clockUsable("70/01/01,00:53:40+00"));  // unset
+  TEST_ASSERT_FALSE(tlsctx::clockUsable("25/13/01,00:00:00+00"));  // month
+  TEST_ASSERT_FALSE(tlsctx::clockUsable("25/01/32,00:00:00+00"));  // day
+  TEST_ASSERT_FALSE(tlsctx::clockUsable("25/01/01,24:00:00+00"));  // hour
+  TEST_ASSERT_FALSE(tlsctx::clockUsable("garbage"));
+}
+
+static void test_provision_happy_path_sets_tls12_authmode_sni_and_ca() {
+  ScriptedStream s;
+  addProvisionRules(s);
+  tlsctx::Plan plan = testTlsPlan();
+  plan.trustedEpochUtc = 0;  // the modem clock is already usable
+
+  tlsctx::Result out;
+  runProvision(s, plan, out);
+
+  TEST_ASSERT_TRUE(out.handshakeOk);
+  TEST_ASSERT_TRUE(out.clockWasUsable);
+  TEST_ASSERT_TRUE(out.caUploadStarted);
+  TEST_ASSERT_TRUE(out.caUploaded);
+  TEST_ASSERT_EQUAL_UINT32(790u, (uint32_t)out.caUploadLen);
+  TEST_ASSERT_TRUE(out.contextConfigured);
+  TEST_ASSERT_TRUE(out.contextVerified);
+  TEST_ASSERT_EQUAL_INT(3, out.sslversion);
+  TEST_ASSERT_EQUAL_INT(1, out.authmode);
+  TEST_ASSERT_EQUAL_INT(0, out.ignorelocaltime);
+  TEST_ASSERT_EQUAL_INT(1, out.enableSni);
+  TEST_ASSERT_TRUE(out.caAssigned);
+  TEST_ASSERT_TRUE(out.caFile == "isrgrootx2.pem");
+  TEST_ASSERT_TRUE(out.caFileListed);
+  TEST_ASSERT_FALSE(out.desynced);
+  TEST_ASSERT_FALSE(out.needsTrustedTime);
+
+  // The CA is downloaded to a NEW file name; nothing is deleted.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDOWN=\"isrgrootx2.pem\",790") !=
+                   std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDELE") == std::string::npos);
+  // The exact documented context-1 writes were sent.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"sslversion\",1,3") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"authmode\",1,1") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"enableSNI\",1,1") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"ignorelocaltime\",1,0") !=
+                   std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"cacert\",1,\"isrgrootx2.pem\"") !=
+                   std::string::npos);
+  // Context 0 and the packet-data/IMEI/GNSS settings are never written.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"sslversion\",0") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("CGDCONT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("CGACT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("CGSN") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("CGNSS") == std::string::npos);
+  // No HTTPS request is made by the provisioning stage.
+  TEST_ASSERT_TRUE(s.tx().find("HTTPINIT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPACTION") == std::string::npos);
+}
+
+static void test_provision_without_trusted_time_stops_before_any_write() {
+  ScriptedStream s;
+  s.addRule("AT+CCLK?", "+CCLK: \"80/01/01,00:00:00+00\"\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  tlsctx::Plan plan = testTlsPlan();
+  plan.trustedEpochUtc = 0;  // no trusted source available
+
+  tlsctx::Result out;
+  runProvision(s, plan, out);
+
+  TEST_ASSERT_TRUE(out.needsTrustedTime);
+  TEST_ASSERT_FALSE(out.desynced);
+  TEST_ASSERT_FALSE(out.caUploaded);
+  // NOTHING was written: no CA download, no context write.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDOWN") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCLK=") == std::string::npos);
+}
+
+static void test_provision_sets_clock_from_trusted_utc_then_verifies() {
+  ScriptedStream s;
+  s.addRule("AT+CCERTDOWN", ">\r\n");
+  s.addRule("-----BEGIN CERTIFICATE-----", "OK\r\n");
+  s.addRule("AT+CSSLCFG=\"", "OK\r\n");
+  s.addRule("AT+CSSLCFG=1",
+            "+CSSLCFG: 1,3,1,0,300,\"isrgrootx2.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx2.pem\"\r\nOK\r\n");
+  // First clock read is unusable; after the write the re-read is usable.
+  s.addRule("AT+CCLK?", "+CCLK: \"80/01/01,00:00:00+00\"\r\nOK\r\n", 0,
+            std::string(), false, /*once=*/true);
+  s.addRule("AT+CCLK?", "+CCLK: \"24/01/01,00:00:00+00\"\r\nOK\r\n", 0,
+            std::string(), false, /*once=*/true);
+  s.addRule("AT+CCLK=", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  tlsctx::Plan plan = testTlsPlan();
+  plan.trustedEpochUtc = 1704067200u;  // 2024-01-01T00:00:00Z
+
+  tlsctx::Result out;
+  runProvision(s, plan, out);
+
+  TEST_ASSERT_TRUE(out.clockWritten);
+  TEST_ASSERT_TRUE(out.clockWriteOk);
+  TEST_ASSERT_TRUE(out.clockAfterUsable);
+  TEST_ASSERT_TRUE(out.clockVerifiedClose);  // re-read is close to the trusted UTC
+  TEST_ASSERT_TRUE(out.contextVerified);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCLK=\"24/01/01,00:00:00+00\"") != std::string::npos);
+}
+
+static void test_provision_desync_sends_nothing_afterwards() {
+  ScriptedStream s;
+  // No rule for AT+CCLK?: it times out and latches a desync.
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  tlsctx::Plan plan = testTlsPlan();
+  tlsctx::Result out;
+  runProvision(s, plan, out);
+
+  TEST_ASSERT_TRUE(out.desynced);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDOWN") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=") == std::string::npos);
+}
+
+static void test_https_test_binds_the_tls_context() {
+  ScriptedStream s;
+  addCommonRules(s);
+  httpstest::Plan plan = testPlan();
+  plan.sslCfgId = 1;  // bind context 1
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  httpstest::Result out;
+  httpstest::run(client, plan, out, nullptr, nullptr);
+
+  TEST_ASSERT_TRUE(out.sslCfgSetOk);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPPARA=\"SSLCFG\",1") != std::string::npos);
+}
+
+// ===========================================================================
+// Trusted UTC from the device GNSS
+// ===========================================================================
+static void test_gnss_utc_to_epoch() {
+  uint32_t e = 0;
+  TEST_ASSERT_TRUE(gnsstime::gnssUtcToEpoch("010124", "000000", e));
+  TEST_ASSERT_EQUAL_UINT32(1704067200u, e);  // 2024-01-01T00:00:00Z
+  TEST_ASSERT_TRUE(gnsstime::gnssUtcToEpoch("010124", "000000.0", e));
+  TEST_ASSERT_EQUAL_UINT32(1704067200u, e);
+  TEST_ASSERT_TRUE(gnsstime::gnssUtcToEpoch("290224", "000000", e));   // leap day
+  TEST_ASSERT_FALSE(gnsstime::gnssUtcToEpoch("290123", "000000", e));  // not a leap year
+  TEST_ASSERT_FALSE(gnsstime::gnssUtcToEpoch("010100", "000000", e));  // year 00
+  TEST_ASSERT_FALSE(gnsstime::gnssUtcToEpoch("011324", "000000", e));  // month 13
+  TEST_ASSERT_FALSE(gnsstime::gnssUtcToEpoch("320124", "000000", e));  // day 32
+  TEST_ASSERT_FALSE(gnsstime::gnssUtcToEpoch("010124", "240000", e));  // hour 24
+  TEST_ASSERT_FALSE(gnsstime::gnssUtcToEpoch("", "", e));
+}
+
+static void test_read_modem_clock_and_cclk_to_epoch() {
+  uint32_t e = 0;
+  TEST_ASSERT_TRUE(tlsctx::cclkToEpoch("24/01/01,00:00:00+00", e));
+  TEST_ASSERT_EQUAL_UINT32(1704067200u, e);
+  TEST_ASSERT_FALSE(tlsctx::cclkToEpoch("24/01/01,00:00:00+08", e));  // non-UTC zone
+  TEST_ASSERT_FALSE(tlsctx::cclkToEpoch("80/01/01,00:00:00+00", e));
+
+  ScriptedStream s;
+  s.addRule("AT+CCLK?", "+CCLK: \"70/01/01,00:53:40+00\"\r\nOK\r\n", 0,
+            std::string(), false, /*once=*/true);
+  s.addRule("AT+CCLK?", "+CCLK: \"24/01/01,00:00:00+00\"\r\nOK\r\n", 0,
+            std::string(), false, /*once=*/true);
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  std::string clk;
+  bool usable = false;
+  bool desync = false;
+  TEST_ASSERT_TRUE(tlsctx::readModemClock(client, 300, 1, clk, usable, desync));
+  TEST_ASSERT_FALSE(usable);
+  TEST_ASSERT_TRUE(clk == "70/01/01,00:53:40+00");
+  TEST_ASSERT_TRUE(tlsctx::readModemClock(client, 300, 1, clk, usable, desync));
+  TEST_ASSERT_TRUE(usable);
+}
+
+static void test_gnss_time_from_gps_is_validated_and_used() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO", "+CGNSSINFO: 1,1,2,\"2024/01/01\",\"00:00:00\"\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+
+  TEST_ASSERT_TRUE(out.handshakeOk);
+  TEST_ASSERT_TRUE(out.engineReady);
+  TEST_ASSERT_TRUE(out.timeFound);
+  TEST_ASSERT_EQUAL_UINT32(1704067200u, out.epochUtc);
+  TEST_ASSERT_TRUE(out.utcDate == "010124");           // date only, no coordinate
+  TEST_ASSERT_TRUE(out.utcTime.rfind("000000", 0) == 0);
+  TEST_ASSERT_FALSE(out.desynced);
+  TEST_ASSERT_TRUE(out.waitedMs <= 4000u);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGNSSPWR?") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGPSINFO") != std::string::npos);
+}
+
+static void test_gnss_time_no_fix_reports_reason_and_finishes() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n");
+  s.addRule("AT+CGNSSINFO", "+CGNSSINFO: ,,,,,,,,\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+
+  TEST_ASSERT_FALSE(out.timeFound);
+  TEST_ASSERT_FALSE(out.desynced);
+  TEST_ASSERT_TRUE(out.waitedMs <= 4500u);  // bounded (cap + one command)
+  TEST_ASSERT_TRUE(out.reason.find("UTC date/time") != std::string::npos);
+}
+
+static void test_provision_skips_download_when_ca_already_present() {
+  ScriptedStream s;
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx2.pem\"\r\nOK\r\n");
+  s.addRule("AT+CSSLCFG=\"", "OK\r\n");
+  s.addRule("AT+CSSLCFG=1",
+            "+CSSLCFG: 1,3,1,0,300,\"isrgrootx2.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  s.addRule("AT+CCLK?", "+CCLK: \"25/06/07,08:09:10+00\"\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  tlsctx::Plan plan = testTlsPlan();
+  tlsctx::Result out;
+  runProvision(s, plan, out);
+
+  TEST_ASSERT_TRUE(out.caAlreadyPresent);
+  TEST_ASSERT_TRUE(out.caUploaded);
+  TEST_ASSERT_FALSE(out.caUploadStarted);
+  TEST_ASSERT_TRUE(out.contextVerified);
+  TEST_ASSERT_TRUE(out.caFileListed);
+  // Repeated runs never rewrite and never delete anything.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDOWN") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDELE") == std::string::npos);
+}
+
+// ===========================================================================
+// Laptop time feed over the USB console (fixed "TIME:<epoch>" format)
+// ===========================================================================
+static void test_time_feed_message_parser() {
+  uint32_t e = 0;
+  TEST_ASSERT_TRUE(timefeed::parseMessage("TIME:1704067200", e));
+  TEST_ASSERT_EQUAL_UINT32(1704067200u, e);
+  TEST_ASSERT_TRUE(timefeed::parseMessage("TIME:1750000000", e));
+  TEST_ASSERT_EQUAL_UINT32(1750000000u, e);
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:0", e));            // too small
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:1704067199", e));   // below the window
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:4102444800", e));   // at/above the window
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:9999999999", e));   // far future
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:99999999999", e));  // > 10 digits
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:abc", e));
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:", e));
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME", e));
+  TEST_ASSERT_FALSE(timefeed::parseMessage("AT+CCLK?", e));          // not the fixed form
+  TEST_ASSERT_FALSE(timefeed::parseMessage("TIME:1704067200 extra", e));
+  TEST_ASSERT_FALSE(timefeed::parseMessage("", e));
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+
+  RUN_TEST(test_success_reports_status_and_never_claims_verification);
+  RUN_TEST(test_no_device_id_or_coordinates_are_ever_transmitted);
+  RUN_TEST(test_urc_arriving_later_is_read_with_a_bounded_wait);
+  RUN_TEST(test_not_attached_is_skip_and_sends_no_http_commands);
+  RUN_TEST(test_no_active_context_is_skip_and_sends_no_http_commands);
+  RUN_TEST(test_status_zero_is_a_tls_transport_failure);
+  RUN_TEST(test_urc_timeout_is_unknown_and_httpterm_is_still_sent);
+  RUN_TEST(test_httpaction_rejected_cleans_up_and_is_not_a_pass);
+  RUN_TEST(test_desync_at_init_sends_nothing_afterwards);
+  RUN_TEST(test_desync_before_precheck_sends_no_http_or_packet_commands);
+  RUN_TEST(test_httpterm_confirmed_on_the_happy_path_only_once);
+  RUN_TEST(test_tls_precheck_reads_only_and_sends_no_https_request);
+  RUN_TEST(test_tls_precheck_reports_authmode_needing_a_ca);
+  RUN_TEST(test_tls_precheck_parses_ca_sni_and_lists_certificates);
+  RUN_TEST(test_tls_precheck_desync_sends_nothing_afterwards);
+  RUN_TEST(test_ca_pem_is_the_real_isrg_root_x2);
+  RUN_TEST(test_cclk_format_and_usability);
+  RUN_TEST(test_provision_happy_path_sets_tls12_authmode_sni_and_ca);
+  RUN_TEST(test_provision_without_trusted_time_stops_before_any_write);
+  RUN_TEST(test_provision_sets_clock_from_trusted_utc_then_verifies);
+  RUN_TEST(test_provision_desync_sends_nothing_afterwards);
+  RUN_TEST(test_https_test_binds_the_tls_context);
+  RUN_TEST(test_gnss_utc_to_epoch);
+  RUN_TEST(test_read_modem_clock_and_cclk_to_epoch);
+  RUN_TEST(test_gnss_time_from_gps_is_validated_and_used);
+  RUN_TEST(test_gnss_time_no_fix_reports_reason_and_finishes);
+  RUN_TEST(test_provision_skips_download_when_ca_already_present);
+  RUN_TEST(test_time_feed_message_parser);
+
+  return UNITY_END();
+}

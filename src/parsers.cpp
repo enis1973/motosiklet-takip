@@ -1380,6 +1380,185 @@ bool parseHttpAction(const std::string& response, HttpAction& out) {
 }
 
 // ---------------------------------------------------------------------------
+// TLS / certificate READ-ONLY query parsers (A76XX AT manual, chapter 19)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Bounded, digits-only conversion of one (possibly quoted) field. Reuses the
+// shared caps so an over-long or non-numeric value is REJECTED rather than
+// wrapped into a plausible-looking number.
+bool numericField(const std::string& field, int& out) {
+  const std::string v = unquote(trim(field));
+  return allDigits(v) && toIntBounded(v, kMaxSmallFieldDigits, out);
+}
+
+}  // namespace
+
+bool parseCsslcfg(const std::string& response, CsslcfgContext& out) {
+  out = CsslcfgContext();
+
+  std::string line;
+  if (!findLine(response, "+CSSLCFG:", line)) {
+    out.detail = "no \"+CSSLCFG:\" line in the response";
+    return false;  // absent -> the caller reports UNKNOWN
+  }
+  out.present = true;
+
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    out.detail = "missing ':' separator";
+    return true;
+  }
+  const std::string payload = trim(line.substr(colon + 1));
+  if (payload.empty()) {
+    out.detail = "empty payload";
+    return true;
+  }
+
+  // Documented answer: 10 comma-separated fields (see parsers.h).
+  const std::vector<std::string> f = splitFields(payload, ',');
+  if (f.size() < 10) {
+    out.detail = "expected 10 fields but got " + std::to_string(f.size());
+    return true;
+  }
+
+  int index = 0;
+  if (!numericField(f[0], index)) {
+    out.detail = "<ssl_ctx_index> is not numeric: '" + unquote(trim(f[0])) + "'";
+    return true;
+  }
+  out.index = index;
+
+  int version = 0;
+  int auth = 0;
+  int ignoreLt = 0;
+  int negTime = 0;
+  int sni = 0;
+  if (!numericField(f[1], version) || !numericField(f[2], auth) ||
+      !numericField(f[3], ignoreLt) || !numericField(f[4], negTime) ||
+      !numericField(f[9], sni)) {
+    out.detail = "one of the numeric TLS fields is invalid";
+    return true;  // parsed stays false; the caller reports UNKNOWN
+  }
+
+  out.sslversion = version;
+  out.authmode = auth;
+  out.ignorelocaltime = ignoreLt;
+  out.negotiatetime = negTime;
+  out.caFile = unquote(trim(f[5]));
+  out.clientCertFile = unquote(trim(f[6]));
+  out.clientKeyFile = unquote(trim(f[7]));
+  out.passwordFile = unquote(trim(f[8]));
+  out.enableSni = sni;
+  out.parsed = true;
+  return true;
+}
+
+bool parseCclk(const std::string& response, ModemClock& out) {
+  out = ModemClock();
+
+  std::string line;
+  if (!findLine(response, "+CCLK:", line)) {
+    out.detail = "no \"+CCLK:\" line in the response";
+    return false;
+  }
+  out.present = true;
+
+  const size_t colon = line.find(':');
+  if (colon == std::string::npos) {
+    out.detail = "missing ':' separator";
+    return true;
+  }
+  out.clock = unquote(trim(line.substr(colon + 1)));
+  if (out.clock.empty()) {
+    out.detail = "empty payload";
+    return true;
+  }
+
+  // Validate the documented "yy/MM/dd,hh:mm:ss+zz" form position by position,
+  // so a partial/garbled answer is never reported as a valid clock.
+  const std::string& c = out.clock;
+  const bool ok =
+      c.size() == 20 && allDigits(c.substr(0, 2)) && c[2] == '/' &&
+      allDigits(c.substr(3, 2)) && c[5] == '/' && allDigits(c.substr(6, 2)) &&
+      c[8] == ',' && allDigits(c.substr(9, 2)) && c[11] == ':' &&
+      allDigits(c.substr(12, 2)) && c[14] == ':' && allDigits(c.substr(15, 2)) &&
+      (c[17] == '+' || c[17] == '-') && allDigits(c.substr(18, 2));
+  if (!ok) {
+    out.detail = "not in the documented yy/MM/dd,hh:mm:ss+zz form";
+    return true;
+  }
+  out.parsed = true;
+
+  // HEURISTIC ONLY: SIMCom modules report a default of year 80 and 00:00:00
+  // before the clock has ever been set. A hint, never a proof.
+  out.looksUnset = (c.substr(0, 2) == "80" && c.substr(9, 8) == "00:00:00");
+  return true;
+}
+
+bool parseCertList(const std::string& response, CertList& out) {
+  out = CertList();
+
+  std::vector<std::string> lines;
+  const size_t n = findLines(response, "+CCERTLIST:", lines);
+  if (n == 0) {
+    out.detail = "no \"+CCERTLIST:\" line (an empty list, or the command failed)";
+    return false;
+  }
+  out.lineCount = n;
+
+  bool allOk = true;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const size_t colon = lines[i].find(':');
+    if (colon == std::string::npos) {
+      allOk = false;
+      continue;
+    }
+    const std::string name = unquote(trim(lines[i].substr(colon + 1)));
+    if (name.empty()) {
+      allOk = false;
+      continue;
+    }
+    out.files.push_back(name);
+  }
+  out.wellFormed = allOk && out.files.size() == n;
+  return true;
+}
+
+const char* sslVersionText(int v) {
+  switch (v) {
+    case 0:
+      return "SSL3.0";
+    case 1:
+      return "TLS1.0";
+    case 2:
+      return "TLS1.1";
+    case 3:
+      return "TLS1.2";
+    case 4:
+      return "All (SSL3.0..TLS1.2)";
+    default:
+      return "unknown";
+  }
+}
+
+const char* sslAuthModeText(int m) {
+  switch (m) {
+    case 0:
+      return "none (no certificate verification)";
+    case 1:
+      return "server (root CA required)";
+    case 2:
+      return "server+client";
+    case 3:
+      return "client";
+    default:
+      return "unknown";
+  }
+}
+
+// ---------------------------------------------------------------------------
 // GNSS antenna / configuration READ-ONLY query parsers
 // ---------------------------------------------------------------------------
 

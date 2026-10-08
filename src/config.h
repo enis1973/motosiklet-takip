@@ -148,6 +148,56 @@ constexpr bool     GNSS_RECOVERY_ALLOWED     = true;   // ONE controlled power-c
 constexpr const char* HTTP_TEST_URL       = "http://example.com/";
 constexpr uint32_t    HTTP_URC_TIMEOUT_MS = 30000;  // max wait for +HTTPACTION
 
+// --- Separate HTTPS diagnostic test (opt-in environment) -------------------
+// A bounded GET to a FIXED public HTTPS web root, used ONLY by the dedicated
+// `esp32-s3-a7670e-4g-httpstest` environment. It sends NO coordinates and NO
+// device identifier (no query string at all); only the HTTP status code and the
+// test stage are logged, never the URL.
+//
+// HTTPS is requested through the module's HTTP service by using an https:// URL.
+// The EXACT A76XX HTTPS/SSL command (if any) and the certificate-verification
+// configuration MUST be taken from the official A76XX AT manual and confirmed on
+// the device; they are deliberately NOT hard-coded, because such commands differ
+// between SIMCom families and must never be assumed.
+constexpr const char* HTTPS_TEST_URL            = "https://motosiklet-takip.duckdns.org/";
+constexpr uint32_t    HTTPS_TEST_URC_TIMEOUT_MS = 30000;  // max wait for +HTTPACTION
+
+// --- Certificate-verified HTTPS test: TLS context 1 (opt-in environment) ----
+// The default context 0 has authmode=0 (NO verification), no CA, SNI off and
+// ignorelocaltime=1 -- the insecure defaults that produced +HTTPACTION 715.
+// This test provisions a SEPARATE context (id 1) that VERIFIES the server:
+//   * TLS1.2 only (sslversion = 3),
+//   * authmode = 1 (server authentication; needs the root CA),
+//   * enableSNI = 1,
+//   * ignorelocaltime = 0 (the certificate validity is checked against the
+//     modem clock, so a correct clock is required before the test),
+//   * the real root CA of the server, downloaded to a NEW file name.
+// The CA is the REAL trust anchor of motosiklet-takip.duckdns.org, verified by
+// inspecting the live chain: ISRG Root X2 (NOT ISRG Root X1).
+constexpr int         HTTPS_TEST_SSLCFG_ID            = 1;
+constexpr const char* HTTPS_TEST_CA_FILE_NAME         = "isrgrootx2.pem"; // NEW file
+constexpr uint32_t    HTTPS_TEST_PROMPT_TIMEOUT_MS    = 10000;   // wait for '>' prompt
+constexpr uint32_t    HTTPS_TEST_CCERTDOWN_TIMEOUT_MS = 120000;  // documented A76XX max
+// Trusted UTC is REQUIRED before the HTTPS test, but the firmware NEVER embeds a
+// date. The UTC comes from the device GNSS (see gnss_time.*): the project's
+// verified readiness flow is driven, then AT+CGPSINFO's UTC date/time is
+// validated and converted to an epoch. Wi-Fi/NTP is NOT used and is NOT accepted
+// as a verified time source. If no valid GNSS time is found within the bound, the
+// test is NOT started.
+constexpr uint32_t GNSS_TIME_MAX_WAIT_MS      = 120000;  // hard cap (<= 120 s)
+constexpr uint32_t GNSS_TIME_POLL_INTERVAL_MS = 2000;    // between CGPSINFO polls
+
+// --- Laptop-provided UTC over the USB console (bounded; no Wi-Fi/NTP) --------
+// The firmware prints the token "TIME_REQUEST" on the USB console and waits a
+// BOUNDED time for ONE message "TIME:<epoch>" from the operator's laptop (see
+// scripts/send-utc-time.ps1). It reads ONLY the ESP32 USB console (Serial),
+// never the modem UART, and NEVER turns console input into a free-form AT
+// command: a validated epoch is used solely to set the modem clock (AT+CCLK).
+// NO date is embedded, and the HTTPS test does NOT require GNSS readiness.
+constexpr size_t   TIME_FEED_MAX_LINE = 32;     // bounded input line length
+constexpr uint32_t TIME_FEED_WAIT_MS  = 10000;  // bounded wait per request
+constexpr uint8_t  TIME_FEED_TRIES    = 3;      // bounded number of requests
+
 // --- Modem power control (DELIBERATELY NOT ENABLED) ------------------------
 // In hardware the modem is switched with the "4G" DIP switch on the back of
 // the board (OFF = module powered down).

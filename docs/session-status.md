@@ -3,6 +3,35 @@
 Bu dosya, çalışmanın geçici durum kaydıdır. Amaç, mevcut teşhis iyileştirmelerinin
 son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işaretlenmesidir.
 
+## Bugünkü oturum (2026-10-08) — HTTPS / TLS teşhisi (kanıtla sınırlı)
+
+- **Gerçek HTTPS testi (cihazda):** tek `GET` (`+HTTPACTION`) sonucu **715**,
+  uzunluk 0. SIMCom kılavuzu (§16.3.2) 715 = **"Handshake failed"** → **TLS
+  handshake başarısız**. "unexpected HTTP status" veya HTTPS PASS **değildir**.
+- **Context 0 (gerçek okuma):** sslversion=4, **authmode=0 (doğrulama yok)**,
+  ignorelocaltime=1, negotiatetime=300, **CA yok**, **SNI=0**; modem saati
+  **70/01/01,00:53:40+00** (ayarsız); depolanan sertifika sayısı 0.
+- **GNSS zaman denemesi:** GNSS readiness/zamanı **120 saniyede doğrulanamadı**
+  (geçerli UTC tarih/saat alınamadı).
+- **Son sürüm (henüz donanımda denenmedi):** USB konsol üzerinden
+  **`TIME_REQUEST` / `TIME:<epoch>`** akışı hazır. Firmware yalnız ESP32 USB seri
+  girişinden okur (modem UART'ına veya serbest AT komutuna çevirmez); girdi
+  uzunluğu/biçimi/beklemesi sınırlıdır; alınan epoch ile `AT+CCLK` ayarlanır ve
+  **yakınlığı doğrulanır**; ardından context 1 (TLS1.2 + CA + SNI + server auth)
+  ile **tek** HTTPS `GET`. **GNSS hazır olması şart değildir**; sabit tarih
+  gömülmez; Wi-Fi/NTP yok.
+- **Kök CA:** `motosiklet-takip.duckdns.org` canlı sertifika zinciri incelendi;
+  kök **ISRG Root X2** (X1 DEĞİL), resmî Let's Encrypt kaynağından alındı
+  (790 bayt, gömülü).
+- **Test/derleme:** `pio test -e native` **211/211 PASSED**; her iki derleme
+  (`esp32-s3-a7670e-4g-httpstest`, `esp32-s3-a7670e-4g`) **SUCCESS**.
+- **Henüz tamamlanmadı / kanıtlanmadı:** (1) son USB saatli sürüm **yüklenmedi ve
+  donanımda denenmedi**; (2) sertifika doğrulamalı HTTPS ve **CA/hostname
+  doğrulaması** kanıtlanmadı (SNI açık olması hostname doğrulaması kanıtı
+  DEĞİLDİR); (3) **haritada konum gönderimi** tamamlanmadı.
+- **Yarın:** yükleme → saat betiğini aç → betik portu açtıktan sonra **fiziksel
+  RESET** → HTTPS sonucunu oku.
+
 ## Durum
 
 - **Bu oturumda:** IoT SIM paket veri teşhisinin salt-okunur ilk aşaması

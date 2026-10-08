@@ -12,6 +12,45 @@
 > compile** (PlatformIO `pio run` → `[SUCCESS]`) and **183 hardware-free host
 > tests pass** (`pio test -e native`). The recorded values are in §7-§10 below.
 
+## HTTPS / TLS diagnostics and the USB UTC time feed (2026-10-08)
+
+> **Status: PREPARED, NOT YET FLASHED OR TESTED ON HARDWARE.** The items below
+> are the exact evidence recorded, kept deliberately narrow.
+
+- [x] **Real HTTPS attempt on the device:** the single `GET` returned
+      `+HTTPACTION` **715**, length 0. Per the official A76XX AT manual
+      (§16.3.2) 715 = **"Handshake failed"** → a **TLS handshake failure**.
+      This is NOT an "unexpected HTTP status" and must NOT be reported as an
+      HTTPS pass.
+- [x] **Context 0 read (read-only):** sslversion=4, **authmode=0 (no
+      verification)**, ignorelocaltime=1, negotiatetime=300, **no CA**,
+      **SNI=0**; modem clock **70/01/01,00:53:40+00** (unset); stored
+      certificates: 0.
+- [x] **GNSS time attempt:** the GNSS readiness/time could **not** be verified
+      within **120 s** (no valid UTC date/time arrived).
+- [x] **Latest firmware (not yet on hardware):** a bounded **USB-console** time
+      feed — the firmware prints **`TIME_REQUEST`** and accepts exactly one
+      **`TIME:<epoch>`** line **only from the ESP32 USB console** (never the
+      modem UART, never an AT command). Input length/format/wait are bounded; the
+      received epoch sets `AT+CCLK` and is re-read and **verified to be close**;
+      then the existing **context 1** (TLS1.2 + CA + SNI + server auth) path runs
+      a single HTTPS `GET`. **GNSS readiness is not required**; no date is
+      embedded; no Wi-Fi/NTP.
+- [x] **Root CA:** the live chain of `motosiklet-takip.duckdns.org` was
+      inspected — the trust anchor is **ISRG Root X2** (**NOT** ISRG Root X1),
+      fetched from the official Let's Encrypt source (790 bytes, embedded).
+- [x] **Checks run today:** `pio test -e native` → **211/211 PASSED**; both the
+      `esp32-s3-a7670e-4g-httpstest` and `esp32-s3-a7670e-4g` builds →
+      **SUCCESS**.
+- [ ] **Still incomplete / unproven:** the latest USB-time firmware has **not
+      been flashed or tested on hardware**; certificate-verified HTTPS and
+      **CA/hostname verification** are **not proven** (SNI being on is **not**
+      proof of hostname verification); **sending a position to the map** is not
+      done.
+- [ ] **Next session:** upload → start the time helper script
+      (`scripts/send-utc-time.ps1`) → after the script opens the port, do a
+      **physical RESET** → read the HTTPS result.
+
 The firmware under test prints a single, bounded diagnostic run after every
 boot. Every exchange is bounded in **time** and in **bytes**, so it never loops
 forever and never waits indefinitely. The whole GNSS section has a worst case

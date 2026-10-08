@@ -334,6 +334,124 @@ bool AtClient::send(const char* command,
   return false;
 }
 
+bool AtClient::sendDataAfterPrompt(const char* command,
+                                   const uint8_t* data,
+                                   size_t len,
+                                   std::string& response,
+                                   uint32_t promptTimeoutMs,
+                                   uint32_t resultTimeoutMs) {
+  response.clear();
+
+  if (_desynced) {
+    _lastStatus = at::Status::Desynchronized;
+    _lastError =
+        "AT channel desynchronised by an earlier timeout/oversized response; "
+        "no command was sent -- restart the device";
+    return false;
+  }
+  if (command == nullptr || command[0] == '\0' || data == nullptr || len == 0) {
+    _lastStatus = at::Status::InvalidArgument;
+    _lastError = "empty command or empty data payload";
+    return false;
+  }
+
+  // Phase 1: the line must be quiet before a prompt-driven download begins.
+  if (!waitForSilence()) {
+    _lastStatus = at::Status::BusyLine;
+    _lastError = "input line never went quiet before the data download";
+    return false;
+  }
+
+  // Phase 2: transmit the command.
+  _stream.write(command, std::strlen(command));
+  _stream.write("\r\n", 2);
+
+  // Phase 3: bounded wait for the '>' prompt (or a terminal ERROR).
+  bool promptSeen = false;
+  bool gotError = false;
+  {
+    const uint32_t start = _now();
+    std::string line;
+    line.reserve(_limits.maxLineBytes);
+    while (!promptSeen && !gotError &&
+           (uint32_t)(_now() - start) < promptTimeoutMs) {
+      bool progressed = false;
+      while (_stream.available() > 0) {
+        if ((uint32_t)(_now() - start) >= promptTimeoutMs) {
+          break;
+        }
+        const int raw = _stream.read();
+        if (raw < 0) {
+          break;
+        }
+        progressed = true;
+        const char c = static_cast<char>(raw);
+        if (c == '>') {
+          promptSeen = true;
+          break;
+        }
+        if (c == '\n') {
+          const std::string complete = trim(line);
+          line.clear();
+          if (isErrorLine(complete)) {
+            gotError = true;
+            break;
+          }
+        } else if (c != '\r') {
+          if (line.size() < _limits.maxLineBytes) {
+            line += c;
+          }
+        }
+      }
+      if (promptSeen || gotError) {
+        break;
+      }
+      if (!progressed) {
+        _delay(kPollDelayMs);
+      }
+    }
+  }
+
+  if (!promptSeen) {
+    if (gotError) {
+      // The module rejected the download command; the channel is still in sync.
+      _lastStatus = at::Status::ModemError;
+      _lastError = "data download command rejected before the '>' prompt";
+      return false;
+    }
+    // No prompt within the bound: it is unknown whether the module is waiting
+    // for data, so treat it as a lost-sync condition and refuse further sends.
+    _desynced = true;
+    _lastStatus = at::Status::Timeout;
+    _lastError = "no '>' prompt within " + std::to_string(promptTimeoutMs) +
+                 " ms; refused to send data (channel desynchronised)";
+    return false;
+  }
+
+  // Phase 4: send EXACTLY len bytes (never more).
+  _stream.write(reinterpret_cast<const char*>(data), len);
+
+  // Phase 5: bounded wait for the terminal result (OK / ERROR).
+  const at::Status status = readResponse(response, resultTimeoutMs);
+  if (status == at::Status::Ok) {
+    _lastStatus = at::Status::Ok;
+    _lastError.clear();
+    return true;
+  }
+  if (status == at::Status::ModemError) {
+    _lastStatus = at::Status::ModemError;
+    _lastError = "modem returned a terminal ERROR after the data download";
+    return false;
+  }
+  if (status == at::Status::Timeout || status == at::Status::LineOverflow ||
+      status == at::Status::ResponseOverflow) {
+    _desynced = true;  // the late answer cannot be attributed to a later command
+  }
+  _lastStatus = status;
+  _lastError = "data download did not end in a terminal OK";
+  return false;
+}
+
 size_t AtClient::listen(uint32_t durationMs, LineFn onLine, void* context) {
   if (_desynced) {
     return 0;  // nothing may be read reliably on a lost-sync channel

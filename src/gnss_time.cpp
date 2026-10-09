@@ -323,9 +323,22 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         uint32_t epoch = 0;
         if (gnssUtcToEpoch(fix.utcDate, fix.utcTime, epoch)) {
           out.timeFound = true;
-          out.utcDate = fix.utcDate;  // date only: no coordinate is copied out
+          out.utcDate = fix.utcDate;  // date only by default: no coordinate copy
           out.utcTime = fix.utcTime;
           out.epochUtc = epoch;
+          if (plan.captureFix) {
+            // OPT-IN: copy the validated fix (and its optional measurements) out
+            // ONLY when the caller explicitly asked for it. Never logged here.
+            out.fix.valid = true;
+            out.fix.latitude = fix.latitude;
+            out.fix.longitude = fix.longitude;
+            out.fix.speedValid = fix.speedValid;
+            out.fix.speedKmh = fix.speedKmh;
+            out.fix.courseValid = fix.courseValid;
+            out.fix.courseDeg = fix.courseDeg;
+            out.fix.altitudeValid = fix.altitudeValid;
+            out.fix.altitudeM = fix.altitude;
+          }
           break;
         }
       }

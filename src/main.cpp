@@ -50,9 +50,11 @@
 #include "config.h"
 #include "diagnostics.h"
 #include "https_test.h"
+#include "isrg_root_x1_pem.h"
 #include "isrg_root_x2_pem.h"
 #include "logger.h"
 #include "parsers.h"
+#include "position_report.h"
 #include "time_feed.h"
 #include "tls_context.h"
 
@@ -110,7 +112,9 @@ static void printEnvironment() {
   Serial.print(appcfg::MODEM_UART_BAUD);
   Serial.println(F(" 8N1"));
   Serial.println(F("  Modem power: not driven in software (use the \"4G\" DIP switch)."));
-#if defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
+#if defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
+  Serial.println(F("  Scope      : ONE real position report to our server (uniqueId, no IMEI)."));
+#elif defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
   Serial.println(F("  Scope      : bounded HTTPS reachability test (no position/ID sent)."));
 #else
   Serial.println(F("  Scope      : diagnostics only (no tracking / HTTP / relay)."));
@@ -119,7 +123,8 @@ static void printEnvironment() {
   Serial.println(F("               reported as SKIP or UNKNOWN, never as a false PASS."));
 }
 
-#if defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
+#if (defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST) || \
+    (defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST)
 // --- Separate, opt-in HTTPS diagnostic (bounded; no position/device ID) -----
 // Prints a short, URL-free stage log and a summary. It NEVER claims that the
 // server certificate was verified: an HTTP 200 over https:// is transport
@@ -146,9 +151,14 @@ static void printHttpsResult(const httpstest::Result& r) {
   Serial.print(F("  +HTTPACTION URC     : "));
   Serial.println(r.parsed ? F("parsed")
                            : (r.urcSeen ? F("seen but unusable") : F("not seen")));
-  Serial.print(F("  HTTP status code    : "));
+  Serial.print(F("  HTTP status/errcode : "));
   if (r.parsed) {
-    Serial.println(r.status);
+    Serial.print(r.status);
+    if (r.status >= 700 && r.status <= 799) {
+      Serial.println(F("  (A76XX SSL/HTTP module error -- NOT an HTTP status)"));
+    } else {
+      Serial.println();
+    }
     Serial.print(F("  response length     : "));
     Serial.print(r.datalen);
     Serial.println(F(" bytes (body not read)"));
@@ -265,8 +275,9 @@ static void printTlsPrecheck(const httpstest::TlsPrecheck& p) {
   Serial.print(F("  precheck: "));
   Serial.println(p.reason.c_str());
   Serial.println(F("  NOTE: this stage WRITES nothing (no SSL/certificate/clock change) and"));
-  Serial.println(F("  sends NO HTTPS request. A 715 from a real GET is classified as a TLS"));
-  Serial.println(F("  HANDSHAKE FAILURE (A76XX <errcode> 715 = \"Handshake failed\")."));
+  Serial.println(F("  sends NO HTTPS request. The A76XX 7xx codes in +HTTPACTION are MODULE"));
+  Serial.println(F("  errors, NOT HTTP statuses: 715 = TLS handshake failure, 710 = the SSL"));
+  Serial.println(F("  session could not be started."));
   if (p.desynced) {
     logger::note("AT channel lost synchronisation: restart (power-cycle) the device.");
   }
@@ -333,7 +344,9 @@ static bool obtainConsoleUtc(uint32_t& outEpoch) {
 }
 
 static void printTlsSetup(const tlsctx::Result& r) {
-  logger::section("TLS context 1 provisioning (certificate verification)");
+  logger::section("TLS context provisioning (certificate verification)");
+  Serial.print(F("  TLS context id      : "));
+  Serial.println(r.contextId);
   Serial.print(F("  AT handshake        : "));
   Serial.println(r.handshakeOk ? F("OK") : F("FAILED"));
 
@@ -355,18 +368,28 @@ static void printTlsSetup(const tlsctx::Result& r) {
       Serial.println(r.clockAfter.c_str());
     }
   }
-  Serial.print(F("  CA download         : "));
-  if (r.caUploaded) {
-    Serial.print(F("OK ("));
+  Serial.print(F("  CA file             : "));
+  if (r.caUploaded && r.caAlreadyPresent) {
+    Serial.print(F("REUSED existing file ("));
     Serial.print(static_cast<int>(r.caUploadLen));
-    Serial.println(F(" bytes, new file, existing certs untouched)"));
+    Serial.println(F(" bytes, NOT re-downloaded)"));
+  } else if (r.caUploaded) {
+    Serial.print(F("downloaded new file ("));
+    Serial.print(static_cast<int>(r.caUploadLen));
+    Serial.println(F(" bytes, existing certs untouched)"));
   } else {
-    Serial.println(r.caUploadStarted ? F("FAILED") : F("not attempted"));
+    Serial.println(r.caUploadStarted ? F("download FAILED") : F("not attempted"));
   }
-  Serial.print(F("  context 1 writes    : "));
-  Serial.println(r.contextConfigured ? F("OK") : F("failed / not reached"));
-  Serial.print(F("  context 1 verified  : "));
-  Serial.println(r.contextVerified ? F("yes") : F("no"));
+  Serial.print(F("  context writes      : "));
+  Serial.print(r.contextConfigured ? F("OK") : F("failed / not reached"));
+  Serial.print(F("   (id "));
+  Serial.print(r.contextId);
+  Serial.println(F(")"));
+  Serial.print(F("  context verified    : "));
+  Serial.print(r.contextVerified ? F("yes") : F("no"));
+  Serial.print(F("   (id "));
+  Serial.print(r.contextId);
+  Serial.println(F(")"));
   Serial.print(F("  TLS version / SNI   : "));
   Serial.print(r.sslversion);
   Serial.print(F(" / "));
@@ -398,12 +421,83 @@ static void printTlsSetup(const tlsctx::Result& r) {
   }
 }
 
-static void runHttpsDiagnostic() {
-  logger::banner("MOTORCYCLE TRACKER - CERTIFIED HTTPS (TLS context 1: TLS1.2 + CA)");
+// Provisions ONE TLS context with its own CA file (each context uses a NEW,
+// SEPARATE file -- nothing is deleted/overwritten) and sends ONE bounded GET,
+// then prints both the provisioning and the HTTPS result. The SAME verification
+// rules apply to EVERY context: TLS1.2, authmode=1 (server CA), SNI=1,
+// ignorelocaltime=0 -- verification is NEVER disabled. Returns the parsed
+// +HTTPACTION status (or -1 when no usable status was produced).
+static int provisionAndGet(int ctxId,
+                           const char* caFileName,
+                           const char* caPem,
+                           size_t caPemLen,
+                           const char* url,
+                           uint32_t trustedUtc,
+                           bool& contextVerified,
+                           bool& desynced) {
+  contextVerified = false;
+  desynced = false;
 
-  httpstest::Plan plan;
+  tlsctx::Plan tp;
+  tp.contextId = ctxId;
+  tp.caFileName = caFileName;
+  tp.caPem = caPem;
+  tp.caPemLen = caPemLen;
+  tp.trustedEpochUtc = trustedUtc;
+  tp.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  tp.promptTimeoutMs = appcfg::HTTPS_TEST_PROMPT_TIMEOUT_MS;
+  tp.certDownTimeoutMs = appcfg::HTTPS_TEST_CCERTDOWN_TIMEOUT_MS;
+  tp.retries = 1;
+
+  tlsctx::Result tr;
+  tlsctx::runProvision(atModem, tp, tr, httpsStage, nullptr);
+  printTlsSetup(tr);
+  contextVerified = tr.contextVerified;
+  desynced = tr.desynced;
+
+  if (tr.desynced || tr.needsTrustedTime || !tr.contextVerified) {
+    logger::note("Certified HTTPS test NOT started for this context: see the result above.");
+    if (tr.needsTrustedTime) {
+      logger::note("The modem clock could not be set/verified from the console UTC.");
+    }
+    return -1;
+  }
+
+  httpstest::Plan hp;
+  hp.url = url;
+  hp.sslCfgId = ctxId;  // bind the HTTP service to THIS context
+  hp.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  hp.urcTimeoutMs = appcfg::HTTPS_TEST_URC_TIMEOUT_MS;
+  hp.retries = 1;
+
+  httpstest::Result r;
+  httpstest::run(atModem, hp, r, httpsStage, nullptr);
+  printHttpsResult(r);
+  desynced = desynced || r.desynced;
+  return r.parsed ? r.status : -1;
+}
+
+// One, URL-free status line for the comparison summary.
+static void printTargetStatusLine(int status, bool contextVerified) {
+  if (!contextVerified) {
+    Serial.println(F("[not attempted] the TLS context was not verified"));
+  } else if (status >= 100 && status <= 599) {
+    Serial.print(F("[PASS] HTTP "));
+    Serial.println(status);
+  } else if (status >= 0) {
+    Serial.print(F("[FAIL] A76XX SSL/HTTP code "));
+    Serial.println(status);
+  } else {
+    Serial.println(F("[UNKNOWN] no usable status came back"));
+  }
+}
+
+static void runHttpsDiagnostic() {
+  logger::banner("MOTORCYCLE TRACKER - CERTIFIED HTTPS COMPARISON (ECDSA ctx1 vs RSA ctx2)");
+
+  httpstest::Plan plan;  // used ONLY by the read-only precheck below
   plan.url = appcfg::HTTPS_TEST_URL;
-  plan.sslCfgId = appcfg::HTTPS_TEST_SSLCFG_ID;  // bind the HTTP service to ctx 1
+  plan.sslCfgId = appcfg::HTTPS_TEST_SSLCFG_ID;
   plan.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
   plan.urcTimeoutMs = appcfg::HTTPS_TEST_URC_TIMEOUT_MS;
   plan.retries = 1;
@@ -416,25 +510,147 @@ static void runHttpsDiagnostic() {
   httpstest::runTlsPrecheck(atModem, plan, pre, httpsStage, nullptr);
   printTlsPrecheck(pre);
   if (pre.desynced) {
-    logger::note("HTTPS test NOT started (channel desynchronised).");
+    logger::note("HTTPS comparison NOT started (channel desynchronised).");
     return;
   }
 
-  // 1) Trusted UTC from the operator's laptop over the USB console (bounded).
-  //    GNSS readiness is NOT required for this test; Wi-Fi/NTP is not used.
+  // 1) ONE trusted UTC from the operator's laptop over the USB console (bounded).
+  //    The SAME clock is used for BOTH targets; GNSS readiness is NOT required
+  //    and Wi-Fi/NTP is not used. No date is embedded.
   uint32_t trustedUtc = 0;
   if (!obtainConsoleUtc(trustedUtc)) {
     logger::note("No valid TIME:<epoch> from the USB console within the bound;");
-    logger::note("the HTTPS test is NOT started (no date is embedded).");
+    logger::note("the HTTPS comparison is NOT started (no date is embedded).");
     return;
   }
 
-  // 2) Provision TLS context 1 (CA + 5 writes + re-read verification).
+  // 2) ECDSA target (TLS context 1 + ISRG Root X2).
+  bool ecdsaCtxOk = false;
+  bool ecdsaDesync = false;
+  const int ecdsaStatus = provisionAndGet(
+      appcfg::HTTPS_TEST_SSLCFG_ID, appcfg::HTTPS_TEST_CA_FILE_NAME,
+      tlsctx::kIsrgRootX2Pem, tlsctx::kIsrgRootX2PemLen, appcfg::HTTPS_TEST_URL,
+      trustedUtc, ecdsaCtxOk, ecdsaDesync);
+  if (ecdsaDesync) {
+    logger::note("Channel desynchronised: the RSA comparison target is NOT attempted.");
+    return;
+  }
+
+  // 3) RSA target (TLS context 2 + ISRG Root X1), ONLY while the channel is in sync.
+  bool rsaCtxOk = false;
+  bool rsaDesync = false;
+  const int rsaStatus = provisionAndGet(
+      appcfg::HTTPS_RSA_SSLCFG_ID, appcfg::HTTPS_RSA_CA_FILE_NAME,
+      tlsctx::kIsrgRootX1Pem, tlsctx::kIsrgRootX1PemLen, appcfg::HTTPS_TEST_RSA_URL,
+      trustedUtc, rsaCtxOk, rsaDesync);
+
+  // 4) Comparison -- reported as a DIFFERENCE between two controlled targets,
+  //    NEVER as proof about ECDSA support.
+  logger::section("CONTROLLED COMPARISON (same rules; two different targets)");
+  Serial.println(F("  Both: TLS1.2, authmode=1 (server CA), SNI=1, ignorelocaltime=0, ONE GET."));
+  Serial.print(F("  ECDSA target (ctx 1, ISRG Root X2): "));
+  printTargetStatusLine(ecdsaStatus, ecdsaCtxOk);
+  Serial.print(F("  RSA   target (ctx 2, ISRG Root X1): "));
+  printTargetStatusLine(rsaStatus, rsaCtxOk);
+  Serial.println(F("  NOTE: an RSA success is NOT proof that ECDSA is unsupported. This records"));
+  Serial.println(F("  only whether the two controlled targets behave differently on this modem"));
+  Serial.println(F("  build. Certificate verification was NOT disabled for either target."));
+  if (rsaDesync) {
+    logger::note("AT channel lost synchronisation: restart (power-cycle) the device.");
+  }
+
+  Serial.println();
+  Serial.println(F("Certified HTTPS comparison finished. Runs once per boot; the loop does not loop."));
+}
+#endif  // DIAG_HTTPS_TEST || DIAG_TRACK_TEST
+
+#if defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
+// Prints the GNSS result WITHOUT any coordinate: fix yes/no, the UTC time and how
+// long the bounded search took. Latitude/longitude are intentionally NOT printed.
+static void printGnssResult(const gnsstime::Result& g) {
+  logger::section("GNSS fix (bounded; coordinates NOT printed)");
+  Serial.print(F("  AT handshake      : "));
+  Serial.println(g.handshakeOk ? F("OK") : F("FAILED"));
+  Serial.print(F("  GNSS engine ready : "));
+  Serial.println(g.engineReady ? F("yes") : F("no / not confirmed"));
+  Serial.print(F("  valid fix         : "));
+  Serial.println(g.fix.valid ? F("YES") : F("no"));
+  Serial.print(F("  fix UTC date      : "));
+  if (g.utcDate.empty()) {
+    Serial.println(F("n/a"));
+  } else {
+    Serial.println(g.utcDate.c_str());
+  }
+  Serial.print(F("  fix UTC time      : "));
+  if (g.utcTime.empty()) {
+    Serial.println(F("n/a"));
+  } else {
+    Serial.println(g.utcTime.c_str());
+  }
+  Serial.print(F("  fix epoch (s)     : "));
+  Serial.println(static_cast<unsigned long>(g.epochUtc));
+  Serial.print(F("  search waited (ms): "));
+  Serial.println(static_cast<unsigned long>(g.waitedMs));
+  Serial.println(F("  NOTE: latitude/longitude are NOT printed by this firmware."));
+  if (g.desynced) {
+    logger::note("AT channel lost synchronisation: restart (power-cycle) the device.");
+  }
+}
+
+// Prints ONLY the send result: reachability, whether a request was sent and the
+// status. The coordinate URL is NEVER printed.
+static void printPositionResult(const posreport::Result& p) {
+  logger::section("Position report result (URL and coordinates NOT printed)");
+  Serial.print(F("  server root HTTP  : "));
+  if (p.rootStatus >= 0) {
+    Serial.println(p.rootStatus);
+  } else {
+    Serial.println(F("n/a"));
+  }
+  Serial.print(F("  root reachable    : "));
+  Serial.println(p.reachable ? F("yes (HTTP 200)") : F("no"));
+  Serial.print(F("  ingest URL built  : "));
+  Serial.println(p.urlBuilt ? F("yes") : F("no"));
+  Serial.print(F("  position sent     : "));
+  Serial.println(p.sent ? F("yes") : F("no"));
+  Serial.print(F("  ingest HTTP status: "));
+  if (p.parsed) {
+    Serial.println(p.status);
+  } else {
+    Serial.println(F("n/a"));
+  }
+  logger::section("Result");
+  Serial.print(F("  "));
+  Serial.println(p.reason.c_str());
+  Serial.println(F("  NOTE: an HTTP 200 means the server ACCEPTED the request. It is NOT"));
+  Serial.println(F("  proof that the point appears on a map; the map/server record is"));
+  Serial.println(F("  verified SEPARATELY."));
+  if (p.desynced) {
+    logger::note("AT channel lost synchronisation: restart (power-cycle) the device.");
+  }
+}
+
+static void runTrackTest() {
+  logger::banner("MOTORCYCLE TRACKER - FIRST REAL POSITION TO TRACCAR (RSA ctx 2)");
+
+  atModem.begin();
+
+  // 1) ONE trusted UTC from the laptop over the USB console (bounded). No date is
+  //    embedded; GNSS/NTP/Wi-Fi are not used for the clock.
+  uint32_t trustedUtc = 0;
+  if (!obtainConsoleUtc(trustedUtc)) {
+    logger::note("No valid TIME:<epoch> from the USB console within the bound;");
+    logger::note("the position report is NOT started (no date is embedded).");
+    return;
+  }
+
+  // 2) Provision TLS context 2 with the ISRG Root X1 CA (SAME verified rules:
+  //    TLS1.2, authmode=1, SNI=1, ignorelocaltime=0).
   tlsctx::Plan tp;
-  tp.contextId = appcfg::HTTPS_TEST_SSLCFG_ID;
-  tp.caFileName = appcfg::HTTPS_TEST_CA_FILE_NAME;
-  tp.caPem = tlsctx::kIsrgRootX2Pem;
-  tp.caPemLen = tlsctx::kIsrgRootX2PemLen;
+  tp.contextId = appcfg::TRACK_SSLCFG_ID;
+  tp.caFileName = appcfg::TRACK_CA_FILE_NAME;
+  tp.caPem = tlsctx::kIsrgRootX1Pem;
+  tp.caPemLen = tlsctx::kIsrgRootX1PemLen;
   tp.trustedEpochUtc = trustedUtc;
   tp.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
   tp.promptTimeoutMs = appcfg::HTTPS_TEST_PROMPT_TIMEOUT_MS;
@@ -444,25 +660,59 @@ static void runHttpsDiagnostic() {
   tlsctx::Result tr;
   tlsctx::runProvision(atModem, tp, tr, httpsStage, nullptr);
   printTlsSetup(tr);
-
-  // 3) Only when the context is verified AND a correct clock exists: send ONE
-  //    bounded GET to the fixed HTTPS root, bound to context 1.
   if (tr.desynced || tr.needsTrustedTime || !tr.contextVerified) {
-    logger::note("Certified HTTPS test NOT started: see the provisioning result above.");
-    if (tr.needsTrustedTime) {
-      logger::note("The modem clock could not be set/verified from the console UTC.");
-    }
+    logger::note("Position report NOT started: TLS context 2 was not provisioned.");
     return;
   }
 
-  httpstest::Result result;
-  httpstest::run(atModem, plan, result, httpsStage, nullptr);
-  printHttpsResult(result);
+  // 3) GNSS: drive the EXISTING verified readiness flow and wait for a FRESH,
+  //    validated fix. The whole search is capped at TRACK_GNSS_MAX_WAIT_MS (<=10 min).
+  gnsstime::Plan gp;
+  gp.maxWaitMs = appcfg::TRACK_GNSS_MAX_WAIT_MS;
+  gp.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  gp.powerTimeoutMs = appcfg::AT_TIMEOUT_POWER_MS;
+  gp.readyWaitMs = appcfg::GNSS_READY_WAIT_MS;
+  gp.offConfirmWaitMs = appcfg::GNSS_POWEROFF_CONFIRM_MS;
+  gp.probeTimeoutMs = appcfg::GNSS_READY_PROBE_TIMEOUT_MS;
+  gp.maxProbeRounds = appcfg::GNSS_READY_MAX_PROBES;
+  gp.maxOffConfirmAttempts = appcfg::GNSS_POWEROFF_MAX_TRIES;
+  gp.allowRecovery = appcfg::GNSS_RECOVERY_ALLOWED;
+  gp.retries = 1;
+  gp.captureFix = true;  // opt in: THIS test needs the actual coordinates
+
+  gnsstime::Result gr;
+  gnsstime::run(atModem, nowMs, delayMs, gp, gr, httpsStage, nullptr);
+  printGnssResult(gr);
+  if (gr.desynced) {
+    logger::note("Position report NOT started (AT channel lost synchronisation).");
+    return;
+  }
+  if (!gr.timeFound || !gr.fix.valid) {
+    logger::note("No valid GNSS fix within the bounded window; NOTHING was sent.");
+    return;
+  }
+
+  // 4) Send exactly ONE position over the verified TLS context 2. A web-root
+  //    HTTP 200 is required first; HTTPTERM runs on every non-desync exit.
+  posreport::Options po;
+  po.rootUrl = appcfg::TRACK_SERVER_ROOT_URL;
+  po.baseUrl = appcfg::TRACK_INGEST_URL;
+  po.uniqueId = appcfg::TRACK_UNIQUE_ID;
+  po.sslCfgId = appcfg::TRACK_SSLCFG_ID;
+  po.nowEpochUtc = trustedUtc;  // freshness reference (from the USB UTC feed)
+  po.maxFixAgeSec = appcfg::TRACK_MAX_FIX_AGE_SEC;
+  po.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  po.urcTimeoutMs = appcfg::HTTPS_TEST_URC_TIMEOUT_MS;
+  po.retries = 1;
+
+  posreport::Result pr;
+  posreport::run(atModem, po, gr.fix, gr.epochUtc, pr, httpsStage, nullptr);
+  printPositionResult(pr);
 
   Serial.println();
-  Serial.println(F("Certified HTTPS test finished. Runs once per boot; the loop does not loop."));
+  Serial.println(F("First-position test finished. Runs ONCE per boot; the loop does not loop."));
 }
-#endif  // DIAG_HTTPS_TEST
+#endif  // DIAG_TRACK_TEST
 
 void setup() {
   Serial.begin(appcfg::CONSOLE_BAUD);
@@ -470,7 +720,9 @@ void setup() {
 
   printEnvironment();
 
-#if defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
+#if defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
+  runTrackTest();
+#elif defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
   runHttpsDiagnostic();
 #else
   diag::Report report;

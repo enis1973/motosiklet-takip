@@ -72,7 +72,11 @@ struct Result {
   bool actionAccepted = false;       // AT+HTTPACTION returned a terminal OK
   bool urcSeen = false;              // a +HTTPACTION line was seen
   bool parsed = false;               // that line carried a usable status
-  int status = -1;                   // HTTP status code (0 = request failed)
+  // <statuscode> is an HTTP status (100..599), 0 (no HTTP status: the request
+  // failed first), or an A76XX MODULE error in the 7xx range -- 710 = the SSL
+  // session could not be started, 715 = the TLS handshake failed. The 7xx codes
+  // are NOT HTTP statuses and are never reported as "unexpected HTTP status".
+  int status = -1;                   // HTTP status, or an A76XX 7xx SSL error
   int datalen = -1;                  // response body length in bytes (body unread)
   bool termSent = false;             // AT+HTTPTERM was transmitted
   bool termOk = false;               // and confirmed with a terminal OK

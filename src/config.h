@@ -187,6 +187,44 @@ constexpr uint32_t    HTTPS_TEST_CCERTDOWN_TIMEOUT_MS = 120000;  // documented A
 constexpr uint32_t GNSS_TIME_MAX_WAIT_MS      = 120000;  // hard cap (<= 120 s)
 constexpr uint32_t GNSS_TIME_POLL_INTERVAL_MS = 2000;    // between CGPSINFO polls
 
+// --- RSA comparison target: TLS context 2 (opt-in environment) ---------------
+// A SECOND, controlled target used ONLY for the comparison, so the ECDSA target
+// above stays untouched. Its certificate chain is RSA, inspected live (2026-10-09):
+//   leaf CN=valid-isrgrootx1.letsencrypt.org (RSA)
+//     <- CN=YR1, O=Let's Encrypt
+//     <- CN=Root YR, O=ISRG
+//     <- CN=ISRG Root X1 (RSA root, self-signed)
+// The CA is the REAL trust anchor ISRG Root X1, fetched from the OFFICIAL source
+// (https://letsencrypt.org/certs/isrgrootx1.pem) and confirmed byte-identical to
+// the live chain root. It is stored in a SEPARATE, NEW file so isrgrootx2.pem and
+// TLS contexts 0/1 are NEVER touched. The SAME verification rules apply (TLS1.2,
+// authmode=1, SNI=1, ignorelocaltime=0); certificate verification is NOT disabled
+// and the ECDSA server/target is NOT changed.
+//
+// HONESTY: an RSA success here is NOT proof that ECDSA is unsupported; it only
+// records whether the two controlled targets behave differently on this modem.
+constexpr const char* HTTPS_TEST_RSA_URL         = "https://valid-isrgrootx1.letsencrypt.org/";
+constexpr int         HTTPS_RSA_SSLCFG_ID        = 2;                  // a SEPARATE context
+constexpr const char* HTTPS_RSA_CA_FILE_NAME     = "isrgrootx1.pem";   // NEW file (X1)
+
+// --- First real position report to our Traccar server (opt-in tracktest env) -
+// A SEPARATE, opt-in test that sends the FIRST real GNSS fix ONCE to our server
+// using the RSA-verified TLS context 2 (ISRG Root X1) and the SAME bounded,
+// desync-safe transport. It reuses the USB UTC feed and the verified GNSS
+// readiness flow. The tracker is identified by the URL-safe uniqueId ONLY -- the
+// IMEI is never read or sent. Rules enforced by posreport:
+//   * a GET to the server WEB ROOT must first answer HTTP 200, else nothing sent;
+//   * exactly ONE position request; the fix must be valid, non-default (not 0,0),
+//     carry a valid UTC epoch and be FRESH relative to the trusted UTC;
+//   * optional fields only when valid; the coordinate URL is never logged.
+constexpr const char* TRACK_SERVER_ROOT_URL  = "https://motosiklet-takip.duckdns.org/";
+constexpr const char* TRACK_INGEST_URL       = "https://motosiklet-takip.duckdns.org/ingest";
+constexpr const char* TRACK_UNIQUE_ID        = "tuareg660-01";
+constexpr int         TRACK_SSLCFG_ID        = 2;                 // RSA-verified ctx
+constexpr const char* TRACK_CA_FILE_NAME     = "isrgrootx1.pem";  // ISRG Root X1
+constexpr uint32_t    TRACK_GNSS_MAX_WAIT_MS = 600000;            // <= 10-minute cap
+constexpr uint32_t    TRACK_MAX_FIX_AGE_SEC  = 900;               // vs trusted UTC
+
 // --- Laptop-provided UTC over the USB console (bounded; no Wi-Fi/NTP) --------
 // The firmware prints the token "TIME_REQUEST" on the USB console and waits a
 // BOUNDED time for ONE message "TIME:<epoch>" from the operator's laptop (see

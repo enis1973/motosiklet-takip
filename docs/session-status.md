@@ -32,6 +32,31 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
 - **Yarın:** yükleme → saat betiğini aç → betik portu açtıktan sonra **fiziksel
   RESET** → HTTPS sonucunu oku.
 
+## Bugünkü oturum (2026-10-09, COM5) — İlk gerçek konum gönderimi (gerçek donanım)
+
+- **RSA karşılaştırma hedefi (cihazda):** `valid-isrgrootx1.letsencrypt.org`
+  (RSA sertifikası, **ISRG Root X1** zinciri) → **HTTP 200**. Eski **ECDSA** hedefi
+  (`motosiklet-takip.duckdns.org`, **ISRG Root X2** zinciri) → **710** (SSL
+  oturumu başlatılamadı). İkisi de **aynı** doğrulama kurallarıyla sınandı
+  (TLS1.2, authmode=1, SNI=1, ignorelocaltime=0); **doğrulama kapatılmadı**.
+- **Sunucu (Oracle Caddy):** **RSA sertifikası / ISRG Root X1** zincirine geçirildi.
+- **Uç nokta:** `/ingest` → yerel **OsmAnd (Traccar) 5055** portuna yönlendirildi;
+  **5055 dışa açılmadı** (yalnız Caddy üzerinden erişilir).
+- **Gerçek GNSS fix:** `tuareg660-01` için **~17 saniyede** doğrulanmış fix alındı.
+- **Gönderim:** sunucu kökü **HTTP 200**, tek konum gönderimi **HTTP 200**;
+  kullanıcı konumu **Traccar haritasında gördü**.
+- **Davranış:** firmware **açılış başına tek** gönderim yapar (döngü yeniden
+  göndermez).
+- **Sınırlar / henüz tamamlanmadı:** (1) **USB saat desteği gerekiyor**
+  (laptop'tan `TIME:<epoch>`); (2) **otomatik saat** ve **sürekli takip / bağımsız
+  çalışma** henüz tamamlanmadı; (3) **hostname doğrulamasının negatif testi**
+  (yanlış hostname/sertifikanın reddi) henüz yapılmadı.
+- **Gizlilik:** bu kayıtta **gerçek koordinat veya sır yoktur**; yalnız fix
+  var/yok, zaman ve gönderim sonucu raporlanır.
+- **Kanıt sınırı:** "HTTP 200" **taşıma kabulüdür**; harita/sunucu kaydı cihaz
+  dışında ayrıca doğrulandı. Doğrulamanın **negatif** kanıtı (yanlış
+  sertifika/hostname reddi) henüz yoktur.
+
 ## Durum
 
 - **Bu oturumda:** IoT SIM paket veri teşhisinin salt-okunur ilk aşaması

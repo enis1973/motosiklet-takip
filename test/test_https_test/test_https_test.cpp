@@ -26,7 +26,9 @@
 #include "at_stream.h"
 #include "gnss_time.h"
 #include "https_test.h"
+#include "isrg_root_x1_pem.h"
 #include "isrg_root_x2_pem.h"
+#include "position_report.h"
 #include "time_feed.h"
 #include "tls_context.h"
 
@@ -249,6 +251,41 @@ size_t countOccurrences(const std::string& haystack, const std::string& needle) 
   return count;
 }
 
+// --- First real position report helpers -------------------------------------
+posreport::Options testPosOptions() {
+  posreport::Options o;
+  o.rootUrl = "https://example.test/";
+  o.baseUrl = "https://example.test/ingest";
+  o.uniqueId = "tuareg660-01";
+  o.sslCfgId = 2;
+  o.nowEpochUtc = 0;  // freshness skipped unless a test sets it
+  o.maxFixAgeSec = 900;
+  o.handshakeTimeoutMs = 300;
+  o.handshakeTries = 2;
+  o.commandTimeoutMs = 300;
+  o.urcTimeoutMs = 500;
+  o.retries = 1;
+  return o;
+}
+
+void addPositionRules(ScriptedStream& s, const char* actionResponse) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", actionResponse);
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+void runPosition(ScriptedStream& s, const posreport::Options& opt,
+                 const gnsstime::FixSnapshot& fix, uint32_t epoch,
+                 posreport::Result& out) {
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  posreport::run(client, opt, fix, epoch, out, nullptr, nullptr);
+}
+
 }  // namespace
 
 void setUp(void) { g_now = 0; }
@@ -374,6 +411,55 @@ static void test_status_zero_is_a_tls_transport_failure() {
   TEST_ASSERT_TRUE(out.parsed);
   TEST_ASSERT_EQUAL_INT(0, out.status);
   TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Fail, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(out.termOk);
+}
+
+// 710 and 715 are A76XX MODULE errors carried in the +HTTPACTION <statuscode>
+// field (NOT HTTP statuses). They must be classified as the specific SSL
+// failures -- never as an "unexpected HTTP status".
+static void test_action_status_710_is_ssl_session_not_started() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,710,0\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_EQUAL_INT(710, out.status);
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Fail, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(out.reason.find("710") != std::string::npos);
+  TEST_ASSERT_TRUE(out.reason.find("SSL session") != std::string::npos);
+  TEST_ASSERT_TRUE(out.reason.find("unexpected") == std::string::npos);
+  TEST_ASSERT_TRUE(out.termOk);
+}
+
+static void test_action_status_715_is_a_tls_handshake_failure() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,715,0\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  httpstest::Result out;
+  runAndCollect(s, out);
+
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_EQUAL_INT(715, out.status);
+  TEST_ASSERT_EQUAL_INT((int)httpstest::Outcome::Fail, (int)out.tlsTransport);
+  TEST_ASSERT_TRUE(out.reason.find("715") != std::string::npos);
+  TEST_ASSERT_TRUE(out.reason.find("handshake") != std::string::npos);
+  TEST_ASSERT_TRUE(out.reason.find("unexpected") == std::string::npos);
   TEST_ASSERT_TRUE(out.termOk);
 }
 
@@ -592,6 +678,24 @@ static void test_ca_pem_is_the_real_isrg_root_x2() {
   TEST_ASSERT_TRUE(pem.size() >= endMarker.size() &&
                    pem.compare(pem.size() - endMarker.size(), endMarker.size(),
                                endMarker) == 0);
+}
+
+static void test_ca_pem_is_the_real_isrg_root_x1() {
+  // ISRG Root X1 (the RSA root of the comparison target) from the OFFICIAL
+  // source; 1939 bytes, LF line endings, trailing newline preserved.
+  TEST_ASSERT_EQUAL_UINT32(1939u, (uint32_t)tlsctx::kIsrgRootX1PemLen);
+  const std::string pem(tlsctx::kIsrgRootX1Pem, tlsctx::kIsrgRootX1PemLen);
+  const std::string endMarker = "-----END CERTIFICATE-----\n";
+  TEST_ASSERT_TRUE(pem.rfind("-----BEGIN CERTIFICATE-----\n", 0) == 0);
+  TEST_ASSERT_TRUE(pem.size() >= endMarker.size() &&
+                   pem.compare(pem.size() - endMarker.size(), endMarker.size(),
+                               endMarker) == 0);
+  // X1's first base64 line ("MIIFaz...") must be present right after the header.
+  TEST_ASSERT_TRUE(pem.find("\nMIIFaz") != std::string::npos);
+  // X1 and X2 are DIFFERENT certificates (different lengths and bytes).
+  TEST_ASSERT_TRUE(tlsctx::kIsrgRootX1PemLen != tlsctx::kIsrgRootX2PemLen);
+  const std::string x2(tlsctx::kIsrgRootX2Pem, tlsctx::kIsrgRootX2PemLen);
+  TEST_ASSERT_TRUE(pem != x2);
 }
 
 static void test_cclk_format_and_usability() {
@@ -820,6 +924,68 @@ static void test_gnss_time_no_fix_reports_reason_and_finishes() {
   TEST_ASSERT_TRUE(out.reason.find("UTC date/time") != std::string::npos);
 }
 
+// The RSA comparison target uses a SEPARATE context (id 2) and a SEPARATE CA
+// file (isrgrootx1.pem). Context 1 and the existing isrgrootx2.pem are NEVER
+// touched, and nothing is ever deleted.
+static void test_provision_context_2_uses_x1_ca_and_leaves_context_1_alone() {
+  ScriptedStream s;
+  s.addRule("AT+CCERTDOWN", ">\r\n");
+  s.addRule("-----BEGIN CERTIFICATE-----", "OK\r\n");
+  s.addRule("AT+CSSLCFG=\"", "OK\r\n");
+  s.addRule("AT+CSSLCFG=2",
+            "+CSSLCFG: 2,3,1,0,300,\"isrgrootx1.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  s.addRule("AT+CCERTLIST", "OK\r\n", 0, std::string(), false, /*once=*/true);
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx1.pem\"\r\nOK\r\n", 0,
+            std::string(), false, /*once=*/true);
+  s.addRule("AT+CCLK?", "+CCLK: \"25/06/07,08:09:10+00\"\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  tlsctx::Plan plan;
+  plan.contextId = 2;
+  plan.caFileName = "isrgrootx1.pem";
+  plan.caPem = tlsctx::kIsrgRootX1Pem;
+  plan.caPemLen = tlsctx::kIsrgRootX1PemLen;
+  plan.handshakeTimeoutMs = 300;
+  plan.handshakeTries = 2;
+  plan.commandTimeoutMs = 300;
+  plan.promptTimeoutMs = 300;
+  plan.certDownTimeoutMs = 500;
+  plan.retries = 1;
+
+  tlsctx::Result out;
+  runProvision(s, plan, out);
+
+  TEST_ASSERT_TRUE(out.contextConfigured);
+  TEST_ASSERT_TRUE(out.contextVerified);
+  TEST_ASSERT_EQUAL_INT(3, out.sslversion);       // TLS1.2
+  TEST_ASSERT_EQUAL_INT(1, out.authmode);         // server CA
+  TEST_ASSERT_EQUAL_INT(0, out.ignorelocaltime);  // time check enforced
+  TEST_ASSERT_EQUAL_INT(1, out.enableSni);        // SNI on
+  TEST_ASSERT_TRUE(out.caAssigned);
+  TEST_ASSERT_TRUE(out.caFile == "isrgrootx1.pem");
+  TEST_ASSERT_EQUAL_UINT32(1939u, (uint32_t)out.caUploadLen);
+  TEST_ASSERT_EQUAL_INT(2, out.contextId);  // the REAL context, not a fixed "1"
+  TEST_ASSERT_FALSE(out.desynced);
+
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDOWN=\"isrgrootx1.pem\",1939") !=
+                   std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"sslversion\",2,3") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"authmode\",2,1") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"enableSNI\",2,1") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"ignorelocaltime\",2,0") !=
+                   std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"cacert\",2,\"isrgrootx1.pem\"") !=
+                   std::string::npos);
+
+  // Context 1 and the X2 file are NEVER touched; nothing is deleted.
+  TEST_ASSERT_TRUE(s.tx().find("isrgrootx2") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"sslversion\",1") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"cacert\",1") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDELE") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("HTTPINIT") == std::string::npos);
+}
+
 static void test_provision_skips_download_when_ca_already_present() {
   ScriptedStream s;
   s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx2.pem\"\r\nOK\r\n");
@@ -839,6 +1005,9 @@ static void test_provision_skips_download_when_ca_already_present() {
   TEST_ASSERT_FALSE(out.caUploadStarted);
   TEST_ASSERT_TRUE(out.contextVerified);
   TEST_ASSERT_TRUE(out.caFileListed);
+  TEST_ASSERT_EQUAL_INT(1, out.contextId);  // the REAL context is reported
+  // An existing file is REUSED, never reported as a new download.
+  TEST_ASSERT_TRUE(out.reason.find("REUSED") != std::string::npos);
   // Repeated runs never rewrite and never delete anything.
   TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDOWN") == std::string::npos);
   TEST_ASSERT_TRUE(s.tx().find("AT+CCERTDELE") == std::string::npos);
@@ -866,6 +1035,197 @@ static void test_time_feed_message_parser() {
   TEST_ASSERT_FALSE(timefeed::parseMessage("", e));
 }
 
+// ===========================================================================
+// First real position report (Traccar OsmAnd GET)
+// ===========================================================================
+static void test_position_url_is_built_with_validated_fields_and_knots_speed() {
+  posreport::Options o = testPosOptions();
+  gnsstime::FixSnapshot f;
+  f.valid = true;
+  f.latitude = 41.0082;
+  f.longitude = 28.9784;
+  f.speedValid = true;
+  f.speedKmh = 18.52;  // == 10.00 knots (the OsmAnd speed unit)
+  f.courseValid = true;
+  f.courseDeg = 45.0;
+  f.altitudeValid = true;
+  f.altitudeM = 100.0;
+
+  std::string url;
+  std::string reason;
+  TEST_ASSERT_TRUE(posreport::buildIngestUrl(o, f, 1704067200u, url, reason));
+  TEST_ASSERT_TRUE(url.find(
+      "?id=tuareg660-01&lat=41.008200&lon=28.978400&timestamp=1704067200") !=
+      std::string::npos);
+  // Traccar OsmAnd decoder: speed is in KNOTS (verified in the official source).
+  TEST_ASSERT_TRUE(url.find("&speed=10.00") != std::string::npos);
+  TEST_ASSERT_TRUE(url.find("&bearing=45.0") != std::string::npos);
+  TEST_ASSERT_TRUE(url.find("&altitude=100.0") != std::string::npos);
+  TEST_ASSERT_TRUE(url.find("&speed=18.52") == std::string::npos);  // NOT km/h
+
+  // Optional fields are OMITTED when their validity flags are false.
+  gnsstime::FixSnapshot bare;
+  bare.valid = true;
+  bare.latitude = 41.0;
+  bare.longitude = 29.0;
+  TEST_ASSERT_TRUE(posreport::buildIngestUrl(o, bare, 1704067200u, url, reason));
+  TEST_ASSERT_TRUE(url.find("&speed=") == std::string::npos);
+  TEST_ASSERT_TRUE(url.find("&bearing=") == std::string::npos);
+  TEST_ASSERT_TRUE(url.find("&altitude=") == std::string::npos);
+}
+
+static void test_position_url_rejects_invalid_stale_and_default_fixes() {
+  posreport::Options o = testPosOptions();
+  std::string url;
+  std::string reason;
+
+  gnsstime::FixSnapshot none;  // valid == false
+  TEST_ASSERT_FALSE(posreport::buildIngestUrl(o, none, 1704067200u, url, reason));
+
+  gnsstime::FixSnapshot zero;
+  zero.valid = true;
+  zero.latitude = 0.0;
+  zero.longitude = 0.0;
+  TEST_ASSERT_FALSE(posreport::buildIngestUrl(o, zero, 1704067200u, url, reason));
+  TEST_ASSERT_TRUE(reason.find("0,0") != std::string::npos);
+
+  gnsstime::FixSnapshot range;
+  range.valid = true;
+  range.latitude = 91.0;  // out of range
+  range.longitude = 29.0;
+  TEST_ASSERT_FALSE(posreport::buildIngestUrl(o, range, 1704067200u, url, reason));
+
+  gnsstime::FixSnapshot ok;
+  ok.valid = true;
+  ok.latitude = 41.0;
+  ok.longitude = 29.0;
+  TEST_ASSERT_FALSE(posreport::buildIngestUrl(o, ok, 0u, url, reason));  // no epoch
+
+  o.nowEpochUtc = 1704067200u;
+  o.maxFixAgeSec = 900;
+  TEST_ASSERT_FALSE(
+      posreport::buildIngestUrl(o, ok, 1704067200u - 1000u, url, reason));  // stale
+  TEST_ASSERT_TRUE(reason.find("fresh") != std::string::npos);
+  TEST_ASSERT_TRUE(
+      posreport::buildIngestUrl(o, ok, 1704067200u - 100u, url, reason));  // fresh
+}
+
+static void test_position_run_requires_root_200_then_sends_once() {
+  ScriptedStream s;
+  addPositionRules(s, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  posreport::Options o = testPosOptions();
+  gnsstime::FixSnapshot f;
+  f.valid = true;
+  f.latitude = 41.0;
+  f.longitude = 29.0;
+  posreport::Result out;
+  runPosition(s, o, f, 1704067200u, out);
+
+  TEST_ASSERT_TRUE(out.ran);
+  TEST_ASSERT_TRUE(out.reachable);
+  TEST_ASSERT_EQUAL_INT(200, out.rootStatus);
+  TEST_ASSERT_TRUE(out.urlBuilt);
+  TEST_ASSERT_TRUE(out.sent);
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_EQUAL_INT(200, out.status);
+  TEST_ASSERT_FALSE(out.desynced);
+  // Bound to the RSA-verified TLS context 2; cleaned up twice (root + ingest).
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPPARA=\"SSLCFG\",2") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)countOccurrences(s.tx(), "AT+HTTPINIT"));
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)countOccurrences(s.tx(), "AT+HTTPTERM"));
+  TEST_ASSERT_TRUE(s.tx().find("id=tuareg660-01") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("&lat=41.000000") != std::string::npos);
+}
+
+static void test_position_run_sends_nothing_when_root_not_200() {
+  ScriptedStream s;
+  addPositionRules(s, "+HTTPACTION: 0,500,0\r\nOK\r\n");
+  posreport::Options o = testPosOptions();
+  gnsstime::FixSnapshot f;
+  f.valid = true;
+  f.latitude = 41.0;
+  f.longitude = 29.0;
+  posreport::Result out;
+  runPosition(s, o, f, 1704067200u, out);
+
+  TEST_ASSERT_FALSE(out.reachable);
+  TEST_ASSERT_EQUAL_INT(500, out.rootStatus);
+  TEST_ASSERT_FALSE(out.urlBuilt);
+  TEST_ASSERT_FALSE(out.sent);
+  // Only the root GET was attempted; the ingest request was NEVER sent.
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)countOccurrences(s.tx(), "AT+HTTPINIT"));
+  TEST_ASSERT_TRUE(s.tx().find("&lat=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("&timestamp=") == std::string::npos);
+}
+
+static void test_position_run_sends_nothing_when_fix_invalid() {
+  ScriptedStream s;
+  addPositionRules(s, "+HTTPACTION: 0,200,0\r\nOK\r\n");
+  posreport::Options o = testPosOptions();
+  gnsstime::FixSnapshot f;  // valid == false
+  posreport::Result out;
+  runPosition(s, o, f, 0u, out);
+
+  TEST_ASSERT_TRUE(out.reachable);
+  TEST_ASSERT_FALSE(out.urlBuilt);
+  TEST_ASSERT_FALSE(out.sent);
+  TEST_ASSERT_TRUE(s.tx().find("&lat=") == std::string::npos);
+}
+
+static void test_position_run_desync_stops_before_sending() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  // No rule for AT+HTTPINIT: it times out and latches a desync.
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  posreport::Options o = testPosOptions();
+  gnsstime::FixSnapshot f;
+  f.valid = true;
+  f.latitude = 41.0;
+  f.longitude = 29.0;
+  posreport::Result out;
+  runPosition(s, o, f, 1704067200u, out);
+
+  TEST_ASSERT_TRUE(out.desynced);
+  TEST_ASSERT_FALSE(out.sent);
+  TEST_ASSERT_TRUE(s.tx().find("&lat=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPTERM") == std::string::npos);
+}
+
+static void test_gnss_time_captures_fix_only_when_opted_in() {
+  // Default (captureFix == false): NO coordinate is copied out (privacy intact).
+  {
+    ScriptedStream s;
+    s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+    s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+    s.addRule("AT+CGNSSINFO", "+CGNSSINFO: 1,1,2,\"2024/01/01\",\"00:00:00\"\r\nOK\r\n");
+    s.addRule("ATE0", "OK\r\n");
+    s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+    gnsstime::Result out;
+    runGnssTime(s, testGnssPlan(), out);
+    TEST_ASSERT_TRUE(out.timeFound);
+    TEST_ASSERT_FALSE(out.fix.valid);  // privacy default preserved
+  }
+  // Opt-in (captureFix == true): the validated fix IS copied out.
+  {
+    ScriptedStream s;
+    s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+    s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+    s.addRule("AT+CGNSSINFO", "+CGNSSINFO: 1,1,2,\"2024/01/01\",\"00:00:00\"\r\nOK\r\n");
+    s.addRule("ATE0", "OK\r\n");
+    s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+    gnsstime::Plan p = testGnssPlan();
+    p.captureFix = true;
+    gnsstime::Result out;
+    runGnssTime(s, p, out);
+    TEST_ASSERT_TRUE(out.timeFound);
+    TEST_ASSERT_TRUE(out.fix.valid);
+    TEST_ASSERT_TRUE(out.fix.latitude > 40.0 && out.fix.latitude < 42.0);
+    TEST_ASSERT_TRUE(out.fix.longitude > 28.0 && out.fix.longitude < 30.0);
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -875,6 +1235,8 @@ int main(int, char**) {
   RUN_TEST(test_not_attached_is_skip_and_sends_no_http_commands);
   RUN_TEST(test_no_active_context_is_skip_and_sends_no_http_commands);
   RUN_TEST(test_status_zero_is_a_tls_transport_failure);
+  RUN_TEST(test_action_status_710_is_ssl_session_not_started);
+  RUN_TEST(test_action_status_715_is_a_tls_handshake_failure);
   RUN_TEST(test_urc_timeout_is_unknown_and_httpterm_is_still_sent);
   RUN_TEST(test_httpaction_rejected_cleans_up_and_is_not_a_pass);
   RUN_TEST(test_desync_at_init_sends_nothing_afterwards);
@@ -885,6 +1247,7 @@ int main(int, char**) {
   RUN_TEST(test_tls_precheck_parses_ca_sni_and_lists_certificates);
   RUN_TEST(test_tls_precheck_desync_sends_nothing_afterwards);
   RUN_TEST(test_ca_pem_is_the_real_isrg_root_x2);
+  RUN_TEST(test_ca_pem_is_the_real_isrg_root_x1);
   RUN_TEST(test_cclk_format_and_usability);
   RUN_TEST(test_provision_happy_path_sets_tls12_authmode_sni_and_ca);
   RUN_TEST(test_provision_without_trusted_time_stops_before_any_write);
@@ -896,7 +1259,15 @@ int main(int, char**) {
   RUN_TEST(test_gnss_time_from_gps_is_validated_and_used);
   RUN_TEST(test_gnss_time_no_fix_reports_reason_and_finishes);
   RUN_TEST(test_provision_skips_download_when_ca_already_present);
+  RUN_TEST(test_provision_context_2_uses_x1_ca_and_leaves_context_1_alone);
   RUN_TEST(test_time_feed_message_parser);
+  RUN_TEST(test_position_url_is_built_with_validated_fields_and_knots_speed);
+  RUN_TEST(test_position_url_rejects_invalid_stale_and_default_fixes);
+  RUN_TEST(test_position_run_requires_root_200_then_sends_once);
+  RUN_TEST(test_position_run_sends_nothing_when_root_not_200);
+  RUN_TEST(test_position_run_sends_nothing_when_fix_invalid);
+  RUN_TEST(test_position_run_desync_stops_before_sending);
+  RUN_TEST(test_gnss_time_captures_fix_only_when_opted_in);
 
   return UNITY_END();
 }

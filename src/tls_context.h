@@ -87,6 +87,7 @@ struct Result {
   bool ran = false;
   bool handshakeOk = false;
   bool desynced = false;
+  int contextId = -1;  // the REAL context this provisioning targeted (from Plan)
 
   // Clock
   bool clockRead = false;

@@ -223,6 +223,8 @@ void runProvision(AtClient& at, const Plan& plan, Result& out, StageFn onStage,
                   void* ctx) {
   out = Result();
   out.ran = true;
+  out.contextId = plan.contextId;  // the REAL context every stage/reason refers to
+  const std::string ctxId = std::to_string(plan.contextId);
 
   const auto abortIfDesync = [&](const char* stage) -> bool {
     if (at.desynchronized()) {
@@ -379,8 +381,8 @@ void runProvision(AtClient& at, const Plan& plan, Result& out, StageFn onStage,
     }
   }
 
-  // --- 4) Configure ONLY context 1 (TLS1.2, authmode=1, SNI, time check) ---
-  reportStage(onStage, ctx, "configure TLS context 1");
+  // --- 4) Configure ONLY the target context (TLS1.2, authmode=1, SNI, time) --
+  reportStage(onStage, ctx, ("configure TLS context " + ctxId).c_str());
   {
     const std::string idx = std::to_string(plan.contextId);
     const auto writeItem = [&](const char* item, const std::string& value) -> bool {
@@ -404,12 +406,13 @@ void runProvision(AtClient& at, const Plan& plan, Result& out, StageFn onStage,
     return;
   }
   if (!out.contextConfigured) {
-    out.reason = "a TLS context 1 write was rejected (context left unchanged)";
+    out.reason = "a TLS context " + ctxId +
+                 " write was rejected (context left unchanged)";
     return;
   }
 
   // --- 5) Verify: re-read the context and list the certificate files --------
-  reportStage(onStage, ctx, "verify AT+CSSLCFG=1");
+  reportStage(onStage, ctx, ("verify AT+CSSLCFG=" + ctxId).c_str());
   {
     std::string response;
     const std::string command = std::string("AT+CSSLCFG=") + std::to_string(plan.contextId);
@@ -452,15 +455,23 @@ void runProvision(AtClient& at, const Plan& plan, Result& out, StageFn onStage,
   }
 
   if (!out.contextVerified) {
-    out.reason = "context 1 was written but the re-read did not confirm it";
+    out.reason =
+        "context " + ctxId + " was written but the re-read did not confirm it";
   } else if (!out.caFileListed) {
     out.reason =
-        "context 1 verified, but the CA file was not listed by AT+CCERTLIST "
-        "(the download may not have been stored)";
+        "context " + ctxId +
+        " verified, but the CA file was not listed by AT+CCERTLIST (the file may "
+        "not have been stored)";
+  } else if (out.caAlreadyPresent) {
+    out.reason =
+        "TLS context " + ctxId +
+        " provisioned and verified (existing CA file REUSED, not re-downloaded): "
+        "TLS1.2, authmode=1 (server CA), SNI on, ignorelocaltime=0, CA assigned";
   } else {
     out.reason =
-        "TLS context 1 provisioned and verified: TLS1.2, authmode=1 (server CA), "
-        "SNI on, ignorelocaltime=0, CA assigned";
+        "TLS context " + ctxId +
+        " provisioned and verified (CA file downloaded): TLS1.2, authmode=1 "
+        "(server CA), SNI on, ignorelocaltime=0, CA assigned";
   }
 }
 

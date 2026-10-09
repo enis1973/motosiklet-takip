@@ -51,6 +51,31 @@
       (`scripts/send-utc-time.ps1`) → after the script opens the port, do a
       **physical RESET** → read the HTTPS result.
 
+## First verified GNSS position upload (2026-10-09, COM5)
+
+> **Status: PERFORMED ON HARDWARE (2026-10-09, COM5).** The tracktest firmware
+> sent ONE real GNSS fix and the user saw it on the Traccar map. No coordinates
+> and no secrets are recorded here.
+
+- [x] **RSA comparison target** (`valid-isrgrootx1.letsencrypt.org`, RSA cert,
+      **ISRG Root X1** chain) → **HTTP 200**.
+- [x] **Old ECDSA target** (`motosiklet-takip.duckdns.org`, **ISRG Root X2**
+      chain) → **710** (SSL session could not be started). Both were tested with
+      the SAME rules (TLS1.2, authmode=1, SNI=1, ignorelocaltime=0); certificate
+      verification was NEVER disabled.
+- [x] **Server (Oracle Caddy):** moved to an **RSA certificate / ISRG Root X1**
+      chain.
+- [x] **Endpoint:** `/ingest` → local **OsmAnd (Traccar) 5055**; **5055 is NOT
+      exposed outward** (reached only through Caddy).
+- [x] **Real GNSS fix** for `tuareg660-01` obtained in **~17 seconds**.
+- [x] **Upload:** server web root **HTTP 200**, the ONE position upload
+      **HTTP 200**; the user **saw the position on the Traccar map**.
+- [x] **One upload per boot** (the loop does not send again).
+- [ ] **Still required / not done:** the **USB time feed** (`TIME:<epoch>`) is
+      required; **automatic time**, **continuous tracking** and **standalone
+      operation** are not finished; the **negative hostname-verification test**
+      (rejecting a wrong hostname/certificate) has NOT been run.
+
 The firmware under test prints a single, bounded diagnostic run after every
 boot. Every exchange is bounded in **time** and in **bytes**, so it never loops
 forever and never waits indefinitely. The whole GNSS section has a worst case

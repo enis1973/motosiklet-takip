@@ -48,6 +48,28 @@ struct Plan {
   uint32_t commandTimeoutMs = 5000; // ordinary queries
   uint32_t powerTimeoutMs = 15000;  // AT+CGNSSPWR=1
   uint8_t  retries = 1;             // ADDITIONAL attempts per plain command
+
+  // OPT-IN coordinate capture. DEFAULT false keeps this module's privacy rule
+  // (NO coordinate is ever copied out). Set true ONLY when the caller actually
+  // needs the position (the track test); the coordinates are then copied into
+  // Result::fix and are never logged by this module.
+  bool captureFix = false;
+};
+
+// An opt-in snapshot of the FIRST validated fix. Coordinates are filled in ONLY
+// when Plan::captureFix is true; otherwise `valid` stays false and the module
+// keeps no coordinates at all. Optional measurements follow the same validity
+// rule as parsers::GnssFix (a value is meaningful only when its flag is true).
+struct FixSnapshot {
+  bool valid = false;
+  double latitude = 0.0;
+  double longitude = 0.0;
+  bool speedValid = false;
+  double speedKmh = 0.0;      // converted from the documented knots (x 1.852)
+  bool courseValid = false;
+  double courseDeg = 0.0;
+  bool altitudeValid = false;
+  double altitudeM = 0.0;
 };
 
 struct Result {
@@ -61,6 +83,7 @@ struct Result {
   uint32_t epochUtc = 0;
   uint32_t waitedMs = 0;
   uint32_t polls = 0;
+  FixSnapshot fix;            // populated ONLY when Plan::captureFix is true
   std::string reason;
 };
 

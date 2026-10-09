@@ -43,6 +43,17 @@ void reportStage(StageFn fn, void* ctx, const char* name) {
   }
 }
 
+// The A76XX HTTP service returns module errors in the +HTTPACTION <statuscode>
+// field for the 7xx range. These are NOT HTTP statuses and must NEVER be
+// reported as an "unexpected HTTP status". The two SSL ones observed on the
+// device are classified explicitly (A76XX AT Command Manual, §16.3.2):
+//   710 : the SSL session could not be started (no secure session was opened)
+//   715 : the TLS handshake failed
+constexpr int kA76xxSslSessionError = 710;  // "SSL session could not be started"
+constexpr int kA76xxHandshakeFailed = 715;  // "Handshake failed"
+constexpr int kA76xxErrMin = 700;           // module-error range (inclusive)
+constexpr int kA76xxErrMax = 799;           // module-error range (inclusive)
+
 // True when AT+CGACT? reports at least one ACTIVE context (read-only).
 bool anyActiveContext(const std::string& response) {
   parsers::PdpActivations acts;
@@ -276,9 +287,30 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
       out.reason =
           "status 0: the request failed before any HTTP status (TLS handshake, "
           "DNS or connection; AT+HTTPACTION does not separate them)";
+    } else if (action.status == kA76xxSslSessionError) {
+      // 710 is an A76XX MODULE error, not an HTTP status.
+      out.tlsTransport = Outcome::Fail;
+      out.reason =
+          "status 710 (A76XX): the SSL session could not be started -- the "
+          "secure session was never opened, so no HTTP status exists.";
+    } else if (action.status == kA76xxHandshakeFailed) {
+      // 715 is an A76XX MODULE error, not an HTTP status.
+      out.tlsTransport = Outcome::Fail;
+      out.reason =
+          "status 715 (A76XX): the TLS handshake failed -- the certificate / "
+          "cipher negotiation did not complete, so no HTTP status exists.";
+    } else if (action.status >= kA76xxErrMin && action.status <= kA76xxErrMax) {
+      // Any other 7xx A76XX SSL/HTTP module error (e.g. a CA/verify error).
+      out.tlsTransport = Outcome::Fail;
+      out.reason =
+          "status " + std::to_string(action.status) +
+          " (A76XX SSL/HTTP module error): the secure request failed before any "
+          "HTTP status. This is NOT an HTTP status.";
     } else {
       out.tlsTransport = Outcome::Unknown;
-      out.reason = "unexpected HTTP status value";
+      out.reason =
+          "unrecognized status value (neither an HTTP status nor a known A76XX "
+          "SSL error)";
     }
   } else {
     out.tlsTransport = Outcome::Unknown;

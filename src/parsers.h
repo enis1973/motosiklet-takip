@@ -206,11 +206,16 @@ const char* gnssResultText(GnssResult result);
 // GNSS (AT+CGNSSINFO)
 // ---------------------------------------------------------------------------
 //
-// AT+CGNSSINFO is a SEPARATE command from AT+CGPSINFO (the two names differ by
-// three letters and are easy to confuse). It carries multi-constellation
-// metadata and its number of leading fields varies between firmware builds, so
-// instead of hard-coding field indices this parser SCANS for the first valid
-// <lat>,<N|S>,<long>,<E|W> quartet and validates it exactly like AT+CGPSINFO.
+// AT+CGNSSINFO (official A76XX AT Command Manual V1.09, §24.2.12) reports the
+// fix MODE, the per-constellation satellite counts, the coordinate quartet, the
+// UTC date/time, the speed/course AND the DOP figures (PDOP/HDOP/VDOP). Its
+// field ORDER differs between firmware builds, so this parser does NOT hard-code
+// one layout: it locates the coordinate quartet and then recognises the two
+// documented DOP placements:
+//   * standard : <GPS-SVs>,<GLO-SVs>,<BDO-SVs>,<mode>,<PDOP>,<HDOP>,<VDOP>,<quartet>,<date>,<time>,<alt>,<speed>,<course>
+//   * variant  : <mode>,<GPS-SVs>,<GLO-SVs>,<BDO-SVs>,<quartet>,<date>,<time>,<alt>,<speed>,<course>,<PDOP>,<HDOP>,<VDOP>
+// Quality fields are reported ONLY when the layout was recognised. The raw
+// answer is never logged and NO coordinate is retained (only fix/quality).
 // ---------------------------------------------------------------------------
 
 struct CgnssInfo {
@@ -218,9 +223,25 @@ struct CgnssInfo {
   bool allEmpty = false;  // well-formed but every field empty -> no fix yet
   bool fix = false;       // a valid, range-checked position quartet was found
   std::string reason;     // populated when `fix` is false
+
+  // Position QUALITY (parsed only when the firmware-specific layout is known).
+  bool qualityParsed = false;  // fix mode + satellite counts were recognised
+  int fixMode = -1;            // 0/1 no fix, 2 = 2D, 3 = 3D (documented)
+  int satsUsed = -1;           // total of the leading constellation SV counts
+  bool dopParsed = false;      // PDOP/HDOP/VDOP were recognised
+  double pdop = 0.0;
+  double hdop = 0.0;
+  double vdop = 0.0;
 };
 
 CgnssInfo parseCgnssInfo(const std::string& response);
+
+// Initial position-quality gate (manual §24.2.12). A fix is accepted only when
+// the layout was recognised, the mode is at least `minFixMode` (3 = 3D), the
+// satellite total is at least `minSats` and HDOP/PDOP are within bounds. On
+// failure `reason` carries a SHORT, coordinate-free explanation.
+bool cgnssQualityAccepted(const CgnssInfo& info, int minFixMode, int minSats,
+                          double maxHdop, double maxPdop, std::string& reason);
 
 // ---------------------------------------------------------------------------
 // NMEA (streamed sentences: GGA / GSV / RMC)

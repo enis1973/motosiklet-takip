@@ -272,6 +272,33 @@ constexpr uint8_t  TRACK_LOOP_GNSS_MAX_RESYNCS      = 3;
 constexpr uint32_t TRACK_LOOP_GNSS_RESYNC_TIMEOUT_MS = 2000;
 constexpr uint8_t  TRACK_LOOP_GNSS_RESYNC_TRIES     = 3;
 
+// --- Movement / stationary filtering (suppress GNSS drift) -------------------
+// A stationary receiver jitters AND reports a noisy speed: measured on device, a
+// parked unit produced 8-62 m position jumps and an intermittent speed >= 3 km/h.
+// The GNSS speed ALONE must therefore NEVER move the anchor. The tracker pins a
+// stationary receiver to a fixed ANCHOR (only the timestamp advances) and accepts
+// a new position only when movement is proven:
+//   * within TRACK_LOOP_ANCHOR_RADIUS_M -> stationary, whatever the speed;
+//   * the first fix beyond the radius -> a MOVE-CANDIDATE (raw point not sent);
+//   * movement is CONFIRMED by TWO consecutive samples that BOTH lie beyond the
+//     radius, BOTH carry a valid GNSS speed >= TRACK_LOOP_GNSS_MOVE_SPEED_KMH,
+//     whose step is >= TRACK_LOOP_PAIR_MIN_M and whose coordinate-derived speed
+//     is >= TRACK_LOOP_COMPUTED_MOVE_MIN_KMH;
+//   * three consecutive LOW-speed fixes beyond the radius clustered within
+//     TRACK_LOOP_CLUSTER_MAX_M relocate the anchor to their MEDIAN
+//     (RELOCATED-STATIONARY), so a device carried elsewhere and parked is not
+//     rejected forever;
+//   * MOVING mode continues while the coordinate-derived speed stays >=
+//     TRACK_LOOP_COMPUTED_MOVE_MIN_KMH and exits after two calm cycles (derived
+//     speed < TRACK_LOOP_MOVING_EXIT_KMH and step <= the radius).
+// The altitude is NEVER movement evidence.
+constexpr double   TRACK_LOOP_ANCHOR_RADIUS_M       = 35.0;  // <= this = stationary
+constexpr double   TRACK_LOOP_GNSS_MOVE_SPEED_KMH   = 3.0;   // GNSS speed required
+constexpr double   TRACK_LOOP_COMPUTED_MOVE_MIN_KMH = 2.0;   // derived speed to move
+constexpr double   TRACK_LOOP_PAIR_MIN_M            = 15.0;  // min confirming step
+constexpr double   TRACK_LOOP_CLUSTER_MAX_M         = 20.0;  // relocation cluster
+constexpr double   TRACK_LOOP_MOVING_EXIT_KMH       = 1.5;   // derived speed (calm)
+
 // --- Laptop-provided UTC over the USB console (bounded; no Wi-Fi/NTP) --------
 // The firmware prints the token "TIME_REQUEST" on the USB console and waits a
 // BOUNDED time for ONE message "TIME:<epoch>" from the operator's laptop (see

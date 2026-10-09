@@ -864,6 +864,35 @@ static void printTrackStatus(const tracker::Status& st, tracker::Step last) {
   Serial.print(F("  error storm        : "));
   Serial.println(st.gnssErrorStorm ? F("yes (poll stopped early)") : F("no"));
 
+  Serial.println(F("  -- movement filter (coordinate-free) --"));
+  Serial.print(F("  last movement     : "));
+  if (st.lastMovementDecision.empty()) {
+    Serial.println(F("n/a"));
+  } else {
+    Serial.println(st.lastMovementDecision.c_str());
+  }
+  Serial.print(F("  anchor / step (m) : "));
+  Serial.print(st.lastMovementDistanceM, 1);
+  Serial.print(F(" / "));
+  Serial.println(st.lastMovementStepM, 1);
+  Serial.print(F("  gnss / computed   : "));
+  if (st.lastMovementGnssKmh < 0.0) {
+    Serial.print(F("n/a"));
+  } else {
+    Serial.print(st.lastMovementGnssKmh, 1);
+  }
+  Serial.print(F(" / "));
+  if (st.lastMovementComputedKmh < 0.0) {
+    Serial.println(F("n/a km/h"));
+  } else {
+    Serial.print(st.lastMovementComputedKmh, 1);
+    Serial.println(F(" km/h"));
+  }
+  Serial.print(F("  anchored / moved  : "));
+  Serial.print(static_cast<unsigned long>(st.stationarySends));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.movingSends));
+
   Serial.print(F("  AT channel desync : "));
   Serial.println(st.desynced ? F("YES (stopped; restart the device)") : F("no"));
   Serial.print(F("  reason            : "));
@@ -905,6 +934,12 @@ static void runTrackLoop() {
   cfg.backoffCapMs = appcfg::TRACK_LOOP_BACKOFF_CAP_MS;
   cfg.maxSleepMs = appcfg::TRACK_LOOP_SLEEP_CAP_MS;
   cfg.rootCheckAtStartup = appcfg::TRACK_LOOP_ROOT_CHECK_AT_STARTUP;
+  cfg.anchorRadiusM = appcfg::TRACK_LOOP_ANCHOR_RADIUS_M;
+  cfg.gnssMoveSpeedKmh = appcfg::TRACK_LOOP_GNSS_MOVE_SPEED_KMH;
+  cfg.computedMoveMinKmh = appcfg::TRACK_LOOP_COMPUTED_MOVE_MIN_KMH;
+  cfg.pairMinM = appcfg::TRACK_LOOP_PAIR_MIN_M;
+  cfg.clusterMaxM = appcfg::TRACK_LOOP_CLUSTER_MAX_M;
+  cfg.movingExitKmh = appcfg::TRACK_LOOP_MOVING_EXIT_KMH;
   cfg.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
   cfg.powerTimeoutMs = appcfg::AT_TIMEOUT_POWER_MS;
   cfg.urcTimeoutMs = appcfg::HTTPS_TEST_URC_TIMEOUT_MS;

@@ -1,6 +1,7 @@
 #include "gnss_time.h"
 
 #include <cstdint>
+#include <cstdio>
 
 #include "parsers.h"
 
@@ -567,31 +568,81 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
       if (parsed == parsers::GnssResult::Ok) {
         uint32_t epoch = 0;
         if (gnssUtcToEpoch(fix.utcDate, fix.utcTime, epoch)) {
-          out.timeFound = true;
-          out.utcDate = fix.utcDate;  // date only by default: no coordinate copy
-          out.utcTime = fix.utcTime;
-          out.epochUtc = epoch;
-          out.lastPollOutcome = "fix";
-          if (plan.captureFix) {
-            // OPT-IN: copy the validated fix (and its optional measurements) out
-            // ONLY when the caller explicitly asked for it. Never logged here.
-            out.fix.valid = true;
-            out.fix.latitude = fix.latitude;
-            out.fix.longitude = fix.longitude;
-            out.fix.speedValid = fix.speedValid;
-            out.fix.speedKmh = fix.speedKmh;
-            out.fix.courseValid = fix.courseValid;
-            out.fix.courseDeg = fix.courseDeg;
-            out.fix.altitudeValid = fix.altitudeValid;
-            out.fix.altitudeM = fix.altitude;
+          // --- Position-quality gate (official AT+CGNSSINFO, §24.2.12) -------
+          // A coordinate is only handed to the caller (and may only build/move
+          // an anchor) when it passes the initial quality gate. A rejected fix
+          // produces NO position and changes NO anchor; only QUALITY-REJECTED is
+          // reported (coordinate-free).
+          std::string qresp;
+          const bool qok =
+              at.send("AT+CGNSSINFO", qresp, plan.commandTimeoutMs, 0);
+          if (at.desynchronized()) {
+            if (recover()) {
+              continue;
+            }
+            out.desynced = true;
+            out.reason =
+                "channel could not be re-verified after an AT+CGNSSINFO query";
+            return;
           }
-          break;
+          parsers::CgnssInfo qi;
+          if (qok) {
+            qi = parsers::parseCgnssInfo(qresp);
+          }
+          out.lastFixMode = qi.fixMode;
+          out.lastSats = qi.satsUsed;
+          out.lastPdop = qi.dopParsed ? qi.pdop : -1.0;
+          out.lastHdop = qi.dopParsed ? qi.hdop : -1.0;
+
+          std::string qreason;
+          const bool qualityOk =
+              !plan.qualityGateEnabled ||
+              parsers::cgnssQualityAccepted(qi, plan.qualityMinFixMode,
+                                            plan.qualityMinSats,
+                                            plan.qualityMaxHdop,
+                                            plan.qualityMaxPdop, qreason);
+          if (!qualityOk) {
+            ++out.qualityRejected;
+            out.lastQualityReason = qreason;
+            out.lastPollOutcome = "quality-rejected";
+            char ql[160];
+            std::snprintf(ql, sizeof(ql),
+                          "quality rejected: fix=%d sats=%d pdop=%.1f hdop=%.1f (%s)",
+                          qi.fixMode, qi.satsUsed,
+                          qi.dopParsed ? qi.pdop : -1.0,
+                          qi.dopParsed ? qi.hdop : -1.0, qreason.c_str());
+            reportStage(onStage, ctx, ql);
+            // Keep searching for a QUALITY fix (no anchor/position change here).
+          } else {
+            ++out.qualityAcceptedCount;
+            out.lastQualityReason = "accepted";
+            out.timeFound = true;
+            out.utcDate = fix.utcDate;  // date only by default: no coordinate copy
+            out.utcTime = fix.utcTime;
+            out.epochUtc = epoch;
+            out.lastPollOutcome = "fix";
+            if (plan.captureFix) {
+              // OPT-IN: copy the validated fix (and its optional measurements) out
+              // ONLY when the caller explicitly asked for it. Never logged here.
+              out.fix.valid = true;
+              out.fix.latitude = fix.latitude;
+              out.fix.longitude = fix.longitude;
+              out.fix.speedValid = fix.speedValid;
+              out.fix.speedKmh = fix.speedKmh;
+              out.fix.courseValid = fix.courseValid;
+              out.fix.courseDeg = fix.courseDeg;
+              out.fix.altitudeValid = fix.altitudeValid;
+              out.fix.altitudeM = fix.altitude;
+            }
+            break;
+          }
+        } else {
+          // A valid COORDINATE fix whose UTC could not be validated.
+          ++out.invalidUtcFixes;
+          out.lastPollOutcome = "valid-fix-invalid-utc";
+          reportStage(onStage, ctx,
+                      "AT+CGPSINFO: valid fix but INVALID UTC date/time");
         }
-        // A valid COORDINATE fix whose UTC could not be validated.
-        ++out.invalidUtcFixes;
-        out.lastPollOutcome = "valid-fix-invalid-utc";
-        reportStage(onStage, ctx,
-                    "AT+CGPSINFO: valid fix but INVALID UTC date/time");
       } else if (parsed == parsers::GnssResult::NoFix) {
         ++out.wellFormedNoFix;
         out.lastPollOutcome = "no-fix";

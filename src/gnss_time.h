@@ -61,6 +61,16 @@ struct Plan {
   uint32_t resyncTimeoutMs = 2000;  // per "AT" attempt inside one recovery
   uint8_t  resyncTries = 3;         // "AT" attempts per recovery (bounded)
 
+  // INITIAL position-quality gate (official AT+CGNSSINFO, §24.2.12). A fix is
+  // accepted only when it is a 3D fix with enough satellites and a good DOP; a
+  // coordinate that fails the gate is NEVER handed to the caller (so it can never
+  // build or move an anchor). Disable only for host tests of older behaviour.
+  bool   qualityGateEnabled = true;
+  int    qualityMinFixMode = 3;     // 3 = 3D
+  int    qualityMinSats = 6;        // total satellites used >= 6
+  double qualityMaxHdop = 2.5;
+  double qualityMaxPdop = 4.0;
+
   // While the bounded search keeps waiting, emit ONE short, coordinate-free and
   // raw-free status line approximately this often (progress without a position
   // or any modem answer). Default ~30 s.
@@ -109,6 +119,15 @@ struct Result {
   uint32_t polls = 0;
   uint32_t resyncs = 0;       // bounded AT re-verifications actually performed
   FixSnapshot fix;            // populated ONLY when Plan::captureFix is true
+
+  // Position QUALITY (coordinate-free, from AT+CGNSSINFO): the LAST fix evaluated.
+  uint32_t qualityAcceptedCount = 0;  // fixes that passed the quality gate
+  uint32_t qualityRejected = 0;       // fixes rejected by the quality gate
+  int lastFixMode = -1;               // 0/1 no fix, 2 = 2D, 3 = 3D
+  int lastSats = -1;                  // total satellites used
+  double lastPdop = -1.0;             // -1 = not recognised
+  double lastHdop = -1.0;             // -1 = not recognised
+  std::string lastQualityReason;      // short, coordinate-free reason
 
   // Coordinate-free / raw-free acquisition DIAGNOSTICS (NEVER a position and
   // NEVER a raw modem answer). These make a long wait explainable on the serial

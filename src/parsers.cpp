@@ -735,8 +735,13 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
   std::vector<std::string> fields = splitFields(payload, ',');
   bool anyFieldPresent = false;
   for (size_t i = 0; i < fields.size(); ++i) {
-    fields[i] = trim(fields[i]);
-    if (!fields[i].empty()) {
+    std::string f = trim(fields[i]);
+    // Some builds quote the fields; strip a single surrounding pair of quotes.
+    if (f.size() >= 2 && f.front() == '"' && f.back() == '"') {
+      f = trim(f.substr(1, f.size() - 2));
+    }
+    fields[i] = f;
+    if (!f.empty()) {
       anyFieldPresent = true;
     }
   }
@@ -755,16 +760,111 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
   double lon = 0.0;
   char ns = 0;
   char ew = 0;
+  size_t q = fields.size();
   for (size_t i = 0; i + 3 < fields.size(); ++i) {
     if (tryQuartetAt(fields, i, lat, ns, lon, ew)) {
-      out.fix = true;
+      q = i;
+      break;
+    }
+  }
+  if (q == fields.size()) {
+    out.reason =
+        "non-empty payload without a valid <lat>,<N/S>,<long>,<E/W> quartet";
+    return out;
+  }
+  out.fix = true;
+
+  // --- Quality extraction for the two documented layouts -------------------
+  const auto asInt = [](const std::string& s, int& v) -> bool {
+    if (s.empty() || s.size() > 3) {
+      return false;
+    }
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] < '0' || s[i] > '9') {
+        return false;
+      }
+    }
+    v = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+      v = v * 10 + (s[i] - '0');
+    }
+    return true;
+  };
+  const auto asDop = [](const std::string& s, double& v) -> bool {
+    if (s.empty() || !parseBoundedDouble(s, v)) {
+      return false;
+    }
+    return v > 0.0 && v <= 50.0;
+  };
+
+  // STANDARD: <GPS>,<GLO>,<BDO>,<mode>,<PDOP>,<HDOP>,<VDOP>,<quartet>,...
+  if (q >= 7) {
+    double pd = 0.0, hd = 0.0, vd = 0.0;
+    int g = 0, gl = 0, bd = 0, mode = -1;
+    if (asDop(fields[q - 3], pd) && asDop(fields[q - 2], hd) &&
+        asDop(fields[q - 1], vd) && asInt(fields[q - 7], g) &&
+        asInt(fields[q - 6], gl) && asInt(fields[q - 5], bd) &&
+        asInt(fields[q - 4], mode) && mode >= 0 && mode <= 3) {
+      out.qualityParsed = true;
+      out.dopParsed = true;
+      out.fixMode = mode;
+      out.satsUsed = g + gl + bd;
+      out.pdop = pd;
+      out.hdop = hd;
+      out.vdop = vd;
       return out;
     }
   }
-
-  out.reason =
-      "non-empty payload without a valid <lat>,<N/S>,<long>,<E/W> quartet";
+  // VARIANT: <mode>,<GPS>,<GLO>,<BDO>,<quartet>,...,<PDOP>,<HDOP>,<VDOP>
+  if (q >= 4 && fields.size() >= 3) {
+    int mode = -1, g = 0, gl = 0, bd = 0;
+    double pd = 0.0, hd = 0.0, vd = 0.0;
+    if (asInt(fields[q - 4], mode) && mode >= 0 && mode <= 3 &&
+        asInt(fields[q - 3], g) && asInt(fields[q - 2], gl) &&
+        asInt(fields[q - 1], bd) && asDop(fields[fields.size() - 3], pd) &&
+        asDop(fields[fields.size() - 2], hd) &&
+        asDop(fields[fields.size() - 1], vd)) {
+      out.qualityParsed = true;
+      out.dopParsed = true;
+      out.fixMode = mode;
+      out.satsUsed = g + gl + bd;
+      out.pdop = pd;
+      out.hdop = hd;
+      out.vdop = vd;
+      return out;
+    }
+  }
   return out;
+}
+
+bool cgnssQualityAccepted(const CgnssInfo& info, int minFixMode, int minSats,
+                          double maxHdop, double maxPdop, std::string& reason) {
+  if (!info.qualityParsed) {
+    reason = "quality fields not recognised in +CGNSSINFO";
+    return false;
+  }
+  if (info.fixMode < minFixMode) {
+    reason = "fix mode is not 3D";
+    return false;
+  }
+  if (info.satsUsed < minSats) {
+    reason = "too few satellites";
+    return false;
+  }
+  if (!info.dopParsed) {
+    reason = "DOP fields not recognised";
+    return false;
+  }
+  if (info.hdop > maxHdop) {
+    reason = "HDOP too high";
+    return false;
+  }
+  if (info.pdop > maxPdop) {
+    reason = "PDOP too high";
+    return false;
+  }
+  reason = "quality accepted";
+  return true;
 }
 
 // ---------------------------------------------------------------------------

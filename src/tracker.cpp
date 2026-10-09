@@ -1,5 +1,7 @@
 #include "tracker.h"
 
+#include <cstdio>
+
 #include "https_test.h"
 #include "position_report.h"
 #include "tls_context.h"
@@ -292,6 +294,101 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     return Step::FixUnavailable;
   }
 
+  // --- 7b) Stationary filter: choose WHICH point to report ------------------
+  // A stationary receiver still jitters; pin it to an anchor (advancing only the
+  // timestamp) so no fake line is drawn, and accept a new position only when
+  // movement is proven (speed >= threshold, or two consistent fixes outside the
+  // radius). Altitude/bearing are never used as movement evidence.
+  trackpolicy::MovementFix mf;
+  mf.lat = gr.fix.latitude;
+  mf.lon = gr.fix.longitude;
+  mf.speedValid = gr.fix.speedValid;
+  mf.speedKmh = gr.fix.speedKmh;
+  mf.epoch = gr.epochUtc;
+  trackpolicy::MovementThresholds mth;
+  mth.anchorRadiusM = cfg.anchorRadiusM;
+  mth.gnssMoveSpeedKmh = cfg.gnssMoveSpeedKmh;
+  mth.computedMoveMinKmh = cfg.computedMoveMinKmh;
+  mth.pairMinM = cfg.pairMinM;
+  mth.clusterMaxM = cfg.clusterMaxM;
+  mth.movingExitKmh = cfg.movingExitKmh;
+
+  // --- 7a) FIRST anchor: median of THREE quality fixes (never a single fix) --
+  // A position that failed the quality gate never reaches here (gnss_time only
+  // returns quality fixes), so every fix below is a vetted sample.
+  if (!st.anchorBuild.hasAnchor) {
+    double aLat = 0.0;
+    double aLon = 0.0;
+    if (!trackpolicy::buildAnchor(mf, cfg.anchorRadiusM, st.anchorBuild, aLat,
+                                  aLon)) {
+      char note[80];
+      std::snprintf(note, sizeof(note), "anchor building: %u/3 quality fixes",
+                    static_cast<unsigned>(st.anchorBuild.count));
+      reportStage(onStage, ctx, note);
+      st.lastMovementDecision = "PENDING-ANCHOR";
+      st.lastReason = "building the first anchor from quality fixes";
+      ++st.skipCount;
+      return Step::FixUnavailable;  // nothing is sent until an anchor exists
+    }
+    // Seed the movement state with the median anchor.
+    st.movement.hasAnchor = true;
+    st.movement.anchorLat = aLat;
+    st.movement.anchorLon = aLon;
+    reportStage(onStage, ctx, "anchor established (median of 3 quality fixes)");
+  }
+
+  const trackpolicy::MovementResult mr =
+      trackpolicy::evaluateMovement(mf, mth, st.movement);
+  st.lastMovementDecision = trackpolicy::movementDecisionText(mr.decision);
+  st.lastMovementDistanceM = mr.distanceFromAnchorM;
+  st.lastMovementStepM = mr.stepDistanceM;
+  st.lastMovementGnssKmh = mr.gnssSpeedKmh;
+  st.lastMovementComputedKmh = mr.computedSpeedKmh;
+  if (mr.reportAnchor) {
+    ++st.stationarySends;
+  } else {
+    ++st.movingSends;
+  }
+
+  // Log ONLY the decision, the distances (m) and the speeds (km/h) -- never a
+  // coordinate, URL, IMEI or secret.
+  {
+    char gnss[24];
+    char comp[24];
+    if (st.lastMovementGnssKmh < 0.0) {
+      std::snprintf(gnss, sizeof(gnss), "n/a");
+    } else {
+      std::snprintf(gnss, sizeof(gnss), "%.1f", st.lastMovementGnssKmh);
+    }
+    if (st.lastMovementComputedKmh < 0.0) {
+      std::snprintf(comp, sizeof(comp), "n/a");
+    } else {
+      std::snprintf(comp, sizeof(comp), "%.1f", st.lastMovementComputedKmh);
+    }
+    char note[160];
+    std::snprintf(note, sizeof(note),
+                  "movement decision: %s anchor=%.1f m step=%.1f m gnss=%s km/h "
+                  "computed=%s km/h",
+                  st.lastMovementDecision.c_str(), st.lastMovementDistanceM,
+                  st.lastMovementStepM, gnss, comp);
+    reportStage(onStage, ctx, note);
+  }
+
+  // Build the snapshot actually reported: the fixed ANCHOR (timestamp advances,
+  // speed forced to 0, no bearing/altitude) or the real, accepted fix.
+  gnsstime::FixSnapshot outFix;
+  outFix.valid = true;
+  if (mr.reportAnchor) {
+    outFix.latitude = st.movement.anchorLat;
+    outFix.longitude = st.movement.anchorLon;
+    outFix.speedValid = true;      // explicitly not moving
+    outFix.speedKmh = 0.0;
+    outFix.courseValid = false;    // omit a drifting bearing
+    outFix.altitudeValid = false;  // omit a drifting altitude
+  } else {
+    outFix = gr.fix;               // the real accepted fix, validity flags kept
+  }
+
   // --- 8) Send exactly ONE position (no per-send web-root request) ---------
   reportStage(onStage, ctx, "send ONE position (https)");
   const uint32_t sendStartMs = now();
@@ -310,7 +407,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   po.retries = cfg.retries;
 
   posreport::Result pr;
-  posreport::run(at, po, gr.fix, gr.epochUtc, pr, onStage, ctx);
+  posreport::run(at, po, outFix, gr.epochUtc, pr, onStage, ctx);
   st.lastSendMs = sendStartMs;  // the 60 s gate measures from the attempt
   st.hasSent = true;
   ++st.attemptCount;

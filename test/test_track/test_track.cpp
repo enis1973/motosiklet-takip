@@ -17,6 +17,7 @@
 
 #include <unity.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -28,6 +29,16 @@
 #include "track_policy.h"
 #include "tracker.h"
 #include "tls_context.h"
+
+// The project's Unity build is compiled WITHOUT double support (no
+// UNITY_INCLUDE_DOUBLE), so provide a tolerance-based comparison for the
+// anchor assertions below instead of relying on TEST_ASSERT_EQUAL_DOUBLE.
+static void assertDoubleNear(double expected, double actual) {
+  TEST_ASSERT_TRUE(std::fabs(expected - actual) < 1e-6);
+}
+#undef TEST_ASSERT_EQUAL_DOUBLE
+#define TEST_ASSERT_EQUAL_DOUBLE(expected, actual) \
+  assertDoubleNear((expected), (actual))
 
 namespace {
 
@@ -157,6 +168,12 @@ const char* kCgpsFixed2024() {
   return "+CGPSINFO: 4100.0000,N,02900.0000,E,010124,000000.0,10.0,0.0,0.0\r\nOK\r\n";
 }
 
+// A QUALITY +CGNSSINFO (STANDARD layout): GPS=12, GLO=4, BDO=2 -> 18 sats,
+// mode=3 (3D), PDOP=1.5 (<=4.0), HDOP=0.9 (<=2.5) -> passes the quality gate.
+const char* kCgnssQuality2024() {
+  return "+CGNSSINFO: 12,4,2,3,1.5,0.9,1.2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,0.0\r\nOK\r\n";
+}
+
 constexpr uint32_t kFixEpoch = 1704067200u;  // 2024-01-01T00:00:00Z
 
 // --- tracker Config used by the integration tests --------------------------
@@ -208,7 +225,7 @@ void addSuccessRules(ScriptedStream& s) {
   s.addRule("AT+CCLK?", "+CCLK: \"25/01/01,00:00:00+00\"\r\nOK\r\n");
   s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
   s.addRule("AT+CGPSINFO", kCgpsFixed2024());
-  s.addRule("AT+CGNSSINFO", "+CGNSSINFO: 1,1,2,\"2024/01/01\",\"00:00:00\"\r\nOK\r\n");
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 }
@@ -279,6 +296,85 @@ void addRecoverySuccessRules(ScriptedStream& s) {
   s.addRule("AT+CGPSINFO", kCgpsFixed2024());
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+// --- Stationary-filter test helpers ----------------------------------------
+trackpolicy::MovementFix mvFix(double lat, double lon, bool speedValid,
+                               double speedKmh, uint32_t epoch = 0) {
+  trackpolicy::MovementFix f;
+  f.lat = lat;
+  f.lon = lon;
+  f.speedValid = speedValid;
+  f.speedKmh = speedKmh;
+  f.epoch = epoch;
+  return f;
+}
+
+// A fix offset from a base point by (east, north) metres (small offsets only).
+trackpolicy::MovementFix mvOffset(double baseLat, double baseLon, double eastM,
+                                  double northM, bool speedValid = false,
+                                  double speedKmh = 0.0, uint32_t epoch = 0) {
+  static const double kDegToRad = 3.14159265358979323846 / 180.0;
+  const double latPerM = 1.0 / 111320.0;
+  const double lonPerM = 1.0 / (111320.0 * std::cos(baseLat * kDegToRad));
+  return mvFix(baseLat + northM * latPerM, baseLon + eastM * lonPerM, speedValid,
+               speedKmh, epoch);
+}
+
+// Seed a pre-established anchor at the success fix (41.0, 29.0) so the tests that
+// are NOT about anchor building can exercise a single cycle. The anchor-builder
+// path has its own tests.
+void seedAnchor(tracker::Status& st) {
+  st.anchorBuild.hasAnchor = true;
+  st.anchorBuild.anchorLat = 41.0;
+  st.anchorBuild.anchorLon = 29.0;
+  st.movement.hasAnchor = true;
+  st.movement.anchorLat = 41.0;
+  st.movement.anchorLon = 29.0;
+}
+
+// A +CGPSINFO answer: lat 41.000000, lon 29.000000, 2024-01-01 00:00:00, speed 0
+// (the KML test's anchor point).
+const char* kCgpsAnchorA2024() {
+  return "+CGPSINFO: 4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,0.0\r\nOK\r\n";
+}
+
+// A ~15 m north DRIFT of the anchor with a NEW timestamp (00:01:00) and a NOISY
+// GNSS speed of 2.0 knots (= 3.7 km/h >= 3): still within the anchor radius, so it
+// MUST stay STATIONARY-ANCHORED (speed alone never moves the anchor).
+const char* kCgpsDriftB2024() {
+  return "+CGPSINFO: 4100.0081,N,02900.0000,E,010124,000100.0,52.0,2.0,0.0\r\nOK\r\n";
+}
+
+// TLS ctx 2 + CA + clock rules (needed only for the FIRST cycle of a boot).
+void addTlsProvisionRules(ScriptedStream& s) {
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx1.pem\"\r\nOK\r\n");
+  s.addRule("AT+CSSLCFG=\"", "OK\r\n");
+  s.addRule("AT+CSSLCFG=2",
+            "+CSSLCFG: 2,3,1,0,300,\"isrgrootx1.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  s.addRule("AT+CCLK?", "+CCLK: \"25/01/01,00:00:00+00\"\r\nOK\r\n");
+}
+
+// GNSS (engine ON, readiness answered by the fix) + HTTP 200 rules for ONE cycle
+// that does NOT provision TLS and does NOT re-check the root (a later cycle).
+void addTrackCycleRules(ScriptedStream& s, const char* cgpsLine) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", cgpsLine);
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+// FIRST cycle: TLS ctx 2 + root + a fix + HTTP 200 (the full proven path).
+void addFirstCycleRules(ScriptedStream& s, const char* cgpsLine) {
+  addTlsProvisionRules(s);
+  addTrackCycleRules(s, cgpsLine);
 }
 
 tracker::Step runStep(ScriptedStream& s, const tracker::Config& cfg,
@@ -764,6 +860,440 @@ static void test_tracker_recovery_is_used_at_most_once_per_boot() {
   TEST_ASSERT_TRUE(st.gnssReadiness.find("NOT ready") != std::string::npos);
 }
 
+// ===========================================================================
+// Stationary filtering (pure policy: GNSS drift must not become a fake line)
+// ===========================================================================
+static void test_movement_first_fix_anchors_and_reports() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  const trackpolicy::MovementResult r =
+      trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::First, (int)r.decision);
+  TEST_ASSERT_TRUE(r.reportFix);
+  TEST_ASSERT_FALSE(r.reportAnchor);
+  TEST_ASSERT_TRUE(st.hasAnchor);
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(29.0, st.anchorLon);
+}
+
+static void test_movement_kml_drift_pattern_stays_at_anchor() {
+  // The 11-point KML pattern: consecutive jumps of 3.3-21.0 m and a 31.3 m
+  // spread. Once anchored, every point must stay STATIONARY-ANCHORED.
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  const double baseLat = 41.0, baseLon = 29.0;
+  (void)trackpolicy::evaluateMovement(mvFix(baseLat, baseLon, true, 0.0), th, st);
+
+  const double pts[10][2] = {
+      {3.3, 0.0},  {0.0, 7.0},   {12.0, 0.0}, {0.0, 18.0}, {24.0, 0.0},
+      {0.0, 31.3}, {5.0, 5.0},   {15.0, 15.0}, {28.0, 0.0}, {21.0, 0.0}};
+  for (int i = 0; i < 10; ++i) {
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(baseLat, baseLon, pts[i][0], pts[i][1]), th, st);
+    TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                          (int)r.decision);
+    TEST_ASSERT_TRUE(r.reportAnchor);
+    TEST_ASSERT_FALSE(r.reportFix);
+  }
+  // A 31.3 m drift is still under the 35 m radius: the anchor never moved.
+  TEST_ASSERT_EQUAL_DOUBLE(baseLat, st.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(baseLon, st.anchorLon);
+}
+
+static void test_movement_high_speed_alone_never_moves_the_anchor() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // A 20 m drift reported at 10 km/h: INSIDE the radius -> STATIONARY-ANCHORED.
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 20.0, 0.0, true, 10.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)r.decision);
+  TEST_ASSERT_TRUE(r.reportAnchor);
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+}
+
+static void test_movement_three_valid_samples_confirm() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // THREE consecutive consistent samples (100 m steps, 60 s, 6 km/h) outside the
+  // anchor -> MOVING-CONFIRMED.
+  const trackpolicy::MovementResult r1 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r1.decision);
+  const trackpolicy::MovementResult r2 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r2.decision);
+  TEST_ASSERT_FALSE(st.moving);
+  const trackpolicy::MovementResult r3 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 10.0, 1120u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
+                        (int)r3.decision);
+  TEST_ASSERT_TRUE(r3.reportFix);
+  TEST_ASSERT_TRUE(st.moving);
+}
+
+static void test_movement_two_samples_do_not_confirm() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r.decision);
+  TEST_ASSERT_FALSE(st.moving);
+  TEST_ASSERT_EQUAL_UINT8(2u, st.moveCount);
+}
+
+static void test_movement_inconsistent_sample_restarts_the_run() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  // A step of only 3 m (< pairMinM 15) is inconsistent -> the run restarts.
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 103.0, true, 10.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r.decision);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.moveCount);
+}
+
+static void test_movement_inside_return_clears_the_run() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.moveCount);
+  // A fix back inside the radius stops the run and stays STATIONARY-ANCHORED.
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 10.0, true, 10.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)r.decision);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.moveCount);
+}
+
+static void test_movement_invalid_speed_alone_is_not_movement() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, false, 0.0), th, st);
+  // Invalid speed carries NO proof: a 100 m jump is only a candidate.
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 100.0, 0.0, false, 0.0), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r.decision);
+  TEST_ASSERT_FALSE(r.reportFix);
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+}
+
+// ===========================================================================
+// Anchor builder: the FIRST anchor is the median of THREE close quality fixes
+// ===========================================================================
+static void test_anchor_builder_needs_three_close_fixes() {
+  trackpolicy::AnchorBuilder b;
+  double lat = 0.0, lon = 0.0;
+  TEST_ASSERT_FALSE(trackpolicy::buildAnchor(mvFix(41.0, 29.0, false, 0.0), 35.0, b, lat, lon));
+  TEST_ASSERT_FALSE(trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 5.0, 0.0), 35.0, b, lat, lon));
+  TEST_ASSERT_FALSE(b.hasAnchor);
+  TEST_ASSERT_TRUE(trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 10.0, 0.0), 35.0, b, lat, lon));
+  TEST_ASSERT_TRUE(b.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(3u, b.count);
+  // Median of {0, 5, 10} m east = 5 m east.
+  TEST_ASSERT_TRUE(lat < 41.0 + 0.001 && lat > 41.0 - 0.001);
+  TEST_ASSERT_TRUE(lon > 29.0);
+}
+
+static void test_anchor_builder_resets_on_scatter() {
+  trackpolicy::AnchorBuilder b;
+  double lat = 0.0, lon = 0.0;
+  (void)trackpolicy::buildAnchor(mvFix(41.0, 29.0, false, 0.0), 35.0, b, lat, lon);
+  (void)trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 10.0, 0.0), 35.0, b, lat, lon);
+  // Third fix 100 m away -> spread > 35 -> window RESETS (count back to 1).
+  TEST_ASSERT_FALSE(
+      trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 100.0, 0.0), 35.0, b, lat, lon));
+  TEST_ASSERT_FALSE(b.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(1u, b.count);
+}
+
+static void test_movement_three_clustered_low_speed_relocates() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // Three LOW-speed fixes ~200 m away, clustered within 20 m, ordered timestamps.
+  const trackpolicy::MovementResult r1 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, false, 0.0, 1060u), th, st);
+  const trackpolicy::MovementResult r2 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 5.0, 205.0, false, 0.0, 1120u), th, st);
+  const trackpolicy::MovementResult r3 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, -5.0, 210.0, false, 0.0, 1180u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r1.decision);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r2.decision);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::RelocatedStationary,
+                        (int)r3.decision);
+  TEST_ASSERT_TRUE(r3.reportAnchor);
+  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 205.0 / 111320.0, st.anchorLat);
+}
+
+static void test_movement_moving_mode_exits_after_two_calm() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // Confirm movement with THREE consistent samples (6 km/h).
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
+  const trackpolicy::MovementResult rc = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 10.0, 1120u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
+                        (int)rc.decision);
+  // Moving continues while the DERIVED speed >= 2 km/h (another 100 m step).
+  const trackpolicy::MovementResult rm = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 400.0, true, 0.0, 1180u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::Moving,
+                        (int)rm.decision);
+  // Two consecutive CALM cycles exit moving.
+  const trackpolicy::MovementResult c1 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 410.0, true, 0.0, 1240u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)c1.decision);
+  TEST_ASSERT_TRUE(st.moving);
+  const trackpolicy::MovementResult c2 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 412.0, true, 0.0, 1300u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)c2.decision);
+  TEST_ASSERT_FALSE(st.moving);
+  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 400.0 / 111320.0, st.anchorLat);
+}
+
+// ===========================================================================
+// Stationary filtering end-to-end (tracker): anchor + advancing timestamp
+// ===========================================================================
+static void test_tracker_stationary_reports_anchor_with_new_timestamp() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+
+  // Cycle 1: the FIRST fix becomes the anchor and is sent as-is.
+  ScriptedStream s1;
+  addFirstCycleRules(s1, kCgpsAnchorA2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_TRUE(st.lastMovementDecision == "FIRST");
+  TEST_ASSERT_TRUE(st.movement.hasAnchor);
+  TEST_ASSERT_TRUE(s1.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+
+  // Make the next send due (the 60 s cadence gate).
+  g_now += 61000u;
+
+  // Cycle 2: a ~15 m drift reported at a NOISY 3.7 km/h (>= 3) -> STATIONARY-
+  // ANCHORED (inside the radius, the speed alone never moves the anchor). The
+  // ANCHOR point is reported with the NEW timestamp (00:01:00 -> +60 s), speed
+  // forced to 0, and NO bearing/altitude. The drifting coordinate is NOT sent.
+  ScriptedStream s2;
+  addTrackCycleRules(s2, kCgpsDriftB2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
+  TEST_ASSERT_TRUE(s2.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+  TEST_ASSERT_TRUE(s2.tx().find("lat=41.000135") == std::string::npos);  // drift NOT sent
+  TEST_ASSERT_TRUE(s2.tx().find("timestamp=1704067260") != std::string::npos);
+  TEST_ASSERT_TRUE(s2.tx().find("speed=0.00") != std::string::npos);
+  TEST_ASSERT_TRUE(s2.tx().find("bearing=") == std::string::npos);
+  TEST_ASSERT_TRUE(s2.tx().find("altitude=") == std::string::npos);
+}
+
+static void test_movement_hardware_sequence_never_moves_anchor() {
+  // The REAL stationary sequence observed on the device: 8.3 / 13.5 / 24.8 /
+  // 12.1 m drift (some reported at a NOISY speed), then a 62.1 m low-speed jump
+  // and a single 57.1 m high-speed sample. NO raw drift point may be sent and the
+  // anchor must stay put.
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  const double baseLat = 41.0, baseLon = 29.0;
+  (void)trackpolicy::evaluateMovement(mvFix(baseLat, baseLon, true, 0.0, 1000u), th, st);
+
+  const double driftM[4] = {8.3, 13.5, 24.8, 12.1};
+  const double driftKmh[4] = {12.0, 0.0, 9.0, 3.5};  // noisy GNSS speed
+  for (int i = 0; i < 4; ++i) {
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(baseLat, baseLon, driftM[i], 0.0, true, driftKmh[i],
+                 1000u + 60u * static_cast<uint32_t>(i + 1)),
+        th, st);
+    TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                          (int)r.decision);
+    TEST_ASSERT_TRUE(r.reportAnchor);
+    TEST_ASSERT_FALSE(r.reportFix);  // NO raw drift point is ever sent
+  }
+  TEST_ASSERT_EQUAL_DOUBLE(baseLat, st.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(baseLon, st.anchorLon);
+
+  // A 62.1 m LOW-speed jump -> MOVE-CANDIDATE (anchor reported, raw NOT sent).
+  const trackpolicy::MovementResult rc = trackpolicy::evaluateMovement(
+      mvOffset(baseLat, baseLon, 62.1, 0.0, false, 0.0, 1300u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)rc.decision);
+  TEST_ASSERT_TRUE(rc.reportAnchor);
+  TEST_ASSERT_FALSE(rc.reportFix);
+
+  // A SINGLE 57.1 m high-speed sample must NOT confirm (the candidate was low
+  // speed): it only becomes a new candidate and the anchor stays put.
+  const trackpolicy::MovementResult rh = trackpolicy::evaluateMovement(
+      mvOffset(baseLat, baseLon, 57.1, 0.0, true, 12.0, 1360u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)rh.decision);
+  TEST_ASSERT_FALSE(rh.reportFix);
+  TEST_ASSERT_FALSE(st.moving);
+  TEST_ASSERT_EQUAL_DOUBLE(baseLat, st.anchorLat);
+}
+
+static void test_movement_candidate_not_confirmed_by_a_single_high_speed() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // A LOW-speed candidate 100 m out, t=1000.
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, false, 0.0, 1000u), th, st);
+  // A later HIGH-speed fix (110 m out, +60 s) must NOT confirm; it only becomes a
+  // new candidate (rule: a low/invalid-speed candidate never confirms).
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 110.0, true, 10.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r.decision);
+  TEST_ASSERT_FALSE(r.reportFix);
+  TEST_ASSERT_FALSE(st.moving);
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+}
+
+static void test_movement_three_clustered_low_speed_relocates() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // Three LOW-speed fixes ~200 m away, clustered within 20 m, ordered timestamps.
+  const trackpolicy::MovementResult r1 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, false, 0.0, 1060u), th, st);
+  const trackpolicy::MovementResult r2 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 5.0, 205.0, false, 0.0, 1120u), th, st);
+  const trackpolicy::MovementResult r3 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, -5.0, 210.0, false, 0.0, 1180u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r1.decision);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
+                        (int)r2.decision);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::RelocatedStationary,
+                        (int)r3.decision);
+  TEST_ASSERT_TRUE(r3.reportAnchor);
+  // The new anchor is the MEDIAN of the three points (205 m north).
+  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 205.0 / 111320.0, st.anchorLat);
+}
+
+static void test_movement_moving_mode_exits_after_two_calm() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // Confirm movement: two valid samples 100 m apart over 60 s (6 km/h).
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  const trackpolicy::MovementResult rc = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
+                        (int)rc.decision);
+
+  // Moving continues while the DERIVED speed >= 2 km/h (another 100 m step).
+  const trackpolicy::MovementResult rm = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 0.0, 1120u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::Moving,
+                        (int)rm.decision);
+  TEST_ASSERT_TRUE(st.moving);
+
+  // Two consecutive CALM cycles (small step, derived < 1.5 km/h) exit moving.
+  const trackpolicy::MovementResult c1 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 310.0, true, 0.0, 1180u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)c1.decision);
+  TEST_ASSERT_TRUE(st.moving);
+  const trackpolicy::MovementResult c2 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 312.0, true, 0.0, 1240u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)c2.decision);
+  TEST_ASSERT_FALSE(st.moving);
+  // The anchor is the last reliable (moving) position: 300 m north.
+  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 300.0 / 111320.0, st.anchorLat);
+}
+
+static void test_tracker_anchor_from_three_quality_fixes() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+
+  // Cycles 1-2: quality fixes accumulate but NO anchor exists yet -> nothing is
+  // sent (a single fix may never anchor).
+  ScriptedStream s1;
+  addFirstCycleRules(s1, kCgpsAnchorA2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(1u, st.anchorBuild.count);
+  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);
+
+  ScriptedStream s2;
+  addTrackCycleRules(s2, kCgpsAnchorA2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(2u, st.anchorBuild.count);
+
+  // Cycle 3: the third close fix establishes the MEDIAN anchor; the fix is then
+  // STATIONARY-ANCHORED and reported.
+  ScriptedStream s3;
+  addTrackCycleRules(s3, kCgpsAnchorA2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
+  TEST_ASSERT_TRUE(st.anchorBuild.hasAnchor);
+  TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
+  TEST_ASSERT_TRUE(s3.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+}
+
+static void test_tracker_quality_rejected_fix_is_not_anchored() {
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx1.pem\"\r\nOK\r\n");
+  s.addRule("AT+CSSLCFG=\"", "OK\r\n");
+  s.addRule("AT+CSSLCFG=2",
+            "+CSSLCFG: 2,3,1,0,300,\"isrgrootx1.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  s.addRule("AT+CCLK?", "+CCLK: \"25/01/01,00:00:00+00\"\r\nOK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  // BAD quality: mode=2 (2D) and HDOP=5.0 -> the gate must REJECT this fix.
+  s.addRule("AT+CGNSSINFO",
+            "+CGNSSINFO: 3,1,1,2,9.0,5.0,9.0,4100.0000,N,02900.0000,E,010124,000000.0,10.0,0.0,0.0\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  g_stages.clear();
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  const tracker::Step r =
+      tracker::step(client, mockNow, mockDelay, cfg, st, collectStage, &g_stages);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)r);
+  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);  // no quality fix -> no anchor
+  TEST_ASSERT_FALSE(st.hasSent);
+  bool sawReject = false;
+  for (size_t i = 0; i < g_stages.size(); ++i) {
+    if (g_stages[i].find("quality rejected") != std::string::npos) {
+      sawReject = true;
+    }
+  }
+  TEST_ASSERT_TRUE(sawReject);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -787,6 +1317,23 @@ int main(int, char**) {
   RUN_TEST(test_gnss_ready_then_error_storm_stops_early);
   RUN_TEST(test_tracker_first_readiness_failure_uses_one_recovery);
   RUN_TEST(test_tracker_recovery_is_used_at_most_once_per_boot);
+  RUN_TEST(test_movement_first_fix_anchors_and_reports);
+  RUN_TEST(test_movement_kml_drift_pattern_stays_at_anchor);
+  RUN_TEST(test_movement_high_speed_alone_never_moves_the_anchor);
+  RUN_TEST(test_movement_three_valid_samples_confirm);
+  RUN_TEST(test_movement_two_samples_do_not_confirm);
+  RUN_TEST(test_movement_inconsistent_sample_restarts_the_run);
+  RUN_TEST(test_movement_inside_return_clears_the_run);
+  RUN_TEST(test_movement_invalid_speed_alone_is_not_movement);
+  RUN_TEST(test_anchor_builder_needs_three_close_fixes);
+  RUN_TEST(test_anchor_builder_resets_on_scatter);
+  RUN_TEST(test_movement_three_clustered_low_speed_relocates);
+  RUN_TEST(test_movement_moving_mode_exits_after_two_calm);
+  RUN_TEST(test_movement_hardware_sequence_never_moves_anchor);
+  RUN_TEST(test_movement_candidate_not_confirmed_by_a_single_high_speed);
+  RUN_TEST(test_tracker_anchor_from_three_quality_fixes);
+  RUN_TEST(test_tracker_quality_rejected_fix_is_not_anchored);
+  RUN_TEST(test_tracker_stationary_reports_anchor_with_new_timestamp);
 
   return UNITY_END();
 }

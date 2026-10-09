@@ -63,6 +63,17 @@ struct Config {
   // Cadence / freshness (see trackpolicy::Cadence).
   trackpolicy::Cadence cadence;
 
+  // Movement / stationary thresholds (see trackpolicy::MovementThresholds). The
+  // GNSS speed field is NOT trusted on its own (a stationary receiver reports a
+  // noisy speed), so a move needs TWO consistent samples plus a coordinate-
+  // derived speed.
+  double anchorRadiusM = 35.0;      // <= this distance from the anchor => fixed
+  double gnssMoveSpeedKmh = 3.0;    // GNSS speed required for a movement sample
+  double computedMoveMinKmh = 2.0;  // derived speed to confirm / keep moving
+  double pairMinM = 15.0;           // min step between two confirming samples
+  double clusterMaxM = 20.0;        // relocation cluster radius
+  double movingExitKmh = 1.5;       // derived speed below this (calm) exits
+
   // Bounded GNSS acquisition (each attempt is capped; the loop retries).
   uint32_t gnssMaxWaitMs = 600000;    // <= 10 min per acquisition attempt
   uint32_t gnssPollIntervalMs = 5000;
@@ -151,6 +162,18 @@ struct Status {
   bool gnssRecoveryAvailable = true; // ONE power-cycle budget for the whole lifetime
   bool gnssRecoveryUsed = false;     // the ONE controlled power-cycle was spent
   bool gnssErrorStorm = false;    // the poll stopped early on repeated terminal ERRORs
+
+  // Movement-filter state + diagnostics. Only the decision text, distances (m)
+  // and speeds (km/h) are safe to log; NO coordinate is stored here for logging.
+  trackpolicy::MovementState movement;  // anchor / samples / cluster / moving
+  trackpolicy::AnchorBuilder anchorBuild;  // first anchor = median of 3 fixes
+  std::string lastMovementDecision;     // FIRST / STATIONARY-ANCHORED / ...
+  double lastMovementDistanceM = 0.0;   // distance from the anchor (m)
+  double lastMovementStepM = 0.0;       // step from the candidate/last (m)
+  double lastMovementGnssKmh = -1.0;    // the reported GNSS speed (-1 = invalid)
+  double lastMovementComputedKmh = -1.0;// coordinate-derived speed (-1 = n/a)
+  uint32_t stationarySends = 0;         // cycles reported at the anchor
+  uint32_t movingSends = 0;             // cycles that reported a new fix
 
   std::string lastReason;
 };

@@ -57,6 +57,7 @@
 #include "position_report.h"
 #include "time_feed.h"
 #include "tls_context.h"
+#include "tracker.h"
 
 // UART1 is dedicated to the A7670E modem (GPIO17 / GPIO18 - see config.h).
 // Pins/baud are unchanged by this revision.
@@ -112,7 +113,9 @@ static void printEnvironment() {
   Serial.print(appcfg::MODEM_UART_BAUD);
   Serial.println(F(" 8N1"));
   Serial.println(F("  Modem power: not driven in software (use the \"4G\" DIP switch)."));
-#if defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
+#if defined(DIAG_TRACK_LOOP) && DIAG_TRACK_LOOP
+  Serial.println(F("  Scope      : CONTINUOUS tracking (GNSS UTC, no laptop; <=1 position/60 s)."));
+#elif defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
   Serial.println(F("  Scope      : ONE real position report to our server (uniqueId, no IMEI)."));
 #elif defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
   Serial.println(F("  Scope      : bounded HTTPS reachability test (no position/ID sent)."));
@@ -714,13 +717,129 @@ static void runTrackTest() {
 }
 #endif  // DIAG_TRACK_TEST
 
+#if defined(DIAG_TRACK_LOOP) && DIAG_TRACK_LOOP
+// --- Continuous, computer-independent tracker (opt-in track-loop env) --------
+// CPU-free status view: no coordinate URL, no raw GNSS answer, no IMEI, no
+// secret is ever printed. Hostname verification is NEVER declared proven here.
+static void trackStage(void* /*ctx*/, const char* stage) {
+  Serial.print(F("  [stage] "));
+  Serial.println(stage);
+}
+
+static void printTrackStatus(const tracker::Status& st, tracker::Step last) {
+  logger::section("Continuous tracker status (URL / coordinates NOT printed)");
+  Serial.print(F("  last step         : "));
+  Serial.println(tracker::stepText(last));
+  Serial.print(F("  AT handshake      : "));
+  Serial.println(st.handshakeOk ? F("OK") : F("not yet"));
+  Serial.print(F("  TLS context 2     : "));
+  Serial.println(st.contextVerified
+                     ? F("provisioned + verified (ISRG Root X1)")
+                     : F("not verified"));
+  Serial.print(F("  modem clock ready : "));
+  Serial.println(st.clockReady ? F("yes") : F("no"));
+  Serial.print(F("  startup root check: "));
+  if (!st.rootChecked) {
+    Serial.println(F("not run"));
+  } else {
+    Serial.print(st.rootOk ? F("HTTP 200") : F("not HTTP 200"));
+    Serial.print(F(" (status "));
+    Serial.print(st.lastRootStatus);
+    Serial.println(F(")"));
+  }
+  Serial.print(F("  reference UTC (s) : "));
+  if (!st.haveReference) {
+    Serial.println(F("none yet"));
+  } else {
+    const uint32_t nowEpoch = trackpolicy::projectEpoch(
+        st.refEpoch, st.refMs, static_cast<uint32_t>(millis()));
+    Serial.print(static_cast<unsigned long>(st.refEpoch));
+    Serial.print(F("  (projected now "));
+    Serial.print(static_cast<unsigned long>(nowEpoch));
+    Serial.println(F(")"));
+  }
+  Serial.print(F("  last fix age (s)  : "));
+  if (!st.haveReference || st.lastFixEpoch == 0) {
+    Serial.println(F("n/a"));
+  } else {
+    const uint32_t nowEpoch = trackpolicy::projectEpoch(
+        st.refEpoch, st.refMs, static_cast<uint32_t>(millis()));
+    Serial.println(static_cast<unsigned long>(
+        nowEpoch >= st.lastFixEpoch ? nowEpoch - st.lastFixEpoch : 0));
+  }
+  Serial.print(F("  last HTTP status  : "));
+  Serial.println(st.lastHttpStatus);
+  Serial.print(F("  send attempts     : "));
+  Serial.println(static_cast<unsigned long>(st.attemptCount));
+  Serial.print(F("  successful sends  : "));
+  Serial.println(static_cast<unsigned long>(st.successCount));
+  Serial.print(F("  skipped cycles    : "));
+  Serial.println(static_cast<unsigned long>(st.skipCount));
+  Serial.print(F("  AT channel desync : "));
+  Serial.println(st.desynced ? F("YES (stopped; restart the device)") : F("no"));
+  Serial.print(F("  reason            : "));
+  Serial.println(st.lastReason.c_str());
+  Serial.println(F("  NOTE: the coordinate URL, raw GNSS answers, IMEI and secrets are"));
+  Serial.println(F("  NEVER logged. An HTTP 200 means the server ACCEPTED the request; the"));
+  Serial.println(F("  map record is verified SEPARATELY. Hostname verification is NOT"));
+  Serial.println(F("  declared proven here (no negative test has been run on this device)."));
+}
+
+static void runTrackLoop() {
+  logger::banner(
+      "MOTORCYCLE TRACKER - CONTINUOUS TRACKING (no laptop; RSA context 2)");
+  Serial.println(F("  UTC + fix come from the module GNSS; NO TIME_REQUEST is used."));
+  Serial.println(F("  At most ONE fresh position every 60 s; the web root is checked ONCE."));
+  Serial.println(F("  The loop never stops permanently on 'no fix'; it stops on an AT desync."));
+
+  atModem.begin();
+
+  tracker::Config cfg;
+  cfg.rootUrl = appcfg::TRACK_SERVER_ROOT_URL;
+  cfg.ingestUrl = appcfg::TRACK_INGEST_URL;
+  cfg.uniqueId = appcfg::TRACK_UNIQUE_ID;
+  cfg.sslCfgId = appcfg::TRACK_SSLCFG_ID;
+  cfg.caFileName = appcfg::TRACK_CA_FILE_NAME;
+  cfg.caPem = tlsctx::kIsrgRootX1Pem;
+  cfg.caPemLen = tlsctx::kIsrgRootX1PemLen;
+  cfg.cadence.sendIntervalSec = appcfg::TRACK_LOOP_SEND_INTERVAL_SEC;
+  cfg.cadence.maxFixAgeSec = appcfg::TRACK_LOOP_MAX_FIX_AGE_SEC;
+  cfg.cadence.futureTolSec = appcfg::TRACK_LOOP_FUTURE_TOL_SEC;
+  cfg.gnssMaxWaitMs = appcfg::TRACK_LOOP_GNSS_MAX_WAIT_MS;
+  cfg.gnssPollIntervalMs = appcfg::TRACK_LOOP_GNSS_POLL_MS;
+  cfg.gnssAllowRecovery = appcfg::TRACK_LOOP_GNSS_ALLOW_RECOVERY;
+  cfg.gnssMaxResyncs = appcfg::TRACK_LOOP_GNSS_MAX_RESYNCS;
+  cfg.gnssResyncTimeoutMs = appcfg::TRACK_LOOP_GNSS_RESYNC_TIMEOUT_MS;
+  cfg.gnssResyncTries = appcfg::TRACK_LOOP_GNSS_RESYNC_TRIES;
+  cfg.fixRetryIntervalMs = appcfg::TRACK_LOOP_FIX_RETRY_INTERVAL_MS;
+  cfg.backoffBaseMs = appcfg::TRACK_LOOP_BACKOFF_BASE_MS;
+  cfg.backoffCapMs = appcfg::TRACK_LOOP_BACKOFF_CAP_MS;
+  cfg.maxSleepMs = appcfg::TRACK_LOOP_SLEEP_CAP_MS;
+  cfg.rootCheckAtStartup = appcfg::TRACK_LOOP_ROOT_CHECK_AT_STARTUP;
+  cfg.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  cfg.powerTimeoutMs = appcfg::AT_TIMEOUT_POWER_MS;
+  cfg.urcTimeoutMs = appcfg::HTTPS_TEST_URC_TIMEOUT_MS;
+  cfg.promptTimeoutMs = appcfg::HTTPS_TEST_PROMPT_TIMEOUT_MS;
+  cfg.certDownTimeoutMs = appcfg::HTTPS_TEST_CCERTDOWN_TIMEOUT_MS;
+  cfg.retries = 1;
+
+  tracker::Status st;
+  // run() loops FOREVER and returns ONLY on an AT-channel desync (no reboot loop).
+  tracker::run(atModem, nowMs, delayMs, cfg, st, trackStage, nullptr);
+  printTrackStatus(st, tracker::Step::Desynced);
+  logger::note("Tracking stopped: the AT channel is desynchronised. Restart the device.");
+}
+#endif  // DIAG_TRACK_LOOP
+
 void setup() {
   Serial.begin(appcfg::CONSOLE_BAUD);
   delay(1500);  // let the USB-UART bridge and the serial monitor settle
 
   printEnvironment();
 
-#if defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
+#if defined(DIAG_TRACK_LOOP) && DIAG_TRACK_LOOP
+  runTrackLoop();
+#elif defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
   runTrackTest();
 #elif defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
   runHttpsDiagnostic();

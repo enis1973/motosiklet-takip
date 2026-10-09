@@ -49,6 +49,18 @@ struct Plan {
   uint32_t powerTimeoutMs = 15000;  // AT+CGNSSPWR=1
   uint8_t  retries = 1;             // ADDITIONAL attempts per plain command
 
+  // Bounded, SAFE recovery after a lost-sync latch during GNSS acquisition.
+  // A single AT+CGPSINFO poll timeout (a common, transient condition while the
+  // module is busy with the GNSS engine) must NOT be treated as a permanent
+  // desync. After such a latch the module may make at most `maxResyncs` attempts
+  // to drain stale input and RE-PROVE the AT link ("AT" -> a CLEAN OK); each
+  // attempt is bounded in time and bytes. If the link cannot be re-verified the
+  // module stops honestly with desynced == true and transmits nothing further
+  // (the AtClient latch blocks every later command). No reset loop is possible.
+  uint8_t  maxResyncs = 3;          // hard cap on recovery attempts per run()
+  uint32_t resyncTimeoutMs = 2000;  // per "AT" attempt inside one recovery
+  uint8_t  resyncTries = 3;         // "AT" attempts per recovery (bounded)
+
   // OPT-IN coordinate capture. DEFAULT false keeps this module's privacy rule
   // (NO coordinate is ever copied out). Set true ONLY when the caller actually
   // needs the position (the track test); the coordinates are then copied into
@@ -83,6 +95,7 @@ struct Result {
   uint32_t epochUtc = 0;
   uint32_t waitedMs = 0;
   uint32_t polls = 0;
+  uint32_t resyncs = 0;       // bounded AT re-verifications actually performed
   FixSnapshot fix;            // populated ONLY when Plan::captureFix is true
   std::string reason;
 };

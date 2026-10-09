@@ -139,9 +139,11 @@ void run(AtClient& at, const Options& opt, const gnsstime::FixSnapshot& fix,
   out = Result();
   out.ran = true;
 
-  // --- 1) WEB ROOT reachability: must be HTTP 200 --------------------------
-  reportStage(onStage, ctx, "check server web root (https)");
-  {
+  // --- 1) WEB ROOT reachability: must be HTTP 200 (unless already confirmed) -
+  // The continuous tracker checks reachability ONCE at startup and then passes
+  // requireRootOk=false, so the web root is NOT re-fetched before every send.
+  if (opt.requireRootOk) {
+    reportStage(onStage, ctx, "check server web root (https)");
     httpstest::Plan rp;
     rp.url = opt.rootUrl;
     rp.sslCfgId = opt.sslCfgId;

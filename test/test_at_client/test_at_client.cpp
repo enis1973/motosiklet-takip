@@ -647,6 +647,68 @@ static void test_gnss_ready_wait_timeout_does_not_desync_and_next_command_works(
   TEST_ASSERT_TRUE(stream.tx().find("AT+CGPSINFO") != std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// Bounded, explicit recovery from a latched desync (AtClient::tryResync).
+// A single slow answer must not become a permanent stop, but recovery must be
+// SAFE: it re-proves the link with a fixed "AT" and only accepts a CLEAN OK.
+// ---------------------------------------------------------------------------
+static void test_try_resync_recovers_after_a_timeout_and_allows_the_next_command() {
+  MockStream stream;
+  stream.feedAfter(1500, "OK\r\n");  // the OLD answer arrives after the timeout
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+  TEST_ASSERT_FALSE(client.send("AT+CGSN", response, 200, 0));
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  // The stale answer is now pending. From here on every command answers OK.
+  mockDelay(1500);
+  stream.alwaysAnswerOnWrite("OK\r\n");
+
+  // A bounded resync drains the stale answer and re-proves the link.
+  TEST_ASSERT_TRUE(client.tryResync(300, 3));
+  TEST_ASSERT_FALSE(client.desynchronized());
+
+  // A normal command works again after a successful resync.
+  std::string r2;
+  TEST_ASSERT_TRUE(client.send("AT+CSQ", r2, 300, 0));
+}
+
+static void test_try_resync_rejects_a_stale_payload_and_stays_latched() {
+  MockStream stream;
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+  TEST_ASSERT_FALSE(client.send("AT+CGPSINFO", response, 200, 0));
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  // The modem answers our resync "AT" with the LATE payload followed by its own
+  // OK: that OK belongs to the OLD command, so sync is NOT proven.
+  stream.alwaysAnswerOnWrite("+CGPSINFO: 4055.2626,N,02919.8673,E\r\nOK\r\n");
+  TEST_ASSERT_FALSE(client.tryResync(300, 2));
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  // The stalled payload was never handed to a later command.
+  std::string after;
+  TEST_ASSERT_FALSE(client.send("AT+CSQ", after, 300, 0));
+  TEST_ASSERT_TRUE(after.empty());
+}
+
+static void test_try_resync_is_bounded_when_the_modem_stays_silent() {
+  MockStream stream;  // nothing ever answers
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+  TEST_ASSERT_FALSE(client.send("AT", response, 200, 0));
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  const uint32_t before = g_now;
+  TEST_ASSERT_FALSE(client.tryResync(200, 2));
+  TEST_ASSERT_TRUE(client.desynchronized());
+  // Bounded: at most 2 attempts, each <= silenceMaxWait(1000) + timeout(200).
+  TEST_ASSERT_TRUE((g_now - before) <= 2u * (1000u + 200u) + 400u);
+  // Exactly the bounded "AT" attempts: 1 (initial) + 2 (resync).
+  TEST_ASSERT_EQUAL_UINT32(3u, (uint32_t)countOccurrences(stream.tx(), "AT\r\n"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -679,6 +741,9 @@ int main(int, char**) {
   RUN_TEST(test_wait_for_line_rejects_empty_token);
   RUN_TEST(test_wait_for_line_on_desynced_channel_reads_nothing);
   RUN_TEST(test_gnss_ready_wait_timeout_does_not_desync_and_next_command_works);
+  RUN_TEST(test_try_resync_recovers_after_a_timeout_and_allows_the_next_command);
+  RUN_TEST(test_try_resync_rejects_a_stale_payload_and_stays_latched);
+  RUN_TEST(test_try_resync_is_bounded_when_the_modem_stays_silent);
 
   return UNITY_END();
 }

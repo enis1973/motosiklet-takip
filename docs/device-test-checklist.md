@@ -447,3 +447,41 @@ accepted 5-digit coordinate confirms the **1..6-digit precision** parser fix. Th
 `AT+CGNSSINFO` answer needs a **separate parser-compatibility review** for its
 firmware-specific field layout; it is recorded as a follow-up and does **not**
 call the hardware fix into question. Coordinates are never printed (masked).
+
+---
+
+## 11. Continuous tracking + bounded GNSS AT resync (2026-10-09, COM3)
+
+> **Status: PARTIALLY PERFORMED ON HARDWARE.** Only the bounded AT resync was
+> observed on the device. A valid GNSS fix and a position upload were **NOT**
+> observed, so continuous HTTP upload is **NOT proven**.
+
+Real-hardware run of the opt-in `esp32-s3-a7670e-4g-track` environment
+(`DIAG_TRACK_LOOP=1`). No coordinates and no secrets are recorded here.
+
+| Check | Observed | Pass? |
+|---|---|---|
+| Target port | COM3 `USB VID:PID=1A86:55D3 SER=5B90154829` (CH343) | PASS |
+| Old firmware behaviour | permanent `DESYNCED` during GNSS acquisition on two separate boots | FAIL (fixed) |
+| Flashed fixed firmware | upload SUCCESS; `Hash of data verified.` on all four regions | PASS |
+| Bounded AT resync on device | `[stage] GNSS AT resync (bounded drain + re-handshake)` observed; the run resumed the `acquire GNSS fix + UTC` flow **without** a permanent `DESYNCED` | PASS |
+| Valid GNSS fix | **not observed** (office environment) | NOT MEASURED |
+| Position upload over `/ingest` | **not observed** — continuous HTTP upload is **NOT proven** | NOT MEASURED |
+
+Recorded values:
+
+```
+Target port            : COM3 (1A86:55D3, SER 5B90154829)
+Old firmware           : permanent DESYNCED during GNSS acquisition (x2 boots)
+Fixed firmware upload  : SUCCESS; Hash of data verified on all 4 regions
+Resync stage on device : observed; run resumed without permanent DESYNCED
+GNSS fix               : none observed (office)
+Position upload        : none observed (NOT proven)
+Coordinates/logs       : none (no coordinate, URL, IMEI or secret recorded)
+```
+
+Interpretation: the fix removes the **permanent** desync caused by a single
+GNSS poll timeout -- a bounded drain + `AT` re-handshake now recovers the link
+and the acquisition continues. It does **not** claim that a fix or an upload
+happened in the office; those remain unverified and must be re-tested with a
+clear sky view. The negative hostname-verification test is also still pending.

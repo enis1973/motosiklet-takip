@@ -170,11 +170,38 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
     return left > 0 ? static_cast<uint32_t>(left) : 0u;
   };
 
+  // Bounded, SAFE recovery from a lost-sync latch (see the Plan comments). It is
+  // used wherever a transient timeout must not be turned into a permanent stop.
+  // It drains stale input and re-proves the link with a fixed "AT"; on failure
+  // the latch stays set and nothing further is transmitted.
+  uint8_t resyncsLeft = plan.maxResyncs;
+  const auto recover = [&]() -> bool {
+    if (!at.desynchronized()) {
+      return true;  // nothing to recover
+    }
+    if (resyncsLeft == 0) {
+      return false;  // the bounded recovery budget is exhausted
+    }
+    --resyncsLeft;
+    reportStage(onStage, ctx, "GNSS AT resync (bounded drain + re-handshake)");
+    if (at.tryResync(plan.resyncTimeoutMs, plan.resyncTries)) {
+      ++out.resyncs;
+      return true;
+    }
+    return false;
+  };
+
   // --- 1) Bounded AT handshake ---------------------------------------------
   {
     bool hsDesync = false;
     std::string hsReason;
-    if (!handshake(at, plan, onStage, ctx, hsDesync, hsReason)) {
+    bool hsOk = handshake(at, plan, onStage, ctx, hsDesync, hsReason);
+    if (!hsOk && at.desynchronized() && recover()) {
+      // The link was re-verified after a transient failure: retry the FIXED
+      // handshake exactly once more (bounded by the recovery budget).
+      hsOk = handshake(at, plan, onStage, ctx, hsDesync, hsReason);
+    }
+    if (!hsOk) {
       out.desynced = hsDesync;
       out.reason = hsReason;
       return;
@@ -182,9 +209,11 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
     out.handshakeOk = true;
   }
   if (at.desynchronized()) {
-    out.desynced = true;
-    out.reason = "channel desynchronised after the AT handshake";
-    return;
+    if (!recover()) {
+      out.desynced = true;
+      out.reason = "AT channel could not be re-verified after the handshake";
+      return;
+    }
   }
 
   // --- 2) The project's verified GNSS readiness flow -----------------------
@@ -202,12 +231,16 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
 
   while (!flow.finished()) {
     if (at.desynchronized()) {
+      if (recover()) {
+        continue;  // re-verified: re-run the current action
+      }
       out.desynced = true;
-      out.reason = "channel desynchronised during the GNSS readiness flow";
+      out.reason =
+          "channel could not be re-verified during the GNSS readiness flow";
       return;
     }
     if (expired()) {
-      break;  // the 120 s cap also covers readiness
+      break;  // the hard cap also covers readiness
     }
 
     switch (flow.action()) {
@@ -218,6 +251,9 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         if (at.send("AT+CGNSSPWR?", resp, plan.commandTimeoutMs, plan.retries)) {
           state = parsers::parseGnssPowerState(resp);
         }
+        if (at.desynchronized()) {
+          break;  // outer loop attempts a bounded resync; do not feed a lost-sync result
+        }
         flow.feedPowerState(state);
         break;
       }
@@ -227,6 +263,9 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         std::string resp;
         const bool ok =
             at.send("AT+CGNSSPWR=1", resp, plan.powerTimeoutMs, plan.retries);
+        if (at.desynchronized()) {
+          break;  // bounded resync; do not feed a lost-sync result
+        }
         if (ok && resp.find("+CGNSSPWR: READY!") != std::string::npos) {
           readyInAnswer = true;
         }
@@ -265,9 +304,7 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
           wf1 = parsers::parseCgpsInfo(r1, f) != parsers::GnssResult::Missing;
         }
         if (at.desynchronized()) {
-          out.desynced = true;
-          out.reason = "channel desynchronised during a GNSS probe";
-          return;
+          break;  // outer loop attempts a bounded resync, then re-runs the probe
         }
         std::string r2;
         const bool ok2 =
@@ -275,9 +312,7 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         const at::Status s2 = at.lastStatus();
         const bool wf2 = ok2 && parsers::parseCgnssInfo(r2).present;
         if (at.desynchronized()) {
-          out.desynced = true;
-          out.reason = "channel desynchronised during a GNSS probe";
-          return;
+          break;  // outer loop attempts a bounded resync, then re-runs the probe
         }
         flow.feedProbe(probeOutcome(ok1, s1, wf1), probeOutcome(ok2, s2, wf2));
         break;
@@ -287,6 +322,9 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         std::string resp;
         const bool ok =
             at.send("AT+CGNSSPWR=0", resp, plan.commandTimeoutMs, plan.retries);
+        if (at.desynchronized()) {
+          break;  // bounded resync; do not feed a lost-sync result
+        }
         flow.feedPowerOff(commandOutcome(ok, at.lastStatus()));
         break;
       }
@@ -300,9 +338,12 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
   out.engineReady =
       flow.finished() && flow.result() == parsers::GnssReadyResult::Ready;
   if (at.desynchronized()) {
-    out.desynced = true;
-    out.reason = "channel desynchronised during the GNSS readiness flow";
-    return;
+    if (!recover()) {
+      out.desynced = true;
+      out.reason =
+          "channel could not be re-verified during the GNSS readiness flow";
+      return;
+    }
   }
 
   // --- 3) Bounded poll of AT+CGPSINFO for a VALID UTC date/time ------------
@@ -343,8 +384,17 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         }
       }
     } else if (at.desynchronized()) {
+      // A single slow/delayed poll answer is a COMMON, transient condition while
+      // the module is busy with the GNSS engine. Do NOT turn it into a permanent
+      // stop: attempt a BOUNDED, safe resync and, if the link is re-verified,
+      // keep searching (the GNSS engine is left ON).
+      if (recover()) {
+        continue;
+      }
       out.desynced = true;
-      out.reason = "channel desynchronised while polling AT+CGPSINFO";
+      out.reason =
+          "channel could not be re-verified after an AT+CGPSINFO poll timeout "
+          "(bounded resync failed)";
       return;
     }
 

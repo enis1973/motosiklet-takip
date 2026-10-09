@@ -111,9 +111,25 @@ class AtClient {
   // True once an exchange ended in a timeout or an oversized response. From then
   // on the AT channel is treated as OUT OF SYNC: send() refuses to transmit
   // (at::Status::Desynchronized) and retries are stopped, so a late answer from
-  // the previous command can never be read as a new result. Only a device
-  // restart clears this latch.
+  // the previous command can never be read as a new result.
   bool desynchronized() const { return _desynced; }
+
+  // Bounded, EXPLICIT recovery from a latched desynchronised state. A single
+  // slow/delayed answer (for example one AT+CGPSINFO poll while the GNSS engine
+  // is busy) must not force a permanent stop, so a caller may make a bounded
+  // attempt to RE-PROVE the link before giving up:
+  //   * it first drains stale input (bounded by Limits::silenceMaxWaitMs);
+  //   * it transmits ONLY the fixed command "AT" -- never data or coordinates;
+  //   * success requires a CLEAN terminal "OK": the answer must carry no payload
+  //     line other than an echo of "AT" itself. A late answer from the previous
+  //     command (e.g. a delayed "+CGPSINFO: ... OK") is therefore NOT accepted as
+  //     proof of synchronisation and the latch STAYS set;
+  //   * it is bounded by `timeoutMs` per attempt and `tries` attempts (clamped to
+  //     Limits::retryCap + 1), so it can never run forever;
+  //   * on success the latch is cleared (later send() work again); otherwise
+  //     every later send() is still refused and NOTHING is transmitted.
+  // Returns false immediately when the channel is NOT currently desynchronised.
+  bool tryResync(uint32_t timeoutMs, uint8_t tries);
 
  private:
   // Performs one attempt. Returns true only on a terminal "OK".

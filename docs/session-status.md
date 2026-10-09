@@ -57,6 +57,161 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
   dışında ayrıca doğrulandı. Doğrulamanın **negatif** kanıtı (yanlış
   sertifika/hostname reddi) henüz yoktur.
 
+## Bugünkü oturum (2026-10-09, devam) — Sürekli takip firmware'i (USB saat gerektirmeyen)
+
+### Gereksinimler (uygulandı)
+
+- **USB saat girişi gerekmez:** firmware laptop'tan `TIME:<epoch>` beklemez; GNSS
+  UTC'sini modemin kendi GNSS motorundan alır ve modem saatini (`AT+CCLK`) bu
+  UTC'den ayarlar/doğrular. Wi-Fi/NTP yok; gömülü sabit tarih yok.
+- **En fazla 60 saniyede bir taze gerçek konum:** `tracker::run()` sürekli döngü
+  çalıştırır; en fazla `TRACK_LOOP_SEND_INTERVAL_SEC = 60` saniyede bir konum
+  gönderilir. Tazelik, son geçerli GNSS UTC'sinden ilerletilen GÜNCEL referansa
+  göre değerlendirilir (tek başlangıç epoch'una göre değil).
+- **Hedef:** `https://motosiklet-takip.duckdns.org/ingest`, kimlik `tuareg660-01`.
+- **TLS context 2 + ISRG Root X1 (CA X1):** mevcut doğrulanmış akış yeniden
+  kullanılır (TLS1.2, authmode=1, SNI=1, ignorelocaltime=0; doğrulama kapatılmaz).
+- **Sunucu kökü (web root) yalnızca açılışta bir kez** kontrol edilir (HTTP 200);
+  her gönderimden önce tekrarlanmaz (`posreport::Options::requireRootOk = false`).
+- **Mevcut teşhis ortamları korundu:** `esp32-s3-a7670e-4g`,
+  `esp32-s3-a7670e-4g-httpstest`, `esp32-s3-a7670e-4g-tracktest` **değiştirilmedi**.
+- **Sınırlı davranış:** her GNSS edinimi <= 10 dk; fix yoksa döngü durmaz, GNSS
+  açık bırakılıp sınırlı aralıkla yeniden denenir; ağ hatasında artan ve
+  **sınırlı** backoff; AT kanalı desenkron olursa döngü **temiz durur** (otomatik
+  yeniden başlatma yok). APN/PDP değiştirilmez; sertifika dosyaları silinmez.
+- **Gizlilik:** koordinat URL'si, ham GNSS yanıtları, IMEI ve sırlar **hiç
+  loglanmaz**; yalnızca durum/kod/tazelik/sayaç raporlanır. Hostname
+  doğrulamasının negatif testi olmadan **kanıtlandı denmez**.
+
+### Kod (yeni / değişen)
+
+- [`src/track_policy.h`](src/track_policy.h) / [`src/track_policy.cpp`](src/track_policy.cpp):
+  saf, donanımsız zamanlama/tazelik politikası (wraparound güvenli süre, epoch
+  projeksiyonu, fix sınıflaması, 60 s kapısı, sınırlı backoff, uyku kırpma).
+- [`src/tracker.h`](src/tracker.h) / [`src/tracker.cpp`](src/tracker.cpp):
+  `step()` tek sınırlı döngü; `run()` desenkron olana kadar sürekli çalışır.
+- [`src/main.cpp`](src/main.cpp) (`DIAG_TRACK_LOOP`): `runTrackLoop()` ve
+  URL'siz durum yazdırma.
+- [`src/position_report.h`](src/position_report.h) / [`src/position_report.cpp`](src/position_report.cpp):
+  `requireRootOk` seçeneği eklendi (varsayılan true; sürekli takip false geçer).
+- [`src/config.h`](src/config.h): `TRACK_LOOP_*` sabitleri.
+- [`platformio.ini`](platformio.ini): `[env:esp32-s3-a7670e-4g-track]`
+  (`-D DIAG_TRACK_LOOP=1`) ve `[env:native]` kaynak filtresine yeni dosyalar.
+- [`test/test_track/test_track.cpp`](test/test_track/test_track.cpp): yeni test
+  paketi (politika + `tracker::step()` entegrasyonu, betikli akış + sanal saat).
+
+### Bu oturumdaki gerçek sonuçlar
+
+- `platformio test -e native`: **230/230 test PASSED**
+  (test_at_client, test_https_test, test_parsers, test_track).
+- Dört cihaz ortamı derlemesi **SUCCESS**: `esp32-s3-a7670e-4g`,
+  `esp32-s3-a7670e-4g-httpstest`, `esp32-s3-a7670e-4g-tracktest`,
+  `esp32-s3-a7670e-4g-track` (track: RAM %5.7 ≈ 18544/327680 B,
+  Flash %9.8 ≈ 327397/3342336 B).
+- `git diff --check`: **temiz**.
+- **Yükleme (upload), commit/push ve seri monitör açma YAPILMADI.** Donanım testi
+  yapılmadı; sonuçlar yalnızca host testleri ve derleme sonuçlarıdır; gerçek
+  modem/GNSS/şebeke davranışını doğrulamaz.
+
+## Bugünkü oturum (2026-10-09, devam 2) — GNSS ediniminde kalıcı DESYNC düzeltmesi
+
+### Belirti (gerçek donanım, iki ayrı açılış)
+
+- Açılışta `[stage] acquire GNSS fix + UTC` -> `GNSS readiness (verified flow)`
+  -> `poll AT+CGPSINFO for UTC time` aşamasında durdu; ardından
+  `last step: DESYNCED`, `reason: AT channel desynchronised during GNSS acquisition`,
+  `send attempts: 0`, `successful sends: 0`.
+
+### Kesin kök neden
+
+- [`AtClient::sendOnce()`](src/at_client.cpp:259) bir **timeout** veya **yanıt
+  taşması** ile biten her denemede **kalıcı** `_desynced` latch'ini kurar; bu latch
+  **yalnızca cihaz yeniden başlatılınca** temizlenir ve sonraki tüm `send()`
+  çağrıları hiçbir şey göndermeden reddedilir.
+- [`gnss_time::run()`](src/gnss_time.cpp:319) içindeki `AT+CGPSINFO` yoklama
+  döngüsü `retries=0` ile çağrılıyordu; GNSS motoru meşgulken **tek bir gecikmeli
+  yanıt** (geçici durum) latch'i kuruyor, sonraki turda `at.desynchronized()`
+  `true` dönüyor ve modül kalıcı `DESYNCED` olarak duruyordu. Yani "fix yok" veya
+  tek bir poll zaman aşımı **yanlışlıkla kalıcı desync** sayılıyordu.
+- Hazırlık (readiness) akışındaki `AT+CGNSSPWR?`/`AT+CGNSSPWR=1` probe'ları da
+  aynı sınıf hataya açıktı (tek timeout -> kalıcı duruş).
+
+### Düzeltme (sınırlı, güvenli toparlanma)
+
+- Yeni [`AtClient::tryResync()`](src/at_client.cpp:646): latch kurulduysa (1)
+  bayat girdiyi **sınırlı** boşaltır (`silenceMaxWaitMs`), (2) yalnızca sabit
+  `AT` gönderir, (3) başarı için **TEMİZ bir OK** ister — yanıtta `AT` echo'su
+  dışında bir payload satırı varsa (örn. geç gelen `+CGPSINFO: ... OK`) senkron
+  **kanıtlanmış sayılmaz** ve latch **kurulu kalır**. Deneme sayısı
+  `retryCap+1` ile sınırlıdır; başarısızlıkta hiçbir şey gönderilmez.
+- [`gnss_time::run()`](src/gnss_time.cpp:158) artık sınırlı bir toparlanma bütçesi
+  (`Plan::maxResyncs`, `resyncTimeoutMs`, `resyncTries`) kullanır: el sıkışma,
+  hazırlık akışı, probe ve `AT+CGPSINFO` poll yollarında latch oluşursa bütçe
+  dahilinde resync denenir; **kanal yeniden doğrulanırsa arama devam eder**,
+  doğrulanamazsa dürüstçe `desynced=true` ile durur (yeni komut gönderilmez,
+  reset döngüsü yok). Başarılı resync sayısı `Result::resyncs` ile raporlanır.
+- [`tracker::handshake()`](src/tracker.cpp:31) da tek bir `AT` timeout'unda bir kez
+  sınırlı resync dener (defense-in-depth).
+- **10 dakikalık bütçe** dolduğunda poll döngüsü normal biçimde biter
+  (`timeFound=false`, `desynced=false`) ve tracker **kontrollü**
+  `FixUnavailable` + backoff akışına geçer.
+- **Başarılı konum yolu değişmedi:** GNSS UTC, TLS context 2/ISRG Root X1,
+  `/ingest`, en fazla 60 sn'de bir taze konum, root kontrolü yalnız açılışta bir
+  kez; koordinat/URL/IMEI/sır loglanmaz.
+
+### Değişen dosyalar
+
+- [`src/at_client.h`](src/at_client.h) / [`src/at_client.cpp`](src/at_client.cpp):
+  `tryResync()` + temiz-OK doğrulaması (`isCleanAtAck`).
+- [`src/gnss_time.h`](src/gnss_time.h) / [`src/gnss_time.cpp`](src/gnss_time.cpp):
+  resync Plan alanları, `Result::resyncs`, sınırlı `recover()` entegrasyonu.
+- [`src/tracker.h`](src/tracker.h) / [`src/tracker.cpp`](src/tracker.cpp):
+  resync Config alanları, handshake toparlanması, Gnss Plan'a aktarım.
+- [`src/config.h`](src/config.h): `TRACK_LOOP_GNSS_MAX_RESYNCS`,
+  `..._RESYNC_TIMEOUT_MS`, `..._RESYNC_TRIES`.
+- [`src/main.cpp`](src/main.cpp): yeni ayarların `runTrackLoop()`'a bağlanması.
+- Testler: [`test/test_at_client/test_at_client.cpp`](test/test_at_client/test_at_client.cpp),
+  [`test/test_https_test/test_https_test.cpp`](test/test_https_test/test_https_test.cpp),
+  [`test/test_track/test_track.cpp`](test/test_track/test_track.cpp).
+
+### Bu oturumdaki gerçek sonuçlar
+
+- `platformio test -e native`: **239/239 PASSED** (önceki 230; +9 yeni senaryo:
+  tek poll timeout -> resync -> arama devam; resync başarısız -> dürüst DESYNCED;
+  bütçe dolunca fix yok -> kontrollü retry; art arda iyi biçimli no-fix cevapları;
+  ve `tryResync`'in temiz-OK/başarısızlık/sınır davranışları).
+- Dört cihaz ortamı **SUCCESS**: `esp32-s3-a7670e-4g` (Flash %10.4),
+  `esp32-s3-a7670e-4g-httpstest` (%9.6), `esp32-s3-a7670e-4g-tracktest` (%9.8),
+  `esp32-s3-a7670e-4g-track` (RAM %5.7 ≈ 18544/327680 B, Flash %9.8 ≈ 328553 B).
+- `git diff --check`: **temiz**.
+- **Upload, seri monitör, commit ve push YAPILMADI.**
+
+### Gerçek cihazda yeniden ölçülecek adım
+
+- Yeniden derlenen `esp32-s3-a7670e-4g-track` COM3'e yüklenir; cihaz açılırken
+  `[stage]` akışı izlenir. Beklenen: `poll AT+CGPSINFO for UTC time` aşamasında
+  tek bir gecikmede artık durmaz; resync satırı görülür ve DÜZELİRSE arama sürer;
+  fix yoksa 10 dk sonunda `NOT_DUE`/retry akışına geçer, `DESYNCED` yalnız
+  gerçekten yeniden doğrulanamazsa görülür. Koordinat/URL loglanmaz.
+
+### Gerçek donanım sonucu (2026-10-09, COM3) — resync doğrulandı (fix/konum yok)
+
+- Cihaz: COM3, `VID:PID=1A86:55D3`, `SER=5B90154829` (CH343).
+- **Eski firmware:** iki ayrı açılışta GNSS edinimi sırasında **kalıcı DESYNCED**
+  oldu (kök neden yukarıda).
+- **Düzeltilmiş firmware** COM3'e yüklendi; esptool dört flash bölgesinde de
+  `Hash of data verified.` bildirdi.
+- **Yeni açılış:** seri çıktıda
+  `[stage] GNSS AT resync (bounded drain + re-handshake)` görüldü ve cihaz
+  **kalıcı DESYNCED olmadan** yeniden `acquire GNSS fix + UTC` akışına devam etti.
+  Bu, sınırlı resync'in gerçek donanımda çalıştığını ve tek bir gecikmenin artık
+  kalıcı duruşa dönüşmediğini **doğrular**.
+- **Henüz doğrulanmadı:** ofis ortamında geçerli GNSS fix ve konum gönderimi
+  **görülmedi**; bu nedenle **sürekli HTTP gönderimi başarılı sayılmaz** (açık
+  gökyüzü/iyi görünürlükte ayrıca doğrulanmalıdır). Hostname doğrulamasının
+  negatif testi de yoktur.
+- Gizlilik: bu kayıtta gerçek koordinat, URL, IMEI veya sır yoktur.
+
 ## Durum
 
 - **Bu oturumda:** IoT SIM paket veri teşhisinin salt-okunur ilk aşaması

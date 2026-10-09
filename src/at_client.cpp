@@ -52,6 +52,30 @@ bool isErrorLine(const std::string& line) {
          line.compare(0, 10, "+CMS ERROR") == 0;
 }
 
+// A resync is trusted ONLY when the answer to our fixed "AT" carries no payload:
+// either an empty response (echo off) or one whose every non-empty line is
+// exactly the echoed "AT". A preceding payload line (e.g. a late
+// "+CGPSINFO: ... OK" from the command that timed out) means the old answer was
+// still pending, so the channel is NOT proven in sync.
+bool isCleanAtAck(const std::string& response) {
+  size_t pos = 0;
+  while (pos < response.size()) {
+    const size_t nl = response.find('\n', pos);
+    const std::string seg = (nl == std::string::npos)
+                                ? response.substr(pos)
+                                : response.substr(pos, nl - pos);
+    const std::string line = trim(seg);
+    if (!line.empty() && line != "AT") {
+      return false;
+    }
+    if (nl == std::string::npos) {
+      break;
+    }
+    pos = nl + 1;
+  }
+  return true;
+}
+
 }  // namespace
 
 const char* at::statusText(at::Status status) {
@@ -641,4 +665,40 @@ bool AtClient::sendExpectContains(const char* command,
     return true;
   }
   return response.find(token) != std::string::npos;
+}
+
+bool AtClient::tryResync(uint32_t timeoutMs, uint8_t tries) {
+  if (!_desynced) {
+    return false;  // nothing to recover on an in-sync channel
+  }
+
+  // Bound the number of "AT" attempts (tries == 0 means a single attempt).
+  uint16_t attempts = (tries == 0) ? 1u : static_cast<uint16_t>(tries);
+  const uint16_t cap = static_cast<uint16_t>(_limits.retryCap) + 1u;
+  if (attempts > cap) {
+    attempts = cap;
+  }
+
+  for (uint16_t i = 0; i < attempts; ++i) {
+    std::string response;
+    // sendOnce() drains stale input (bounded) BEFORE transmitting, and sends
+    // ONLY the fixed "AT". It never transmits data or coordinates.
+    if (sendOnce("AT", response, timeoutMs) && isCleanAtAck(response)) {
+      _desynced = false;  // the link answered OUR command cleanly -> re-verified
+      _lastStatus = at::Status::Ok;
+      _lastError.clear();
+      return true;
+    }
+    if (_lastStatus == at::Status::InvalidArgument) {
+      break;
+    }
+    _delay(kInterAttemptDelayMs);
+  }
+
+  // Re-verification failed: the latch STAYS set, so every later send() is still
+  // refused without transmitting anything.
+  _lastStatus = at::Status::Desynchronized;
+  _lastError =
+      "bounded AT resync failed; the channel is still treated as desynchronised";
+  return false;
 }

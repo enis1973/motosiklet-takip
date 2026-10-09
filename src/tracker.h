@@ -1,0 +1,152 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "at_client.h"
+#include "gnss_time.h"
+#include "track_policy.h"
+
+// ---------------------------------------------------------------------------
+// Continuous, computer-independent tracker (Arduino-free, host-testable).
+//
+// This is the core of the opt-in `esp32-s3-a7670e-4g-track` environment. It
+// tracks WITHOUT a laptop: it takes its UTC and its position from the module's
+// own GNSS engine (never from a USB "TIME:<epoch>" feed, never from an embedded
+// date) and sends AT MOST ONE fresh position every 60 seconds to
+// https://motosiklet-takip.duckdns.org/ingest over the EXISTING RSA-verified
+// TLS context 2 (ISRG Root X1; TLS1.2, authmode=1, SNI=1, ignorelocaltime=0).
+//
+// Behaviour encoded here (each item is a review requirement):
+//  1. No computer at boot: UTC comes from the verified GNSS readiness flow +
+//     AT+CGPSINFO. The modem clock is set/verified from that UTC (tlsctx) and NO
+//     HTTPS request is attempted until the clock/context is ready. No fixed date,
+//     no disabled verification, no fake position.
+//  2. Bounded GNSS acquisition: each acquisition attempt is capped (<= 10 min).
+//     If no fix arrives, the loop does NOT give up permanently -- it waits a
+//     controlled interval and retries. The GNSS engine is left ON (no needless
+//     power-cycling): recovery is disabled by default.
+//  3. At most one fresh position every 60 s. Freshness is judged against the
+//     CURRENT reference (a running epoch projected from the last valid GNSS UTC
+//     + elapsed millis), never against a single startup epoch; later fixes are
+//     therefore accepted. A missing/stale/invalid fix sends nothing.
+//  4. The working X1 CA / TLS context 2 flow is reused. A web-root check is done
+//     ONCE at startup; it is NOT repeated before every send. Only valid optional
+//     speed/bearing/altitude fields are appended (posreport).
+//  5. On network loss: bounded timeouts and an increasing, CAPPED retry interval
+//     (backoff). The APN/PDP settings are never changed. On an AT-channel desync
+//     NO new command is sent; there is no verified reset command available, so
+//     the loop stops cleanly and reports (no automatic reboot loop).
+//  6. CA files are never deleted (tlsctx reuses an existing file). The coordinate
+//     URL, raw GNSS answers, IMEI and secrets are never logged; only status, fix
+//     age, HTTP result and a successful-send counter are surfaced. No actuator,
+//     relay or remote AT console exists.
+//  7. Hostname verification is NEVER declared proven without a negative test.
+//
+// step() performs ONE bounded cycle and returns; run() drives step() forever
+// (until a desync stops it). Tests call step() directly with a scripted stream.
+// ---------------------------------------------------------------------------
+
+namespace tracker {
+
+struct Config {
+  // Endpoints / identity (the coordinate URL is built and sent, never logged).
+  std::string rootUrl;      // server WEB ROOT (startup check only)
+  std::string ingestUrl;    // the /ingest endpoint (no query string)
+  std::string uniqueId;     // URL-safe tracker id (NEVER the IMEI)
+  int sslCfgId = 2;         // the RSA-verified TLS context
+  std::string caFileName = "isrgrootx1.pem";
+  const char* caPem = nullptr;
+  size_t caPemLen = 0;
+
+  // Cadence / freshness (see trackpolicy::Cadence).
+  trackpolicy::Cadence cadence;
+
+  // Bounded GNSS acquisition (each attempt is capped; the loop retries).
+  uint32_t gnssMaxWaitMs = 600000;    // <= 10 min per acquisition attempt
+  uint32_t gnssPollIntervalMs = 5000;
+  uint32_t gnssReadyWaitMs = 15000;
+  uint32_t gnssProbeTimeoutMs = 5000;
+  uint8_t  gnssMaxProbeRounds = 3;
+  bool     gnssAllowRecovery = false; // do NOT power-cycle GNSS needlessly
+
+  // Bounded, safe recovery when a single GNSS poll/probe timeout latches the AT
+  // channel out of sync (a common transient while the module is busy). At most
+  // `gnssMaxResyncs` drain+re-handshake attempts are made; if the link cannot be
+  // re-verified the loop stops honestly with desynced set (no reset loop). See
+  // gnsstime::Plan for the exact semantics.
+  uint8_t  gnssMaxResyncs = 3;
+  uint32_t gnssResyncTimeoutMs = 2000;
+  uint8_t  gnssResyncTries = 3;
+
+  // Bounded waits between cycles.
+  uint32_t fixRetryIntervalMs = 30000;  // pause after "no fix" before retrying
+  uint32_t backoffBaseMs = 5000;        // first retry delay after a failure
+  uint32_t backoffCapMs = 300000;       // backoff ceiling (<= 5 min)
+  uint32_t maxSleepMs = 300000;         // hard cap for any single sleep
+
+  // ONE startup web-root check (never repeated per send).
+  bool rootCheckAtStartup = true;
+
+  // Shared command timeouts / retries (bounded in AtClient).
+  uint32_t commandTimeoutMs = 5000;
+  uint32_t powerTimeoutMs = 15000;
+  uint32_t urcTimeoutMs = 30000;
+  uint32_t promptTimeoutMs = 10000;
+  uint32_t certDownTimeoutMs = 120000;
+  uint32_t handshakeTimeoutMs = 2000;
+  uint8_t  handshakeTries = 5;
+  uint8_t  retries = 1;
+};
+
+struct Status {
+  bool active = false;          // the tracker is running (it never stops on "no fix")
+  bool handshakeOk = false;     // the AT link answered
+  bool contextVerified = false; // TLS context 2 provisioned + verified
+  bool clockReady = false;      // a usable modem clock / trusted UTC was established
+  bool rootChecked = false;     // the ONE startup web-root check ran
+  bool rootOk = false;          // ...and it was HTTP 200
+  bool desynced = false;        // AT channel lost sync -> loop stopped
+
+  bool haveReference = false;   // a running UTC reference exists
+  uint32_t refEpoch = 0;        // UTC epoch captured at refMs
+  uint32_t refMs = 0;
+  uint32_t lastFixEpoch = 0;    // epoch of the most recent accepted fix
+
+  uint32_t lastSendMs = 0;      // start of the most recent send ATTEMPT
+  bool hasSent = false;
+  uint32_t successCount = 0;    // positions the server accepted (HTTP 2xx/3xx...)
+  uint32_t attemptCount = 0;    // send attempts
+  uint32_t skipCount = 0;       // cycles skipped (not due / no fresh fix)
+  uint8_t  consecutiveFailures = 0;
+  uint8_t  readyFailures = 0;   // startup/provision/root retries (for backoff)
+  int lastHttpStatus = -1;
+  int lastRootStatus = -1;
+
+  std::string lastReason;
+};
+
+enum class Step {
+  Sent,            // exactly one position was sent and the server accepted it
+  NotDue,          // the 60 s cadence gate is not satisfied yet
+  FixUnavailable,  // no valid/fresh fix this cycle (nothing sent)
+  BackoffWait,     // a network failure occurred; back off before retrying
+  NotReady,        // handshake/TLS/clock/root not ready; retry later
+  Desynced,        // AT channel lost sync -> run() stops cleanly
+};
+
+using StageFn = void (*)(void* ctx, const char* stage);
+
+// Runs ONE bounded cycle and returns what happened.
+Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
+          Status& st, StageFn onStage = nullptr, void* ctx = nullptr);
+
+// Drives step() forever with bounded, backoff-aware sleeps. Returns ONLY when a
+// desync stops it (no reboot loop, no permanent stop on "no fix").
+void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
+         Status& st, StageFn onStage = nullptr, void* ctx = nullptr);
+
+const char* stepText(Step step);
+
+}  // namespace tracker

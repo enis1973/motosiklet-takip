@@ -46,6 +46,11 @@ struct Options {
   std::string baseUrl;        // the /ingest endpoint (no query string)
   std::string uniqueId;       // URL-safe tracker id (NEVER the IMEI)
   int sslCfgId = 2;           // the RSA-verified TLS context
+  // When true (default) a single HTTP-200 web-root GET is REQUIRED before any
+  // position is sent. The continuous tracker performs that reachability check
+  // ONCE at startup and then sets this to false, so it does NOT hit the web root
+  // before every send (the caller already confirmed reachability).
+  bool requireRootOk = true;
   uint32_t nowEpochUtc = 0;   // trusted "now" for the freshness check (0 = skip)
   uint32_t maxFixAgeSec = 900;// reject a fix older/newer than this vs trusted UTC
   uint32_t handshakeTimeoutMs = 2000;

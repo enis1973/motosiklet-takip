@@ -1226,6 +1226,69 @@ static void test_gnss_time_captures_fix_only_when_opted_in() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Bounded recovery during GNSS acquisition: a SINGLE AT+CGPSINFO poll timeout is
+// a common transient and must NOT become a permanent desync. Recovery re-proves
+// the link with a fixed "AT"; if it cannot, the module stops HONESTLY.
+// ---------------------------------------------------------------------------
+static void test_gnss_time_resyncs_after_one_poll_timeout_and_continues() {
+  ScriptedStream s;
+  // Readiness via the READY URC (the engine was OFF) so NO +CGPSINFO probe is
+  // sent: the FIRST +CGPSINFO is then the poll, which times out once.
+  s.addRule("AT+CGNSSPWR=1", "+CGNSSPWR: READY!\r\nOK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", "", 0, std::string(), false, /*once=*/true);
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+
+  TEST_ASSERT_TRUE(out.timeFound);
+  TEST_ASSERT_FALSE(out.desynced);
+  TEST_ASSERT_TRUE(out.resyncs >= 1u);      // the bounded resync actually ran
+  TEST_ASSERT_TRUE(out.polls >= 2u);        // and the search continued afterwards
+  TEST_ASSERT_TRUE(out.waitedMs <= 4500u);  // still bounded
+}
+
+static void test_gnss_time_resync_failure_is_an_honest_desync() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR=1", "+CGNSSPWR: READY!\r\nOK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", "", 0, std::string(), false, /*once=*/true);  // poll times out
+  s.addRule("ATE0", "OK\r\n");
+  // Every "AT" carries a STALE payload before its OK, so sync is never proven.
+  s.addRule("AT", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+
+  TEST_ASSERT_FALSE(out.timeFound);
+  TEST_ASSERT_TRUE(out.desynced);  // honest stop, never a false success
+  TEST_ASSERT_EQUAL_UINT32(0u, out.resyncs);
+  // The search did NOT continue after the failed recovery.
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(s.tx(), "AT+CGPSINFO"));
+}
+
+static void test_gnss_time_repeated_no_fix_answers_end_without_desync() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR=1", "+CGNSSPWR: READY!\r\nOK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n");  // well-formed empty answer
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+
+  TEST_ASSERT_FALSE(out.timeFound);           // no fix within the budget
+  TEST_ASSERT_FALSE(out.desynced);            // NOT a desync -> caller retries
+  TEST_ASSERT_EQUAL_UINT32(0u, out.resyncs);  // no recovery was needed
+  TEST_ASSERT_TRUE(out.polls >= 1u);
+  TEST_ASSERT_TRUE(out.waitedMs <= 4500u);    // the budget is honoured
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -1268,6 +1331,9 @@ int main(int, char**) {
   RUN_TEST(test_position_run_sends_nothing_when_fix_invalid);
   RUN_TEST(test_position_run_desync_stops_before_sending);
   RUN_TEST(test_gnss_time_captures_fix_only_when_opted_in);
+  RUN_TEST(test_gnss_time_resyncs_after_one_poll_timeout_and_continues);
+  RUN_TEST(test_gnss_time_resync_failure_is_an_honest_desync);
+  RUN_TEST(test_gnss_time_repeated_no_fix_answers_end_without_desync);
 
   return UNITY_END();
 }

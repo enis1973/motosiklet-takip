@@ -225,6 +225,51 @@ constexpr const char* TRACK_CA_FILE_NAME     = "isrgrootx1.pem";  // ISRG Root X
 constexpr uint32_t    TRACK_GNSS_MAX_WAIT_MS = 600000;            // <= 10-minute cap
 constexpr uint32_t    TRACK_MAX_FIX_AGE_SEC  = 900;               // vs trusted UTC
 
+// --- Continuous, computer-independent tracker (opt-in track-loop env) --------
+// The `esp32-s3-a7670e-4g-track` environment runs `tracker::run()` FOREVER. It
+// needs NO laptop: UTC and the fix come from the module's own GNSS engine, and
+// the modem clock is set/verified from that UTC (never an embedded date, never a
+// USB "TIME:<epoch>" feed). All waits below are BOUNDED. Only these settings are
+// new; the endpoints / TLS context / CA file / uniqueId reuse the TRACK_* values
+// above (ISRG Root X1, TLS context 2, TLS1.2 + authmode=1 + SNI=1 +
+// ignorelocaltime=0).
+//
+//   * at most ONE fresh position every TRACK_LOOP_SEND_INTERVAL_SEC (60 s);
+//   * a fix is FRESH only within +/-(TRACK_LOOP_MAX_FIX_AGE_SEC vs the CURRENT
+//     running reference, with TRACK_LOOP_FUTURE_TOL_SEC of forward tolerance);
+//   * each GNSS acquisition attempt is capped at TRACK_LOOP_GNSS_MAX_WAIT_MS; if
+//     no fix arrives the loop waits TRACK_LOOP_FIX_RETRY_INTERVAL_MS and retries
+//     (it does NOT stop permanently) while leaving the GNSS engine ON;
+//   * after a network failure the retry interval grows from
+//     TRACK_LOOP_BACKOFF_BASE_MS up to TRACK_LOOP_BACKOFF_CAP_MS;
+//   * TRACK_LOOP_SLEEP_CAP_MS caps any single sleep.
+// The startup web-root check runs ONCE (TRACK_LOOP_ROOT_CHECK_AT_STARTUP); the
+// web root is NOT requested again before every send. GNSS recovery power-cycling
+// is disabled (the engine is never needlessly switched off/on).
+constexpr uint32_t TRACK_LOOP_SEND_INTERVAL_SEC     = 60;      // >= 60 s between sends
+constexpr uint32_t TRACK_LOOP_MAX_FIX_AGE_SEC       = TRACK_MAX_FIX_AGE_SEC;
+constexpr uint32_t TRACK_LOOP_FUTURE_TOL_SEC        = 30;      // small forward skew
+constexpr uint32_t TRACK_LOOP_GNSS_MAX_WAIT_MS      = 600000;  // <= 10-min per attempt
+constexpr uint32_t TRACK_LOOP_GNSS_POLL_MS          = 5000;    // between CGPSINFO polls
+constexpr uint32_t TRACK_LOOP_FIX_RETRY_INTERVAL_MS = 30000;   // pause after "no fix"
+constexpr uint32_t TRACK_LOOP_BACKOFF_BASE_MS       = 5000;    // first retry delay
+constexpr uint32_t TRACK_LOOP_BACKOFF_CAP_MS        = 300000;  // backoff ceiling (<= 5 min)
+constexpr uint32_t TRACK_LOOP_SLEEP_CAP_MS          = 300000;  // hard cap per sleep
+constexpr bool     TRACK_LOOP_ROOT_CHECK_AT_STARTUP = true;    // once at startup only
+constexpr bool     TRACK_LOOP_GNSS_ALLOW_RECOVERY   = false;   // never power-cycle GNSS
+
+// Bounded AT recovery: a single GNSS poll/probe timeout (a common transient while
+// the module is busy with the GNSS engine) must NOT become a permanent stop. The
+// tracker may make at most TRACK_LOOP_GNSS_MAX_RESYNCS bounded "drain stale input
+// + re-prove the link with a fixed AT" attempts; if the link cannot be re-verified
+// the loop stops honestly (DESYNCED) and sends nothing further -- never a reset
+// loop. Each recovery is bounded by TRACK_LOOP_GNSS_RESYNC_TIMEOUT_MS per attempt
+// and at most TRACK_LOOP_GNSS_RESYNC_TRIES attempts. Recovery is NOT used for a
+// genuinely ambiguous channel state; it only drains and re-verifies.
+constexpr uint8_t  TRACK_LOOP_GNSS_MAX_RESYNCS      = 3;
+constexpr uint32_t TRACK_LOOP_GNSS_RESYNC_TIMEOUT_MS = 2000;
+constexpr uint8_t  TRACK_LOOP_GNSS_RESYNC_TRIES     = 3;
+
 // --- Laptop-provided UTC over the USB console (bounded; no Wi-Fi/NTP) --------
 // The firmware prints the token "TIME_REQUEST" on the USB console and waits a
 // BOUNDED time for ONE message "TIME:<epoch>" from the operator's laptop (see

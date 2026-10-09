@@ -71,10 +71,33 @@
 - [x] **Upload:** server web root **HTTP 200**, the ONE position upload
       **HTTP 200**; the user **saw the position on the Traccar map**.
 - [x] **One upload per boot** (the loop does not send again).
-- [ ] **Still required / not done:** the **USB time feed** (`TIME:<epoch>`) is
-      required; **automatic time**, **continuous tracking** and **standalone
-      operation** are not finished; the **negative hostname-verification test**
-      (rejecting a wrong hostname/certificate) has NOT been run.
+- [ ] **Still required / not done (one-shot tracktest):** the **USB time feed**
+      (`TIME:<epoch>`) is the input of the one-shot tracktest; **automatic time**
+      and **standalone operation** are not finished; the **negative
+      hostname-verification test** (rejecting a wrong hostname/certificate) has
+      NOT been run. Continuous tracking WAS verified on 2026-10-09 (next section).
+
+## Continuous tracking verified (2026-10-09, COM5)
+
+> **Status: PERFORMED ON HARDWARE (2026-10-09, COM5).** The continuous tracker
+> (`esp32-s3-a7670e-4g-track`) ran and the user confirmed on the Traccar map that
+> the data timestamp advances. No coordinates and no secrets are recorded here.
+
+- [x] **Continuous tracking firmware ran on COM5** (`esp32-s3-a7670e-4g-track`).
+- [x] **Five position-send cycles** were seen in the log.
+- [x] The user **verified the data timestamp advances in Traccar**.
+- [x] **UTC came from the GNSS**; no USB `TIME_REQUEST` was needed in this run.
+- [x] **TLS context 2 / ISRG Root X1** was used (TLS1.2, authmode=1, SNI=1,
+      ignorelocaltime=0; certificate verification was NOT disabled).
+- [x] **GNSS readiness recovery fix.** When preparation is `NOT ready` the long
+      `AT+CGPSINFO` poll is now SKIPPED, and the FIRST preparation failure applies
+      at most **ONE controlled power-cycle per boot** (ON is only sent after a
+      verified OFF; no power command on a desynced channel). Safe, raw-free
+      diagnostics show the initial power state and each probe's terminal outcome.
+- [ ] **Not measured in this log:** the **HTTP status code** of each send and the
+      **exact 60-second interval** (only five cycles and the advancing timestamp
+      were observed).
+- [ ] **Still not done:** the **power-off/restart** test and the **office** test.
 
 The firmware under test prints a single, bounded diagnostic run after every
 boot. Every exchange is bounded in **time** and in **bytes**, so it never loops

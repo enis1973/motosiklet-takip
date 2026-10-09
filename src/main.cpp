@@ -775,6 +775,95 @@ static void printTrackStatus(const tracker::Status& st, tracker::Step last) {
   Serial.println(static_cast<unsigned long>(st.successCount));
   Serial.print(F("  skipped cycles    : "));
   Serial.println(static_cast<unsigned long>(st.skipCount));
+
+  Serial.println(F("  -- last GNSS acquisition (coordinate-free) --"));
+  Serial.print(F("  polls / no-fix    : "));
+  Serial.print(static_cast<unsigned long>(st.gnssPolls));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.gnssNoFix));
+  Serial.print(F("  malformed/missing : "));
+  Serial.print(static_cast<unsigned long>(st.gnssMalformed));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.gnssMissing));
+  Serial.print(F("  timeout / error   : "));
+  Serial.print(static_cast<unsigned long>(st.gnssTimeouts));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.gnssErrors));
+  Serial.print(F("  overflow / busy   : "));
+  Serial.print(static_cast<unsigned long>(st.gnssOverflows));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.gnssBusy));
+  Serial.print(F("  invalid-utc fixes : "));
+  Serial.println(static_cast<unsigned long>(st.gnssInvalidUtc));
+  Serial.print(F("  resyncs / poll ms : "));
+  Serial.print(static_cast<unsigned long>(st.gnssResyncs));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.gnssLastPollMs));
+  Serial.print(F("  last poll outcome : "));
+  if (st.gnssLastOutcome.empty()) {
+    Serial.println(F("none"));
+  } else {
+    Serial.println(st.gnssLastOutcome.c_str());
+  }
+  Serial.print(F("  GNSS readiness    : "));
+  if (st.gnssReadiness.empty()) {
+    Serial.println(F("n/a"));
+  } else {
+    Serial.println(st.gnssReadiness.c_str());
+  }
+  Serial.print(F("  initial power state: "));
+  if (st.gnssInitialPowerState < 0) {
+    Serial.println(F("unknown / not reported"));
+  } else {
+    Serial.println(st.gnssInitialPowerState == 1 ? F("ON") : F("OFF"));
+  }
+  Serial.print(F("  power-on sent      : "));
+  Serial.println(st.gnssPowerOnSent ? F("sent") : F("not sent"));
+  Serial.print(F("  power-on outcome   : "));
+  if (st.gnssPowerOnOutcome < 0) {
+    Serial.println(F("n/a"));
+  } else if (st.gnssPowerOnOutcome == 1) {
+    Serial.println(F("accepted"));
+  } else if (st.gnssPowerOnOutcome == 0) {
+    Serial.println(F("REJECTED"));
+  } else {
+    Serial.println(F("not accepted"));
+  }
+  Serial.print(F("  READY URC / probe  : "));
+  Serial.print(st.gnssReadyUrc ? F("ready-URC") : F("no-URC"));
+  Serial.print(F(" / "));
+  Serial.println(st.gnssProbeAnswered ? F("probe answered") : F("no probe answer"));
+  Serial.print(F("  probe AT+CGPSINFO  : "));
+  if (st.gnssProbeCgps < 0) {
+    Serial.println(F("n/a"));
+  } else if (st.gnssProbeCgps == 1) {
+    Serial.println(F("answered"));
+  } else if (st.gnssProbeCgps == 0) {
+    Serial.println(F("REJECTED (terminal ERROR)"));
+  } else {
+    Serial.println(F("inconclusive"));
+  }
+  Serial.print(F("  probe AT+CGNSSINFO : "));
+  if (st.gnssProbeCgnss < 0) {
+    Serial.println(F("n/a"));
+  } else if (st.gnssProbeCgnss == 1) {
+    Serial.println(F("answered"));
+  } else if (st.gnssProbeCgnss == 0) {
+    Serial.println(F("REJECTED (terminal ERROR)"));
+  } else {
+    Serial.println(F("inconclusive"));
+  }
+  Serial.print(F("  power-cycle budget : "));
+  if (st.gnssRecoveryUsed) {
+    Serial.println(F("spent (one controlled recovery already ran)"));
+  } else if (st.gnssRecoveryAvailable) {
+    Serial.println(F("available (at most ONE per boot)"));
+  } else {
+    Serial.println(F("disabled / spent"));
+  }
+  Serial.print(F("  error storm        : "));
+  Serial.println(st.gnssErrorStorm ? F("yes (poll stopped early)") : F("no"));
+
   Serial.print(F("  AT channel desync : "));
   Serial.println(st.desynced ? F("YES (stopped; restart the device)") : F("no"));
   Serial.print(F("  reason            : "));

@@ -129,7 +129,11 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   gp.readyWaitMs = cfg.gnssReadyWaitMs;
   gp.probeTimeoutMs = cfg.gnssProbeTimeoutMs;
   gp.maxProbeRounds = cfg.gnssMaxProbeRounds;
-  gp.allowRecovery = cfg.gnssAllowRecovery;
+  // The controlled recovery power-cycle is allowed at most ONCE per tracker
+  // lifetime: the budget lives in Status (it survives across step() calls) and is
+  // consumed the moment a recovery actually runs. This is the ONE difference from
+  // the successful tracktest that previously kept the engine stuck.
+  gp.allowRecovery = cfg.gnssAllowRecovery && st.gnssRecoveryAvailable;
   gp.commandTimeoutMs = cfg.commandTimeoutMs;
   gp.powerTimeoutMs = cfg.powerTimeoutMs;
   gp.retries = cfg.retries;
@@ -140,12 +144,54 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
 
   gnsstime::Result gr;
   gnsstime::run(at, now, delay, gp, gr, onStage, ctx);
+
+  // Surface the (coordinate-free) acquisition diagnostics on every cycle, even
+  // on a desync, so a long wait can be explained from the serial log alone.
+  st.gnssPolls = gr.polls;
+  st.gnssNoFix = gr.wellFormedNoFix;
+  st.gnssMalformed = gr.malformedFixes;
+  st.gnssMissing = gr.missingLines;
+  st.gnssTimeouts = gr.pollTimeouts;
+  st.gnssErrors = gr.pollErrors;
+  st.gnssOverflows = gr.pollOverflows;
+  st.gnssBusy = gr.pollBusy;
+  st.gnssInvalidUtc = gr.invalidUtcFixes;
+  st.gnssResyncs = gr.resyncs;
+  st.gnssLastPollMs = gr.lastPollMs;
+  st.gnssLastOutcome = gr.lastPollOutcome;
+  st.gnssReadiness = gr.readinessText;
+  st.gnssInitialPowerState = gr.initialPowerState;
+  st.gnssPowerOnSent = gr.powerOnSent;
+  st.gnssPowerOnOutcome = gr.powerOnOutcome;
+  st.gnssReadyUrc = gr.readyUrcSeen;
+  st.gnssProbeAnswered = gr.probeAnswered;
+  st.gnssProbeCgps = gr.probeCgpsOutcome;
+  st.gnssProbeCgnss = gr.probeCgnssOutcome;
+  st.gnssErrorStorm = gr.errorStorm;
+  if (gr.recoveryUsed) {
+    // Spend the budget for the WHOLE tracker lifetime: a boot performs at most
+    // one controlled power-cycle, never one per loop.
+    st.gnssRecoveryAvailable = false;
+    st.gnssRecoveryUsed = true;
+  }
+
   if (at.desynchronized() || gr.desynced) {
     st.desynced = true;
     st.lastReason = "AT channel desynchronised during GNSS acquisition";
     return Step::Desynced;
   }
   if (!gr.timeFound || !gr.fix.valid) {
+    // Honest reporting: a readiness that could NOT be verified (or a repeated
+    // terminal ERROR) is NOT the same as "no satellite fix yet". It is retried
+    // with a bounded, increasing backoff instead of a flat retry, and the engine
+    // is prepared again -- never a permanent stop, never a reset loop.
+    if (!gr.engineReady || gr.errorStorm) {
+      st.lastReason = gr.reason.empty()
+                          ? std::string("the GNSS engine is not ready")
+                          : gr.reason;
+      ++st.readyFailures;
+      return Step::NotReady;  // bounded re-prepare + backoff
+    }
     st.lastReason =
         "no valid GNSS fix/UTC yet; the GNSS engine stays ON and the bounded "
         "search is retried";

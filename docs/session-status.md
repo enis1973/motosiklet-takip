@@ -212,6 +212,25 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
   negatif testi de yoktur.
 - Gizlilik: bu kayıtta gerçek koordinat, URL, IMEI veya sır yoktur.
 
+## Bugünkü oturum (2026-10-09, devam 3) — Sürekli takip doğrulaması (gerçek donanım, COM5)
+
+- **Sürekli takip firmware'i COM5'te çalıştı** (`esp32-s3-a7670e-4g-track`).
+- Logda **beş konum gönderim döngüsü** görüldü.
+- Kullanıcı **Traccar'da veri saatinin ilerlediğini** doğruladı (kayıtlar zaman
+  içinde ilerliyor).
+- **UTC GNSS'ten alındı**; bu akışta **USB `TIME_REQUEST` gerekmedi**.
+- **TLS context 2 / ISRG Root X1** kullanıldı (TLS1.2, authmode=1, SNI=1,
+  ignorelocaltime=0; doğrulama kapatılmadı).
+- **GNSS readiness kurtarma düzeltmesi:** hazırlık `NOT ready` olduğunda artık
+  uzun `AT+CGPSINFO` poll'u atlanır; **ilk hazırlık hatasında açılış başına en
+  fazla BİR kontrollü power-cycle** uygulanır (OFF doğrulanmadan ON yok; gerçek
+  desync'te güç komutu yok). Tanı olarak başlangıç güç durumu ve iki readiness
+  probe'unun terminal sonucu (answered/rejected/inconclusive) koordinatsız loglanır.
+- **Bu logda ölçülmeyenler:** her gönderimin **HTTP durum kodu** ve **tam 60
+  saniyelik aralık** ölçülmedi (yalnız beş döngü ve ilerleyen veri saati gözlendi).
+- **Henüz yapılmadı:** **enerji kesip yeniden başlatma** ve **ofis testi**.
+- Gizlilik: bu kayıtta gerçek koordinat, URL, IMEI veya sır yoktur.
+
 ## Durum
 
 - **Bu oturumda:** IoT SIM paket veri teşhisinin salt-okunur ilk aşaması

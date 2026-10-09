@@ -124,6 +124,34 @@ struct Status {
   int lastHttpStatus = -1;
   int lastRootStatus = -1;
 
+  // Last GNSS acquisition DIAGNOSTICS (coordinate-free / raw-free). They make a
+  // long wait explainable on the serial log: what dominated, how long a poll
+  // took, how many bounded resyncs ran. NEVER a position and NEVER a raw answer.
+  uint32_t gnssPolls = 0;
+  uint32_t gnssNoFix = 0;
+  uint32_t gnssMalformed = 0;
+  uint32_t gnssMissing = 0;
+  uint32_t gnssTimeouts = 0;
+  uint32_t gnssErrors = 0;
+  uint32_t gnssOverflows = 0;
+  uint32_t gnssBusy = 0;
+  uint32_t gnssInvalidUtc = 0;
+  uint32_t gnssResyncs = 0;
+  uint32_t gnssLastPollMs = 0;
+  std::string gnssLastOutcome;
+  // Readiness diagnostics (coordinate-free): explain a "not ready" outcome.
+  std::string gnssReadiness;      // "ready (...)" / "NOT ready (...)"
+  int gnssInitialPowerState = -1; // -1 unknown, 0 off, 1 on
+  bool gnssPowerOnSent = false;   // AT+CGNSSPWR=1 transmitted
+  int gnssPowerOnOutcome = -1;    // -1 none, 0 rejected, 1 accepted, 2 not-accepted
+  bool gnssReadyUrc = false;      // "+CGNSSPWR: READY!" seen
+  bool gnssProbeAnswered = false; // a readiness probe answered
+  int gnssProbeCgps = -1;         // 0 rejected, 1 answered, 2 inconclusive, -1 none
+  int gnssProbeCgnss = -1;        // same encoding, for AT+CGNSSINFO
+  bool gnssRecoveryAvailable = true; // ONE power-cycle budget for the whole lifetime
+  bool gnssRecoveryUsed = false;     // the ONE controlled power-cycle was spent
+  bool gnssErrorStorm = false;    // the poll stopped early on repeated terminal ERRORs
+
   std::string lastReason;
 };
 

@@ -61,6 +61,18 @@ struct Plan {
   uint32_t resyncTimeoutMs = 2000;  // per "AT" attempt inside one recovery
   uint8_t  resyncTries = 3;         // "AT" attempts per recovery (bounded)
 
+  // While the bounded search keeps waiting, emit ONE short, coordinate-free and
+  // raw-free status line approximately this often (progress without a position
+  // or any modem answer). Default ~30 s.
+  uint32_t statusIntervalMs = 30000;
+
+  // Bounded defence against a terminal-ERROR storm: when the GNSS engine is not
+  // ready the modem rejects AT+CGPSINFO with a terminal ERROR on every attempt.
+  // After this many CONSECUTIVE terminal ERRORs the bounded poll stops early so
+  // the same command is NOT hammered for the whole (<=10 min) budget. A terminal
+  // ERROR alone is NEVER treated as a lost-sync condition.
+  uint8_t maxConsecutivePollErrors = 5;
+
   // OPT-IN coordinate capture. DEFAULT false keeps this module's privacy rule
   // (NO coordinate is ever copied out). Set true ONLY when the caller actually
   // needs the position (the track test); the coordinates are then copied into
@@ -97,6 +109,36 @@ struct Result {
   uint32_t polls = 0;
   uint32_t resyncs = 0;       // bounded AT re-verifications actually performed
   FixSnapshot fix;            // populated ONLY when Plan::captureFix is true
+
+  // Coordinate-free / raw-free acquisition DIAGNOSTICS (NEVER a position and
+  // NEVER a raw modem answer). These make a long wait explainable on the serial
+  // log: which outcome dominated, how long a poll took, how many resyncs ran.
+  uint32_t pollTimeouts = 0;     // polls that timed out (and latched desync)
+  uint32_t pollErrors = 0;       // polls that returned a terminal ERROR
+  uint32_t pollOverflows = 0;    // polls whose answer overflowed a size limit
+  uint32_t pollBusy = 0;         // polls refused because the line never went quiet
+  uint32_t wellFormedNoFix = 0;  // well-formed but empty ("no fix yet")
+  uint32_t malformedFixes = 0;   // a "+CGPSINFO:" line present but INVALID
+  uint32_t missingLines = 0;     // no "+CGPSINFO:" line at all
+  uint32_t invalidUtcFixes = 0;  // valid coordinate fix, INVALID UTC date/time
+  uint32_t lastPollMs = 0;       // elapsed time of the most recent poll
+  uint32_t statusReports = 0;    // periodic status lines emitted
+  std::string lastPollOutcome;   // short text: fix / no-fix / malformed / timeout
+
+  // Readiness DIAGNOSTICS (coordinate-free / raw-free): they explain WHY the
+  // engine was or was not called ready, without any raw answer or position.
+  int initialPowerState = -1;   // -1 unknown, 0 off, 1 on (first AT+CGNSSPWR?)
+  bool powerOnSent = false;     // AT+CGNSSPWR=1 was actually transmitted
+  int powerOnOutcome = -1;      // -1 none, 0 rejected, 1 accepted, 2 not-accepted
+  bool readyUrcSeen = false;    // the "+CGNSSPWR: READY!" URC was seen
+  bool probeAnswered = false;   // a readiness probe returned a well-formed answer
+  int probeCgpsOutcome = -1;    // -1 none, 0 rejected, 1 answered, 2 inconclusive
+  int probeCgnssOutcome = -1;   // ...for AT+CGNSSINFO (same encoding)
+  bool recoveryUsed = false;    // the ONE controlled power-cycle actually ran
+  std::string readinessText;    // short "ready (...)" / "NOT ready (...)" summary
+  uint32_t maxErrorStreak = 0;  // longest run of CONSECUTIVE poll terminal ERRORs
+  bool errorStorm = false;      // the poll stopped early on repeated ERRORs
+
   std::string reason;
 };
 

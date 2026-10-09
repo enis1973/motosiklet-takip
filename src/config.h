@@ -245,7 +245,9 @@ constexpr uint32_t    TRACK_MAX_FIX_AGE_SEC  = 900;               // vs trusted 
 //   * TRACK_LOOP_SLEEP_CAP_MS caps any single sleep.
 // The startup web-root check runs ONCE (TRACK_LOOP_ROOT_CHECK_AT_STARTUP); the
 // web root is NOT requested again before every send. GNSS recovery power-cycling
-// is disabled (the engine is never needlessly switched off/on).
+// is ENABLED for the FIRST preparation failure only: the tracker holds a budget
+// of at most ONE controlled power-cycle for its whole lifetime (OFF is verified
+// before ON is sent again, and no power command is sent on a desynced channel).
 constexpr uint32_t TRACK_LOOP_SEND_INTERVAL_SEC     = 60;      // >= 60 s between sends
 constexpr uint32_t TRACK_LOOP_MAX_FIX_AGE_SEC       = TRACK_MAX_FIX_AGE_SEC;
 constexpr uint32_t TRACK_LOOP_FUTURE_TOL_SEC        = 30;      // small forward skew
@@ -256,7 +258,7 @@ constexpr uint32_t TRACK_LOOP_BACKOFF_BASE_MS       = 5000;    // first retry de
 constexpr uint32_t TRACK_LOOP_BACKOFF_CAP_MS        = 300000;  // backoff ceiling (<= 5 min)
 constexpr uint32_t TRACK_LOOP_SLEEP_CAP_MS          = 300000;  // hard cap per sleep
 constexpr bool     TRACK_LOOP_ROOT_CHECK_AT_STARTUP = true;    // once at startup only
-constexpr bool     TRACK_LOOP_GNSS_ALLOW_RECOVERY   = false;   // never power-cycle GNSS
+constexpr bool     TRACK_LOOP_GNSS_ALLOW_RECOVERY   = true;    // ONE recovery per boot
 
 // Bounded AT recovery: a single GNSS poll/probe timeout (a common transient while
 // the module is busy with the GNSS engine) must NOT become a permanent stop. The

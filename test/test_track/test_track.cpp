@@ -18,6 +18,7 @@
 #include <unity.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -251,10 +252,45 @@ void addResyncSuccessRules(ScriptedStream& s) {
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 }
 
+// GNSS initially ON with NO READY URC and BOTH probes REJECTED -> the ONE
+// controlled power-cycle (OFF verified, then ON again -> READY) -> a fix -> send.
+// This mirrors the successful tracktest, now applied to the tracker startup.
+void addRecoverySuccessRules(ScriptedStream& s) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("AT+CCERTLIST", "+CCERTLIST: \"isrgrootx1.pem\"\r\nOK\r\n");
+  s.addRule("AT+CSSLCFG=\"", "OK\r\n");
+  s.addRule("AT+CSSLCFG=2",
+            "+CSSLCFG: 2,3,1,0,300,\"isrgrootx1.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  s.addRule("AT+CCLK?", "+CCLK: \"25/01/01,00:00:00+00\"\r\nOK\r\n");
+  // Readiness: initially ON, NO READY URC, BOTH probes rejected (one-shot).
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n", 0, std::string(), false, true);
+  s.addRule("AT+CGPSINFO", "+CME ERROR: 3\r\n", 0, std::string(), false, true);
+  s.addRule("AT+CGNSSINFO", "+CME ERROR: 3\r\n", 0, std::string(), false, true);
+  // The ONE recovery: OFF -> confirmed OFF -> ON again -> READY.
+  s.addRule("AT+CGNSSPWR=0", "OK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
+  s.addRule("AT+CGNSSPWR=1", "+CGNSSPWR: READY!\r\nOK\r\n");
+  // After recovery the poll returns a valid fix.
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
 tracker::Step runStep(ScriptedStream& s, const tracker::Config& cfg,
                       tracker::Status& st) {
   AtClient client(s, mockNow, mockDelay, testLimits());
   return tracker::step(client, mockNow, mockDelay, cfg, st, nullptr, nullptr);
+}
+
+// --- Stage collector (validates the coordinate-free diagnostic lines) --------
+std::vector<std::string> g_stages;
+void collectStage(void* ctx, const char* stage) {
+  static_cast<std::vector<std::string>*>(ctx)->push_back(std::string(stage));
 }
 
 }  // namespace
@@ -492,6 +528,242 @@ static void test_tracker_resync_failure_stops_desynced_without_sending() {
   TEST_ASSERT_TRUE(s.tx().find("id=") == std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// The proven end-of-budget defect: a poll must NEVER be sent with a TRUNCATED
+// timeout (which cannot succeed and would latch a spurious desync + resync).
+// ---------------------------------------------------------------------------
+static void test_gnss_never_starts_a_poll_with_a_truncated_timeout() {
+  ScriptedStream s;
+  addNoFixRules(s);
+  tracker::Config cfg = testCfg();
+  cfg.gnssMaxWaitMs = 200;      // the WHOLE budget fits less than one timeout
+  cfg.commandTimeoutMs = 5000;  // so a full-length poll can never fit -> 0 polls
+  cfg.gnssPollIntervalMs = 10;
+  tracker::Status st;
+
+  const tracker::Step r = runStep(s, cfg, st);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)r);
+  TEST_ASSERT_FALSE(st.desynced);
+  // No poll was started, and therefore NO spurious resync was needed.
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssPolls);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssResyncs);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+}
+
+static void test_gnss_no_fix_diagnostics_are_surfaced() {
+  ScriptedStream s;
+  addNoFixRules(s);
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+
+  const tracker::Step r = runStep(s, cfg, st);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)r);
+  TEST_ASSERT_FALSE(st.desynced);
+  TEST_ASSERT_TRUE(st.gnssPolls >= 1u);
+  TEST_ASSERT_TRUE(st.gnssNoFix >= 1u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssTimeouts);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssResyncs);
+  TEST_ASSERT_TRUE(st.gnssLastOutcome == "no-fix");
+  // A well-formed "no fix" answer is NOT an error/overflow/busy condition.
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssErrors);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssOverflows);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssBusy);
+}
+
+static void test_gnss_malformed_diagnostics_are_coordinate_free() {
+  ScriptedStream s;
+  // Same structure as the passing "no fix" case (engine ON + a well-formed
+  // AT+CGNSSINFO), but AT+CGPSINFO carries an OUT-OF-RANGE latitude (95 deg)
+  // -> Malformed. Its diagnostic stage line must stay coordinate-free.
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO",
+            "+CGPSINFO: 9555.2626,N,02919.8673,E,010124,120000.0,64.3,0.0,0.0\r\nOK\r\n");
+  s.addRule("AT+CGNSSINFO", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  g_stages.clear();
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  const tracker::Step r =
+      tracker::step(client, mockNow, mockDelay, cfg, st, collectStage, &g_stages);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)r);
+  TEST_ASSERT_FALSE(st.desynced);
+  TEST_ASSERT_TRUE(st.gnssPolls >= 1u);
+  TEST_ASSERT_TRUE(st.gnssMalformed >= 1u);
+  TEST_ASSERT_TRUE(st.gnssLastOutcome == "malformed");
+  // The malformed diagnostic must NOT leak the coordinate digits.
+  bool sawMalformed = false;
+  for (size_t i = 0; i < g_stages.size(); ++i) {
+    const std::string& t = g_stages[i];
+    if (t.find("malformed") != std::string::npos) {
+      sawMalformed = true;
+      TEST_ASSERT_TRUE(t.find("9555") == std::string::npos);
+      TEST_ASSERT_TRUE(t.find("2919") == std::string::npos);
+    }
+  }
+  TEST_ASSERT_TRUE(sawMalformed);
+}
+
+static void test_gnss_periodic_status_is_emitted_and_coordinate_free() {
+  ScriptedStream s;
+  addNoFixRules(s);
+  g_stages.clear();
+  gnsstime::Plan p;
+  p.maxWaitMs = 400;
+  p.pollIntervalMs = 40;
+  p.commandTimeoutMs = 40;
+  p.powerTimeoutMs = 40;
+  p.readyWaitMs = 20;
+  p.probeTimeoutMs = 40;
+  p.retries = 0;
+  p.statusIntervalMs = 100;  // emit the short status ~every 100 ms
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  gnsstime::Result out;
+  gnsstime::run(client, mockNow, mockDelay, p, out, collectStage, &g_stages);
+
+  TEST_ASSERT_TRUE(out.wellFormedNoFix >= 1u);
+  TEST_ASSERT_TRUE(out.statusReports >= 1u);
+  bool sawWait = false;
+  for (size_t i = 0; i < g_stages.size(); ++i) {
+    const std::string& t = g_stages[i];
+    if (t.find("AT+CGPSINFO wait:") != std::string::npos) {
+      sawWait = true;
+      TEST_ASSERT_TRUE(t.find("CGPSINFO:") == std::string::npos);  // no raw line
+      TEST_ASSERT_TRUE(t.find("no-fix") != std::string::npos);     // short outcome
+    }
+  }
+  TEST_ASSERT_TRUE(sawWait);
+}
+
+// ---------------------------------------------------------------------------
+// GNSS readiness diagnostics + the proven "not ready -> ERROR storm" defect.
+// ---------------------------------------------------------------------------
+static void test_gnss_readiness_diagnostics_are_surfaced() {
+  ScriptedStream s;
+  addSuccessRules(s);  // engine ON, readiness probes answered, then a fix
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+
+  const tracker::Step r = runStep(s, cfg, st);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
+  TEST_ASSERT_EQUAL_INT(1, st.gnssInitialPowerState);  // initially ON
+  TEST_ASSERT_FALSE(st.gnssPowerOnSent);               // no redundant power-on
+  TEST_ASSERT_TRUE(st.gnssProbeAnswered);
+  TEST_ASSERT_FALSE(st.gnssErrorStorm);
+  TEST_ASSERT_TRUE(st.gnssReadiness.rfind("ready (", 0) == 0);
+}
+
+static void test_gnss_not_ready_skips_the_long_poll() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");  // engine OFF
+  s.addRule("AT+CGNSSPWR=1", "OK\r\n");                // accepted, NO READY URC
+  s.addRule("AT+CGPSINFO", "+CME ERROR: 3\r\n");       // readiness probe REJECTED
+  s.addRule("AT+CGNSSINFO", "+CME ERROR: 3\r\n");      // readiness probe REJECTED
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  tracker::Config cfg = testCfg();  // gnssAllowRecovery == false
+  tracker::Status st;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotReady, (int)r);
+  TEST_ASSERT_FALSE(st.desynced);          // a terminal ERROR is NOT a desync
+  TEST_ASSERT_FALSE(st.contextVerified);   // no position path was entered
+  TEST_ASSERT_TRUE(st.gnssReadiness.find("NOT ready") != std::string::npos);
+  TEST_ASSERT_EQUAL_INT(0, st.gnssInitialPowerState);
+  TEST_ASSERT_TRUE(st.gnssPowerOnSent);    // the initial OFF -> ON was sent
+  // The bounded poll was SKIPPED entirely: no 10-minute ERROR storm.
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssPolls);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssErrors);
+  TEST_ASSERT_FALSE(st.gnssErrorStorm);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+}
+
+static void test_gnss_ready_then_error_storm_stops_early() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");  // engine ON
+  s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n", 0, std::string(),
+            false, /*once=*/true);                       // readiness probe answers
+  s.addRule("AT+CGNSSINFO", "OK\r\n");
+  s.addRule("AT+CGPSINFO", "+CME ERROR: 3\r\n");         // EVERY poll is a terminal ERROR
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  tracker::Config cfg = testCfg();
+  cfg.gnssMaxWaitMs = 600000;  // a LONG budget: the storm must stop it early anyway
+  tracker::Status st;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotReady, (int)r);
+  TEST_ASSERT_FALSE(st.desynced);
+  TEST_ASSERT_TRUE(st.gnssReadiness.rfind("ready (", 0) == 0);
+  TEST_ASSERT_TRUE(st.gnssErrorStorm);
+  TEST_ASSERT_TRUE(st.gnssErrors >= 5u);
+  // Stopped after a handful of polls, NOT after the whole (<=10 min) budget.
+  TEST_ASSERT_TRUE(st.gnssPolls >= 5u && st.gnssPolls <= 8u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.gnssTimeouts);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// The controlled startup recovery: ONCE per boot, OFF verified before ON again.
+// ---------------------------------------------------------------------------
+static void test_tracker_first_readiness_failure_uses_one_recovery() {
+  ScriptedStream s;
+  addRecoverySuccessRules(s);
+  tracker::Config cfg = testCfg();
+  cfg.gnssAllowRecovery = true;  // enable the ONE startup recovery
+  tracker::Status st;
+
+  const tracker::Step r = runStep(s, cfg, st);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
+  TEST_ASSERT_TRUE(st.haveReference);
+  TEST_ASSERT_TRUE(st.gnssRecoveryUsed);
+  TEST_ASSERT_FALSE(st.gnssRecoveryAvailable);  // the budget is spent
+  // Exactly ONE controlled power-cycle: OFF once, ON again once.
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(s.tx(), "AT+CGNSSPWR=0"));
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(s.tx(), "AT+CGNSSPWR=1"));
+  TEST_ASSERT_EQUAL_INT(1, st.gnssInitialPowerState);  // initially ON
+  TEST_ASSERT_EQUAL_INT(0, st.gnssProbeCgps);          // both probes were rejected
+  TEST_ASSERT_EQUAL_INT(0, st.gnssProbeCgnss);
+  TEST_ASSERT_TRUE(st.gnssReadiness.rfind("ready (", 0) == 0);
+}
+
+static void test_tracker_recovery_is_used_at_most_once_per_boot() {
+  tracker::Config cfg = testCfg();
+  cfg.gnssAllowRecovery = true;
+  tracker::Status st;  // ONE Status for the whole "boot"
+
+  // Cycle 1: one recovery -> fix -> sent; the budget is spent.
+  ScriptedStream s1;
+  addRecoverySuccessRules(s1);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_TRUE(st.gnssRecoveryUsed);
+  TEST_ASSERT_FALSE(st.gnssRecoveryAvailable);
+
+  // Make cycle 2 due.
+  g_now += 61000u;
+
+  // Cycle 2: the same failing engine, but the budget is SPENT -> NO power-cycle.
+  ScriptedStream s2;
+  s2.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s2.addRule("AT+CGPSINFO", "+CME ERROR: 3\r\n");
+  s2.addRule("AT+CGNSSINFO", "+CME ERROR: 3\r\n");
+  s2.addRule("ATE0", "OK\r\n");
+  s2.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  const tracker::Step r2 = runStep(s2, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotReady, (int)r2);
+  // NO power command may be sent once the single recovery is spent.
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s2.tx(), "AT+CGNSSPWR=0"));
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s2.tx(), "AT+CGNSSPWR=1"));
+  TEST_ASSERT_TRUE(st.gnssReadiness.find("NOT ready") != std::string::npos);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -506,6 +778,15 @@ int main(int, char**) {
   RUN_TEST(test_tracker_gnss_budget_expiry_is_a_controlled_retry);
   RUN_TEST(test_tracker_resync_after_poll_timeout_keeps_tracking);
   RUN_TEST(test_tracker_resync_failure_stops_desynced_without_sending);
+  RUN_TEST(test_gnss_never_starts_a_poll_with_a_truncated_timeout);
+  RUN_TEST(test_gnss_no_fix_diagnostics_are_surfaced);
+  RUN_TEST(test_gnss_malformed_diagnostics_are_coordinate_free);
+  RUN_TEST(test_gnss_periodic_status_is_emitted_and_coordinate_free);
+  RUN_TEST(test_gnss_readiness_diagnostics_are_surfaced);
+  RUN_TEST(test_gnss_not_ready_skips_the_long_poll);
+  RUN_TEST(test_gnss_ready_then_error_storm_stops_early);
+  RUN_TEST(test_tracker_first_readiness_failure_uses_one_recovery);
+  RUN_TEST(test_tracker_recovery_is_used_at_most_once_per_boot);
 
   return UNITY_END();
 }

@@ -89,6 +89,42 @@ parsers::GnssProbeOutcome probeOutcome(bool ok, at::Status st, bool wellFormed) 
   return parsers::GnssProbeOutcome::Inconclusive;
 }
 
+// Safe, raw-free ranks for the two readiness probes (never the raw answer).
+int probeOutcomeRank(parsers::GnssProbeOutcome o) {
+  switch (o) {
+    case parsers::GnssProbeOutcome::Answered:
+      return 1;
+    case parsers::GnssProbeOutcome::Rejected:
+      return 0;
+    default:
+      return 2;  // Inconclusive
+  }
+}
+
+const char* probeRankText(int p) {
+  switch (p) {
+    case 1:
+      return "answered";
+    case 0:
+      return "rejected";
+    case 2:
+      return "inconclusive";
+    default:
+      return "none";
+  }
+}
+
+const char* powerRankText(int s) {
+  switch (s) {
+    case 1:
+      return "ON";
+    case 0:
+      return "OFF";
+    default:
+      return "unknown";
+  }
+}
+
 bool handshake(AtClient& at, const Plan& plan, StageFn onStage, void* ctx,
                bool& desynced, std::string& reason) {
   reportStage(onStage, ctx, "AT handshake");
@@ -191,6 +227,11 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
     return false;
   };
 
+  // Readiness diagnostic: capture the FIRST power-state reading and whether the
+  // power-on command was actually transmitted, so a "not ready" outcome can be
+  // explained WITHOUT logging any raw answer.
+  bool capturedInitialPower = false;
+
   // --- 1) Bounded AT handshake ---------------------------------------------
   {
     bool hsDesync = false;
@@ -254,6 +295,14 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         if (at.desynchronized()) {
           break;  // outer loop attempts a bounded resync; do not feed a lost-sync result
         }
+        if (!capturedInitialPower &&
+            flow.action() == parsers::GnssReadyAction::QueryPowerState) {
+          capturedInitialPower = true;
+          out.initialPowerState = (state == parsers::GnssPowerState::On)
+                                      ? 1
+                                      : (state == parsers::GnssPowerState::Off ? 0
+                                                                               : -1);
+        }
         flow.feedPowerState(state);
         break;
       }
@@ -265,6 +314,14 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
             at.send("AT+CGNSSPWR=1", resp, plan.powerTimeoutMs, plan.retries);
         if (at.desynchronized()) {
           break;  // bounded resync; do not feed a lost-sync result
+        }
+        out.powerOnSent = true;
+        {
+          const parsers::GnssCmdOutcome oc = commandOutcome(ok, at.lastStatus());
+          out.powerOnOutcome = (oc == parsers::GnssCmdOutcome::Accepted)
+                                   ? 1
+                                   : (oc == parsers::GnssCmdOutcome::Rejected ? 0
+                                                                             : 2);
         }
         if (ok && resp.find("+CGNSSPWR: READY!") != std::string::npos) {
           readyInAnswer = true;
@@ -288,6 +345,9 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
             std::string line;
             seen = at.waitForLine(wait, "+CGNSSPWR: READY!", line);
           }
+        }
+        if (seen) {
+          out.readyUrcSeen = true;
         }
         flow.feedReadyWait(seen);
         break;
@@ -314,11 +374,22 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         if (at.desynchronized()) {
           break;  // outer loop attempts a bounded resync, then re-runs the probe
         }
-        flow.feedProbe(probeOutcome(ok1, s1, wf1), probeOutcome(ok2, s2, wf2));
+        const parsers::GnssProbeOutcome oc1 = probeOutcome(ok1, s1, wf1);
+        const parsers::GnssProbeOutcome oc2 = probeOutcome(ok2, s2, wf2);
+        if (oc1 == parsers::GnssProbeOutcome::Answered ||
+            oc2 == parsers::GnssProbeOutcome::Answered) {
+          out.probeAnswered = true;
+        }
+        out.probeCgpsOutcome = probeOutcomeRank(oc1);
+        out.probeCgnssOutcome = probeOutcomeRank(oc2);
+        flow.feedProbe(oc1, oc2);
         break;
       }
 
       case parsers::GnssReadyAction::SendPowerOff: {
+        // The ONE controlled power-cycle is COMMITTED here (counts even if the
+        // channel then desyncs), so it can never run twice in one run().
+        out.recoveryUsed = true;
         std::string resp;
         const bool ok =
             at.send("AT+CGNSSPWR=0", resp, plan.commandTimeoutMs, plan.retries);
@@ -346,27 +417,161 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
     }
   }
 
+  // Readiness SUMMARY (coordinate-free): why the engine was / was not called ready.
+  if (out.engineReady) {
+    out.readinessText = out.readyUrcSeen ? "ready (READY URC)"
+                                         : "ready (well-formed fix probe)";
+  } else {
+    out.readinessText =
+        std::string("NOT ready (initialPower=") +
+        powerRankText(out.initialPowerState) +
+        ", powerOnSent=" + (out.powerOnSent ? "yes" : "no") +
+        ", powerOnAccepted=" + (out.powerOnOutcome == 1 ? "yes" : "no") +
+        ", readyUrc=" + (out.readyUrcSeen ? "yes" : "no") +
+        ", cgps=" + probeRankText(out.probeCgpsOutcome) +
+        ", cgnss=" + probeRankText(out.probeCgnssOutcome) +
+        ", recoveryUsed=" + (out.recoveryUsed ? "yes" : "no") + ")";
+  }
+
+  // GATE (proven flow defect): without a VERIFIED readiness the modem rejects the
+  // position queries with a terminal ERROR on every attempt. Do NOT hammer the
+  // same command for the whole (<=10 min) budget; report honestly and let the
+  // caller re-prepare the engine with a bounded backoff. A terminal ERROR is NOT
+  // a lost-sync condition.
+  if (!out.engineReady) {
+    reportStage(onStage, ctx, ("GNSS readiness " + out.readinessText).c_str());
+    out.reason =
+        "GNSS readiness could NOT be verified (" + out.readinessText +
+        "); the bounded AT+CGPSINFO poll is skipped and the engine will be "
+        "prepared again on the next attempt";
+    return;
+  }
+
   // --- 3) Bounded poll of AT+CGPSINFO for a VALID UTC date/time ------------
   reportStage(onStage, ctx, "poll AT+CGPSINFO for UTC time");
   out.polls = 0;
+  uint32_t nextStatusAtMs = plan.statusIntervalMs;
+  uint32_t errStreak = 0;
+
+  // ONE short, coordinate-free status line (never a raw answer or a position).
+  const auto emitWaitStatus = [&](const char* why) {
+    const uint32_t elapsedS = static_cast<uint32_t>(now() - start) / 1000u;
+    std::string line = std::string("AT+CGPSINFO wait: ") + why;
+    line += " elapsed=" + std::to_string(elapsedS) + "s";
+    line += " polls=" + std::to_string(out.polls);
+    line += " nofix=" + std::to_string(out.wellFormedNoFix);
+    line += " malformed=" + std::to_string(out.malformedFixes);
+    line += " missing=" + std::to_string(out.missingLines);
+    line += " timeout=" + std::to_string(out.pollTimeouts);
+    line += " error=" + std::to_string(out.pollErrors);
+    line += " overflow=" + std::to_string(out.pollOverflows);
+    line += " busy=" + std::to_string(out.pollBusy);
+    line += " invalidUtc=" + std::to_string(out.invalidUtcFixes);
+    line += " resyncs=" + std::to_string(out.resyncs);
+    line += " lastPollMs=" + std::to_string(out.lastPollMs);
+    line += " last=" + (out.lastPollOutcome.empty() ? std::string("none")
+                                                   : out.lastPollOutcome);
+    reportStage(onStage, ctx, line.c_str());
+    ++out.statusReports;
+  };
+
   while (!expired()) {
+    // FIX (proven defect): NEVER start a poll with a TRUNCATED timeout. The
+    // remaining budget must fit a FULL-length command timeout; otherwise the poll
+    // would run with a near-zero timeout, which cannot succeed and would latch a
+    // SPURIOUS desync (needlessly consuming the bounded resync budget). A
+    // genuine full-timeout failure still latches exactly as before; only the
+    // pathological truncated poll is removed. End the search cleanly instead.
+    if (remaining() < plan.commandTimeoutMs) {
+      break;
+    }
+
     std::string resp;
     ++out.polls;
-    // Clip the per-poll timeout to the remaining budget so the search cannot run
-    // meaningfully past the hard cap.
-    const uint32_t left = remaining();
-    const uint32_t pollTimeout =
-        plan.commandTimeoutMs < left ? plan.commandTimeoutMs : left;
-    const bool ok = at.send("AT+CGPSINFO", resp, pollTimeout, 0);
-    if (ok) {
+    const uint32_t pollStart = now();
+    const bool ok = at.send("AT+CGPSINFO", resp, plan.commandTimeoutMs, 0);
+    out.lastPollMs = static_cast<uint32_t>(now() - pollStart);
+
+    if (!ok) {
+      // Categorise the failure from the client's STATUS: NO raw answer is kept.
+      switch (at.lastStatus()) {
+        case at::Status::ModemError:
+          ++out.pollErrors;
+          out.lastPollOutcome = "ERROR";
+          break;
+        case at::Status::LineOverflow:
+        case at::Status::ResponseOverflow:
+          ++out.pollOverflows;
+          out.lastPollOutcome = "overflow";
+          break;
+        case at::Status::BusyLine:
+          ++out.pollBusy;
+          out.lastPollOutcome = "busy-line";
+          break;
+        case at::Status::Timeout:
+        case at::Status::Desynchronized:
+          ++out.pollTimeouts;
+          out.lastPollOutcome = "timeout";
+          break;
+        default:
+          ++out.pollErrors;
+          out.lastPollOutcome = "error";
+          break;
+      }
+      // Bound a terminal-ERROR STORM: when the engine is not ready the modem
+      // rejects AT+CGPSINFO every time. Stop early instead of hammering the same
+      // command for the whole budget. A terminal ERROR alone is NEVER a desync.
+      if (at.lastStatus() == at::Status::ModemError) {
+        ++errStreak;
+        if (errStreak > out.maxErrorStreak) {
+          out.maxErrorStreak = errStreak;
+        }
+        if (errStreak >= plan.maxConsecutivePollErrors) {
+          out.errorStorm = true;
+          reportStage(onStage, ctx,
+                      "AT+CGPSINFO: repeated terminal ERROR -- bounded poll stops early");
+          out.reason =
+              "AT+CGPSINFO returned a terminal ERROR " +
+              std::to_string(errStreak) +
+              " times in a row; the bounded poll stopped early (the GNSS engine "
+              "does not accept the query)";
+          return;
+        }
+      } else {
+        errStreak = 0;
+      }
+      // Make every abnormal poll visible at once (bounded, coordinate-free).
+      reportStage(onStage, ctx,
+                  ("AT+CGPSINFO poll " + out.lastPollOutcome + " after " +
+                   std::to_string(out.lastPollMs) + " ms")
+                      .c_str());
+
+      if (at.desynchronized()) {
+        // A single slow/delayed poll answer is a COMMON, transient condition
+        // while the module is busy with the GNSS engine. Do NOT turn it into a
+        // permanent stop: attempt a BOUNDED, safe resync and, if the link is
+        // re-verified, keep searching (the GNSS engine is left ON).
+        if (recover()) {
+          continue;
+        }
+        out.desynced = true;
+        out.reason =
+            "channel could not be re-verified after an AT+CGPSINFO poll timeout "
+            "(bounded resync failed)";
+        return;
+      }
+    } else {
+      errStreak = 0;  // a well-formed answer resets the ERROR streak
       parsers::GnssFix fix;
-      if (parsers::parseCgpsInfo(resp, fix) == parsers::GnssResult::Ok) {
+      const parsers::GnssResult parsed = parsers::parseCgpsInfo(resp, fix);
+      if (parsed == parsers::GnssResult::Ok) {
         uint32_t epoch = 0;
         if (gnssUtcToEpoch(fix.utcDate, fix.utcTime, epoch)) {
           out.timeFound = true;
           out.utcDate = fix.utcDate;  // date only by default: no coordinate copy
           out.utcTime = fix.utcTime;
           out.epochUtc = epoch;
+          out.lastPollOutcome = "fix";
           if (plan.captureFix) {
             // OPT-IN: copy the validated fix (and its optional measurements) out
             // ONLY when the caller explicitly asked for it. Never logged here.
@@ -382,20 +587,32 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
           }
           break;
         }
+        // A valid COORDINATE fix whose UTC could not be validated.
+        ++out.invalidUtcFixes;
+        out.lastPollOutcome = "valid-fix-invalid-utc";
+        reportStage(onStage, ctx,
+                    "AT+CGPSINFO: valid fix but INVALID UTC date/time");
+      } else if (parsed == parsers::GnssResult::NoFix) {
+        ++out.wellFormedNoFix;
+        out.lastPollOutcome = "no-fix";
+      } else if (parsed == parsers::GnssResult::Malformed) {
+        ++out.malformedFixes;
+        out.lastPollOutcome = "malformed";
+        // parsers::parseCgpsInfo's reason is GUARANTEED coordinate-free.
+        reportStage(onStage, ctx,
+                    ("AT+CGPSINFO malformed: " + fix.reason).c_str());
+      } else {
+        ++out.missingLines;
+        out.lastPollOutcome = "no-CGPSINFO-line";
+        reportStage(onStage, ctx, "AT+CGPSINFO answer carried no +CGPSINFO line");
       }
-    } else if (at.desynchronized()) {
-      // A single slow/delayed poll answer is a COMMON, transient condition while
-      // the module is busy with the GNSS engine. Do NOT turn it into a permanent
-      // stop: attempt a BOUNDED, safe resync and, if the link is re-verified,
-      // keep searching (the GNSS engine is left ON).
-      if (recover()) {
-        continue;
-      }
-      out.desynced = true;
-      out.reason =
-          "channel could not be re-verified after an AT+CGPSINFO poll timeout "
-          "(bounded resync failed)";
-      return;
+    }
+
+    // Periodic short status while we keep waiting (~30 s by default).
+    const uint32_t elapsed = static_cast<uint32_t>(now() - start);
+    if (elapsed >= nextStatusAtMs) {
+      emitWaitStatus("still waiting");
+      nextStatusAtMs = elapsed + plan.statusIntervalMs;
     }
 
     const uint32_t after = remaining();
@@ -412,11 +629,11 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
   } else if (out.engineReady) {
     out.reason =
         "the GNSS engine is ready but no VALID UTC date/time arrived within the "
-        "bounded window (<= 120 s)";
+        "bounded window";
   } else {
     out.reason =
         "GNSS readiness not confirmed and no valid UTC date/time within the "
-        "bounded window (<= 120 s)";
+        "bounded window";
   }
 }
 

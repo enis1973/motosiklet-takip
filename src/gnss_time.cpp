@@ -612,6 +612,32 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
                           qi.dopParsed ? qi.pdop : -1.0,
                           qi.dopParsed ? qi.hdop : -1.0, qreason.c_str());
             reportStage(onStage, ctx, ql);
+            // Bounded, coordinate-free DIAGNOSTIC (first THREE failures only):
+            // reveals the EXACT stage (command result / line / payload SHAPE /
+            // where parsing stopped) WITHOUT any raw line, coordinate or date.
+            if (out.qualityRejected <= 3) {
+              const char* sendTxt =
+                  qok ? "OK" : at::statusText(at.lastStatus());
+              char d[240];
+              if (qi.diag == "no-quartet") {
+                // Marker-only candidate + the EXACT coordinate rule that failed
+                // (digit counts only; never a value / raw line).
+                std::snprintf(
+                    d, sizeof(d),
+                    "quality diag: qsend=%s line=%s fields=%d q=%d cand=%d "
+                    "coord=%s",
+                    sendTxt, qi.present ? "yes" : "no", qi.fieldCount,
+                    qi.quartetIndex, qi.candidateIndex,
+                    qi.coordDiag.empty() ? "n/a" : qi.coordDiag.c_str());
+              } else {
+                std::snprintf(
+                    d, sizeof(d),
+                    "quality diag: qsend=%s line=%s fields=%d q=%d diag=%s",
+                    sendTxt, qi.present ? "yes" : "no", qi.fieldCount,
+                    qi.quartetIndex, qi.diag.empty() ? "ok" : qi.diag.c_str());
+              }
+              reportStage(onStage, ctx, d);
+            }
             // Keep searching for a QUALITY fix (no anchor/position change here).
           } else {
             ++out.qualityAcceptedCount;

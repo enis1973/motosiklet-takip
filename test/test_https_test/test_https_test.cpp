@@ -241,6 +241,13 @@ const char* kCgpsFixed2024() {
   return "+CGPSINFO: 4100.0000,N,02900.0000,E,010124,000000.0,10.0,0.0,0.0\r\nOK\r\n";
 }
 
+// A QUALITY +CGNSSINFO (official STANDARD layout): mode=3, GPS=12, GLO=4,
+// BDO=2 -> 18 visible sats, PDOP=1.5 (<=4.0), HDOP=0.9 (<=2.5) -> passes the
+// quality gate. Coordinates are SYNTHETIC.
+const char* kCgnssQuality2024() {
+  return "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,0.0,1.5,0.9,1.2\r\nOK\r\n";
+}
+
 size_t countOccurrences(const std::string& haystack, const std::string& needle) {
   size_t count = 0;
   size_t pos = 0;
@@ -888,7 +895,7 @@ static void test_gnss_time_from_gps_is_validated_and_used() {
   ScriptedStream s;
   s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
   s.addRule("AT+CGPSINFO", kCgpsFixed2024());
-  s.addRule("AT+CGNSSINFO", "+CGNSSINFO: 1,1,2,\"2024/01/01\",\"00:00:00\"\r\nOK\r\n");
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());  // quality gate query
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 
@@ -905,6 +912,83 @@ static void test_gnss_time_from_gps_is_validated_and_used() {
   TEST_ASSERT_TRUE(out.waitedMs <= 4000u);
   TEST_ASSERT_TRUE(s.tx().find("AT+CGNSSPWR?") != std::string::npos);
   TEST_ASSERT_TRUE(s.tx().find("AT+CGPSINFO") != std::string::npos);
+}
+
+// FULL path (whole AT responses -> quality decision) for the REAL device layout:
+// FOREIGN/Galileo with an EMPTY 2nd count. Coordinates SYNTHETIC.
+static void test_gnss_time_full_path_quality_accepts_empty_count_layout() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO",
+            "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,"
+            "50.6,0.000,268.62,1.5,0.9,1.2\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+  TEST_ASSERT_TRUE(out.timeFound);
+  TEST_ASSERT_EQUAL_UINT32(1u, out.qualityAcceptedCount);
+  TEST_ASSERT_EQUAL_UINT32(0u, out.qualityRejected);
+}
+
+// The SAME full path with an EMPTY PDOP/HDOP: the layout is STILL recognised but
+// the gate REJECTS it -- a genuine low-quality outcome, NOT a parse failure.
+static void test_gnss_time_full_path_quality_rejects_empty_dop() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO",
+            "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,"
+            "50.6,0.000,268.62,1.5,,1.2\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+  TEST_ASSERT_FALSE(out.timeFound);
+  TEST_ASSERT_EQUAL_UINT32(0u, out.qualityAcceptedCount);
+  TEST_ASSERT_TRUE(out.qualityRejected >= 1u);
+}
+
+// FULL path with the REAL device's DECIMAL-DEGREE CGNSSINFO + a good DOP: the
+// coordinates are recognised and the quality is ACCEPTED. SYNTHETIC.
+static void test_gnss_time_full_path_accepts_decimal_degree_fix() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO",
+            "+CGNSSINFO: 3,14,,05,10,41.0082736,N,29.0123456,E,010124,000000.0,"
+            "50.6,0.000,268.62,1.5,0.9,1.2\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+  TEST_ASSERT_TRUE(out.timeFound);
+  TEST_ASSERT_EQUAL_UINT32(1u, out.qualityAcceptedCount);
+  TEST_ASSERT_EQUAL_UINT32(0u, out.qualityRejected);
+}
+
+// The SAME decimal-degree path with the ON-DEVICE DOP (PDOP 5.61 / HDOP 3.53):
+// the coordinates are STILL recognised, but the gate REJECTS the fix -- a genuine
+// low-quality outcome, NOT a parse failure.
+static void test_gnss_time_full_path_decimal_degree_high_dop_rejected() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO",
+            "+CGNSSINFO: 3,14,,05,10,41.0082736,N,29.0123456,E,010124,000000.0,"
+            "50.6,0.000,268.62,5.61,3.53,4.3\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);
+  TEST_ASSERT_FALSE(out.timeFound);
+  TEST_ASSERT_EQUAL_UINT32(0u, out.qualityAcceptedCount);
+  TEST_ASSERT_TRUE(out.qualityRejected >= 1u);
 }
 
 static void test_gnss_time_no_fix_reports_reason_and_finishes() {
@@ -1199,7 +1283,7 @@ static void test_gnss_time_captures_fix_only_when_opted_in() {
     ScriptedStream s;
     s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
     s.addRule("AT+CGPSINFO", kCgpsFixed2024());
-    s.addRule("AT+CGNSSINFO", "+CGNSSINFO: 1,1,2,\"2024/01/01\",\"00:00:00\"\r\nOK\r\n");
+    s.addRule("AT+CGNSSINFO", kCgnssQuality2024());  // quality gate query
     s.addRule("ATE0", "OK\r\n");
     s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
     gnsstime::Result out;
@@ -1212,7 +1296,7 @@ static void test_gnss_time_captures_fix_only_when_opted_in() {
     ScriptedStream s;
     s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
     s.addRule("AT+CGPSINFO", kCgpsFixed2024());
-    s.addRule("AT+CGNSSINFO", "+CGNSSINFO: 1,1,2,\"2024/01/01\",\"00:00:00\"\r\nOK\r\n");
+    s.addRule("AT+CGNSSINFO", kCgnssQuality2024());  // quality gate query
     s.addRule("ATE0", "OK\r\n");
     s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
     gnsstime::Plan p = testGnssPlan();
@@ -1239,6 +1323,7 @@ static void test_gnss_time_resyncs_after_one_poll_timeout_and_continues() {
   s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
   s.addRule("AT+CGPSINFO", "", 0, std::string(), false, /*once=*/true);
   s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());  // quality gate query
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 
@@ -1320,6 +1405,10 @@ int main(int, char**) {
   RUN_TEST(test_gnss_utc_to_epoch);
   RUN_TEST(test_read_modem_clock_and_cclk_to_epoch);
   RUN_TEST(test_gnss_time_from_gps_is_validated_and_used);
+  RUN_TEST(test_gnss_time_full_path_quality_accepts_empty_count_layout);
+  RUN_TEST(test_gnss_time_full_path_quality_rejects_empty_dop);
+  RUN_TEST(test_gnss_time_full_path_accepts_decimal_degree_fix);
+  RUN_TEST(test_gnss_time_full_path_decimal_degree_high_dop_rejected);
   RUN_TEST(test_gnss_time_no_fix_reports_reason_and_finishes);
   RUN_TEST(test_provision_skips_download_when_ca_already_present);
   RUN_TEST(test_provision_context_2_uses_x1_ca_and_leaves_context_1_alone);

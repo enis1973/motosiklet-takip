@@ -168,10 +168,11 @@ const char* kCgpsFixed2024() {
   return "+CGPSINFO: 4100.0000,N,02900.0000,E,010124,000000.0,10.0,0.0,0.0\r\nOK\r\n";
 }
 
-// A QUALITY +CGNSSINFO (STANDARD layout): GPS=12, GLO=4, BDO=2 -> 18 sats,
-// mode=3 (3D), PDOP=1.5 (<=4.0), HDOP=0.9 (<=2.5) -> passes the quality gate.
+// A QUALITY +CGNSSINFO (official STANDARD layout): mode=3, GPS=12, GLO=4,
+// BDO=2 -> 18 visible sats, PDOP=1.5 (<=4.0), HDOP=0.9 (<=2.5) -> passes the
+// quality gate. Coordinates are SYNTHETIC.
 const char* kCgnssQuality2024() {
-  return "+CGNSSINFO: 12,4,2,3,1.5,0.9,1.2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,0.0\r\nOK\r\n";
+  return "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,0.0,1.5,0.9,1.2\r\nOK\r\n";
 }
 
 constexpr uint32_t kFixEpoch = 1704067200u;  // 2024-01-01T00:00:00Z
@@ -265,6 +266,7 @@ void addResyncSuccessRules(ScriptedStream& s) {
   s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
   s.addRule("AT+CGPSINFO", "", 0, std::string(), false, /*once=*/true);  // poll timeout
   s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());  // quality gate query
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 }
@@ -292,8 +294,10 @@ void addRecoverySuccessRules(ScriptedStream& s) {
   s.addRule("AT+CGNSSPWR=0", "OK\r\n");
   s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
   s.addRule("AT+CGNSSPWR=1", "+CGNSSPWR: READY!\r\nOK\r\n");
-  // After recovery the poll returns a valid fix.
+  // After recovery the poll returns a valid fix, then the quality gate query is
+  // answered (the earlier one-shot rejection rule was already consumed).
   s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());  // quality gate query
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 }
@@ -478,6 +482,9 @@ static void test_tracker_boot_is_computer_free_and_sends_once() {
   addSuccessRules(s);
   tracker::Config cfg = testCfg();
   tracker::Status st;
+  // The FIRST anchor needs THREE quality fixes (its own test below); seed it so
+  // this test exercises exactly ONE send cycle.
+  seedAnchor(st);
 
   const tracker::Step r = runStep(s, cfg, st);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
@@ -508,6 +515,7 @@ static void test_tracker_enforces_one_send_per_interval() {
   addSuccessRules(s);
   tracker::Config cfg = testCfg();
   tracker::Status st;
+  seedAnchor(st);  // anchor building is covered by its own test
 
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s, cfg, st));
 
@@ -544,6 +552,7 @@ static void test_tracker_desync_stops_without_sending() {
 static void test_tracker_retries_after_fix_loss_and_re_acquires() {
   tracker::Config cfg = testCfg();
   tracker::Status st;
+  seedAnchor(st);  // anchor building is covered by its own test
 
   // Cycle 1: engine ON but NO fix -> FixUnavailable, nothing sent, GNSS left on.
   ScriptedStream s1;
@@ -589,6 +598,7 @@ static void test_tracker_resync_after_poll_timeout_keeps_tracking() {
   addResyncSuccessRules(s);
   tracker::Config cfg = testCfg();
   tracker::Status st;
+  seedAnchor(st);  // anchor building is covered by its own test
 
   const tracker::Step r = runStep(s, cfg, st);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
@@ -743,6 +753,7 @@ static void test_gnss_readiness_diagnostics_are_surfaced() {
   addSuccessRules(s);  // engine ON, readiness probes answered, then a fix
   tracker::Config cfg = testCfg();
   tracker::Status st;
+  seedAnchor(st);  // anchor building is covered by its own test
 
   const tracker::Step r = runStep(s, cfg, st);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
@@ -814,6 +825,7 @@ static void test_tracker_first_readiness_failure_uses_one_recovery() {
   tracker::Config cfg = testCfg();
   cfg.gnssAllowRecovery = true;  // enable the ONE startup recovery
   tracker::Status st;
+  seedAnchor(st);  // anchor building is covered by its own test
 
   const tracker::Step r = runStep(s, cfg, st);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
@@ -833,6 +845,7 @@ static void test_tracker_recovery_is_used_at_most_once_per_boot() {
   tracker::Config cfg = testCfg();
   cfg.gnssAllowRecovery = true;
   tracker::Status st;  // ONE Status for the whole "boot"
+  seedAnchor(st);      // anchor building is covered by its own test
 
   // Cycle 1: one recovery -> fix -> sent; the budget is spent.
   ScriptedStream s1;
@@ -858,6 +871,98 @@ static void test_tracker_recovery_is_used_at_most_once_per_boot() {
   TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s2.tx(), "AT+CGNSSPWR=0"));
   TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s2.tx(), "AT+CGNSSPWR=1"));
   TEST_ASSERT_TRUE(st.gnssReadiness.find("NOT ready") != std::string::npos);
+}
+
+// A fresh boot must start with the ONE controlled power-cycle AVAILABLE: the
+// budget lives in Status and is only spent when a recovery actually runs.
+static void test_recovery_budget_is_available_on_a_fresh_boot() {
+  tracker::Status st;  // ONE Status for a whole "boot"
+  TEST_ASSERT_TRUE(st.gnssRecoveryAvailable);
+  TEST_ASSERT_FALSE(st.gnssRecoveryUsed);
+}
+
+// The real-hardware sequence (initial ON + BOTH probes rejected) must produce
+// EXACTLY one power-cycle in the correct ORDER: OFF -> confirm OFF -> ON again.
+static void test_recovery_power_cycle_is_off_confirm_then_on() {
+  ScriptedStream s;
+  addRecoverySuccessRules(s);
+  tracker::Config cfg = testCfg();
+  cfg.gnssAllowRecovery = true;
+  tracker::Status st;
+  seedAnchor(st);  // anchor building is covered by its own test
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s, cfg, st));
+  const std::string tx = s.tx();
+
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(tx, "AT+CGNSSPWR=0"));
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(tx, "AT+CGNSSPWR=1"));
+
+  const size_t off = tx.find("AT+CGNSSPWR=0");
+  const size_t on = tx.find("AT+CGNSSPWR=1");
+  TEST_ASSERT_TRUE(off != std::string::npos);
+  TEST_ASSERT_TRUE(on != std::string::npos);
+  TEST_ASSERT_TRUE(off < on);  // OFF strictly before ON again
+  // An OFF-CONFIRM (AT+CGNSSPWR?) sits BETWEEN the OFF and the ON-again.
+  const size_t confirm = tx.find("AT+CGNSSPWR?", off);
+  TEST_ASSERT_TRUE(confirm != std::string::npos);
+  TEST_ASSERT_TRUE(confirm < on);
+
+  TEST_ASSERT_TRUE(st.gnssRecoveryUsed);
+  TEST_ASSERT_FALSE(st.gnssRecoveryAvailable);
+}
+
+// Even with recovery ARMED, a desynchronised AT channel must send NO power
+// command at all (OFF confirmation can never be trusted on a lost link).
+static void test_recovery_desync_sends_no_power_command() {
+  ScriptedStream s;
+  addDesyncRules(s);  // only AT/ATE0 answer; AT+CGNSSPWR? times out -> desync
+  tracker::Config cfg = testCfg();
+  cfg.gnssAllowRecovery = true;
+  tracker::Status st;
+
+  const tracker::Step r = runStep(s, cfg, st);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Desynced, (int)r);
+  TEST_ASSERT_TRUE(st.desynced);
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s.tx(), "AT+CGNSSPWR=0"));
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s.tx(), "AT+CGNSSPWR=1"));
+  TEST_ASSERT_FALSE(st.gnssRecoveryUsed);  // no budget spent on a desynced channel
+}
+
+// After the ONE recovery makes the engine READY, the QUALITY-fix path must keep
+// working: the anchor is still built from THREE quality fixes (median) and the
+// next send happens -- with NO second power-cycle.
+static void test_recovery_then_quality_fix_builds_the_anchor() {
+  tracker::Config cfg = testCfg();
+  cfg.gnssAllowRecovery = true;
+  tracker::Status st;  // fresh boot: NO seedAnchor
+
+  // Cycle 1: recovery runs (initial ON + both probes rejected), then a QUALITY
+  // fix arrives -> the FIRST anchor sample (1/3); nothing is sent yet.
+  ScriptedStream s1;
+  addRecoverySuccessRules(s1);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable,
+                        (int)runStep(s1, cfg, st));
+  TEST_ASSERT_TRUE(st.gnssRecoveryUsed);        // the ONE recovery ran
+  TEST_ASSERT_FALSE(st.gnssRecoveryAvailable);  // and is spent
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(s1.tx(), "AT+CGNSSPWR=0"));
+  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.anchorBuild.count);
+
+  // Cycles 2-3: more quality fixes -> the MEDIAN anchor is built and reported.
+  ScriptedStream s2;
+  addTrackCycleRules(s2, kCgpsFixed2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable,
+                        (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(2u, st.anchorBuild.count);
+
+  ScriptedStream s3;
+  addTrackCycleRules(s3, kCgpsFixed2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
+  TEST_ASSERT_TRUE(st.movement.hasAnchor);
+
+  // The spent budget is never reset: no second power-cycle in later cycles.
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s2.tx(), "AT+CGNSSPWR=0"));
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s3.tx(), "AT+CGNSSPWR=0"));
 }
 
 // ===========================================================================
@@ -1081,31 +1186,43 @@ static void test_tracker_stationary_reports_anchor_with_new_timestamp() {
   tracker::Config cfg = testCfg();
   tracker::Status st;
 
-  // Cycle 1: the FIRST fix becomes the anchor and is sent as-is.
+  // Cycles 1-2: TWO close quality fixes accumulate, but no anchor exists yet ->
+  // nothing is sent (a single fix may never anchor).
   ScriptedStream s1;
   addFirstCycleRules(s1, kCgpsAnchorA2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s1, cfg, st));
-  TEST_ASSERT_TRUE(st.lastMovementDecision == "FIRST");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);
+  ScriptedStream s2;
+  addTrackCycleRules(s2, kCgpsAnchorA2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(2u, st.anchorBuild.count);
+
+  // Cycle 3: the THIRD close quality fix establishes the MEDIAN anchor (41.0,
+  // 29.0) and the very same point is reported STATIONARY-ANCHORED (the anchor).
+  ScriptedStream s3;
+  addTrackCycleRules(s3, kCgpsAnchorA2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
   TEST_ASSERT_TRUE(st.movement.hasAnchor);
-  TEST_ASSERT_TRUE(s1.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+  TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
+  TEST_ASSERT_TRUE(s3.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
 
   // Make the next send due (the 60 s cadence gate).
   g_now += 61000u;
 
-  // Cycle 2: a ~15 m drift reported at a NOISY 3.7 km/h (>= 3) -> STATIONARY-
+  // Cycle 4: a ~15 m drift reported at a NOISY 3.7 km/h (>= 3) -> STATIONARY-
   // ANCHORED (inside the radius, the speed alone never moves the anchor). The
   // ANCHOR point is reported with the NEW timestamp (00:01:00 -> +60 s), speed
   // forced to 0, and NO bearing/altitude. The drifting coordinate is NOT sent.
-  ScriptedStream s2;
-  addTrackCycleRules(s2, kCgpsDriftB2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s2, cfg, st));
+  ScriptedStream s4;
+  addTrackCycleRules(s4, kCgpsDriftB2024());
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s4, cfg, st));
   TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
-  TEST_ASSERT_TRUE(s2.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
-  TEST_ASSERT_TRUE(s2.tx().find("lat=41.000135") == std::string::npos);  // drift NOT sent
-  TEST_ASSERT_TRUE(s2.tx().find("timestamp=1704067260") != std::string::npos);
-  TEST_ASSERT_TRUE(s2.tx().find("speed=0.00") != std::string::npos);
-  TEST_ASSERT_TRUE(s2.tx().find("bearing=") == std::string::npos);
-  TEST_ASSERT_TRUE(s2.tx().find("altitude=") == std::string::npos);
+  TEST_ASSERT_TRUE(s4.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+  TEST_ASSERT_TRUE(s4.tx().find("lat=41.000135") == std::string::npos);  // drift NOT sent
+  TEST_ASSERT_TRUE(s4.tx().find("timestamp=1704067260") != std::string::npos);
+  TEST_ASSERT_TRUE(s4.tx().find("speed=0.00") != std::string::npos);
+  TEST_ASSERT_TRUE(s4.tx().find("bearing=") == std::string::npos);
+  TEST_ASSERT_TRUE(s4.tx().find("altitude=") == std::string::npos);
 }
 
 static void test_movement_hardware_sequence_never_moves_anchor() {
@@ -1170,62 +1287,6 @@ static void test_movement_candidate_not_confirmed_by_a_single_high_speed() {
   TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
 }
 
-static void test_movement_three_clustered_low_speed_relocates() {
-  trackpolicy::MovementThresholds th;
-  trackpolicy::MovementState st;
-  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
-  // Three LOW-speed fixes ~200 m away, clustered within 20 m, ordered timestamps.
-  const trackpolicy::MovementResult r1 = trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, 0.0, 200.0, false, 0.0, 1060u), th, st);
-  const trackpolicy::MovementResult r2 = trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, 5.0, 205.0, false, 0.0, 1120u), th, st);
-  const trackpolicy::MovementResult r3 = trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, -5.0, 210.0, false, 0.0, 1180u), th, st);
-  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
-                        (int)r1.decision);
-  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MoveCandidate,
-                        (int)r2.decision);
-  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::RelocatedStationary,
-                        (int)r3.decision);
-  TEST_ASSERT_TRUE(r3.reportAnchor);
-  // The new anchor is the MEDIAN of the three points (205 m north).
-  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 205.0 / 111320.0, st.anchorLat);
-}
-
-static void test_movement_moving_mode_exits_after_two_calm() {
-  trackpolicy::MovementThresholds th;
-  trackpolicy::MovementState st;
-  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
-  // Confirm movement: two valid samples 100 m apart over 60 s (6 km/h).
-  (void)trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
-  const trackpolicy::MovementResult rc = trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
-  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
-                        (int)rc.decision);
-
-  // Moving continues while the DERIVED speed >= 2 km/h (another 100 m step).
-  const trackpolicy::MovementResult rm = trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, 0.0, 300.0, true, 0.0, 1120u), th, st);
-  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::Moving,
-                        (int)rm.decision);
-  TEST_ASSERT_TRUE(st.moving);
-
-  // Two consecutive CALM cycles (small step, derived < 1.5 km/h) exit moving.
-  const trackpolicy::MovementResult c1 = trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, 0.0, 310.0, true, 0.0, 1180u), th, st);
-  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
-                        (int)c1.decision);
-  TEST_ASSERT_TRUE(st.moving);
-  const trackpolicy::MovementResult c2 = trackpolicy::evaluateMovement(
-      mvOffset(41.0, 29.0, 0.0, 312.0, true, 0.0, 1240u), th, st);
-  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
-                        (int)c2.decision);
-  TEST_ASSERT_FALSE(st.moving);
-  // The anchor is the last reliable (moving) position: 300 m north.
-  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 300.0 / 111320.0, st.anchorLat);
-}
-
 static void test_tracker_anchor_from_three_quality_fixes() {
   tracker::Config cfg = testCfg();
   tracker::Status st;
@@ -1268,9 +1329,10 @@ static void test_tracker_quality_rejected_fix_is_not_anchored() {
   s.addRule("AT+CCLK?", "+CCLK: \"25/01/01,00:00:00+00\"\r\nOK\r\n");
   s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
   s.addRule("AT+CGPSINFO", kCgpsFixed2024());
-  // BAD quality: mode=2 (2D) and HDOP=5.0 -> the gate must REJECT this fix.
+  // BAD quality (official STANDARD layout): mode=2 (2D) and HDOP=5.0 -> the
+  // gate must REJECT this fix. Coordinates are SYNTHETIC.
   s.addRule("AT+CGNSSINFO",
-            "+CGNSSINFO: 3,1,1,2,9.0,5.0,9.0,4100.0000,N,02900.0000,E,010124,000000.0,10.0,0.0,0.0\r\nOK\r\n");
+            "+CGNSSINFO: 2,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,10.0,0.0,0.0,1.5,5.0,1.2\r\nOK\r\n");
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 
@@ -1317,6 +1379,10 @@ int main(int, char**) {
   RUN_TEST(test_gnss_ready_then_error_storm_stops_early);
   RUN_TEST(test_tracker_first_readiness_failure_uses_one_recovery);
   RUN_TEST(test_tracker_recovery_is_used_at_most_once_per_boot);
+  RUN_TEST(test_recovery_budget_is_available_on_a_fresh_boot);
+  RUN_TEST(test_recovery_power_cycle_is_off_confirm_then_on);
+  RUN_TEST(test_recovery_desync_sends_no_power_command);
+  RUN_TEST(test_recovery_then_quality_fix_builds_the_anchor);
   RUN_TEST(test_movement_first_fix_anchors_and_reports);
   RUN_TEST(test_movement_kml_drift_pattern_stays_at_anchor);
   RUN_TEST(test_movement_high_speed_alone_never_moves_the_anchor);

@@ -160,6 +160,15 @@ struct MovementState {
   uint8_t calmCount = 0;  // consecutive calm cycles while moving
 };
 
+// A single quality fix fed to the movement policy and the anchor builder.
+struct MovementFix {
+  double lat = 0.0;
+  double lon = 0.0;
+  bool speedValid = false;
+  double speedKmh = 0.0;
+  uint32_t epoch = 0;     // GNSS UTC epoch (0 = no valid time)
+};
+
 // Anchor builder: the FIRST anchor must NOT come from a single fix. It is the
 // MEDIAN (lat/lon) of THREE quality fixes whose greatest horizontal spread is
 // <= maxSpreadM. When the spread is too large the window RESETS and new quality
@@ -176,14 +185,6 @@ struct AnchorBuilder {
 // Feed ONE quality fix. Returns true once an anchor exists (out coords filled).
 bool buildAnchor(const MovementFix& fix, double maxSpreadM, AnchorBuilder& b,
                  double& outAnchorLat, double& outAnchorLon);
-
-struct MovementFix {
-  double lat = 0.0;
-  double lon = 0.0;
-  bool speedValid = false;
-  double speedKmh = 0.0;
-  uint32_t epoch = 0;     // GNSS UTC epoch (0 = no valid time)
-};
 
 struct MovementResult {
   MovementDecision decision = MovementDecision::StationaryAnchored;

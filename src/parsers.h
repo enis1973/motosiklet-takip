@@ -208,12 +208,14 @@ const char* gnssResultText(GnssResult result);
 //
 // AT+CGNSSINFO (official A76XX AT Command Manual V1.09, §24.2.12) reports the
 // fix MODE, the per-constellation satellite counts, the coordinate quartet, the
-// UTC date/time, the speed/course AND the DOP figures (PDOP/HDOP/VDOP). Its
-// field ORDER differs between firmware builds, so this parser does NOT hard-code
-// one layout: it locates the coordinate quartet and then recognises the two
-// documented DOP placements:
-//   * standard : <GPS-SVs>,<GLO-SVs>,<BDO-SVs>,<mode>,<PDOP>,<HDOP>,<VDOP>,<quartet>,<date>,<time>,<alt>,<speed>,<course>
-//   * variant  : <mode>,<GPS-SVs>,<GLO-SVs>,<BDO-SVs>,<quartet>,<date>,<time>,<alt>,<speed>,<course>,<PDOP>,<HDOP>,<VDOP>
+// UTC date/time, the speed/course AND the DOP figures (PDOP/HDOP/VDOP). Three
+// official field orders exist and differ ONLY in how many constellation counts
+// LEAD the coordinate quartet. The parser validates the <lat>,<N/S>,<long>,
+// <E/W> quartet (checking BOTH the N/S and the E/W marker) and then selects the
+// layout by that quartet's index (never by the raw field count):
+//   * domestic        : <mode>,<GPS-SVs>,<BDO-SVs>,<quartet>,<date>,<time>,<alt>,<speed>,<course>,<PDOP>,<HDOP>,<VDOP>,<valid-SVs>
+//   * standard        : <mode>,<GPS-SVs>,<GLO-SVs>,<BDO-SVs>,<quartet>,<date>,<time>,<alt>,<speed>,<course>,<PDOP>,<HDOP>,<VDOP>
+//   * foreign/Galileo : <mode>,<GPS-SVs>,<BDO-SVs>,<GLO-SVs>,<GALILEO-SVs>,<quartet>,<date>,<time>,<alt>,<speed>,<course>,<PDOP>,<HDOP>,<VDOP>
 // Quality fields are reported ONLY when the layout was recognised. The raw
 // answer is never logged and NO coordinate is retained (only fix/quality).
 // ---------------------------------------------------------------------------
@@ -224,10 +226,19 @@ struct CgnssInfo {
   bool fix = false;       // a valid, range-checked position quartet was found
   std::string reason;     // populated when `fix` is false
 
+  // Coordinate-free DIAGNOSTICS. These describe ONLY the SHAPE of the answer
+  // (field count / quartet position / where parsing stopped) -- never a raw line,
+  // coordinate, date/time, URL or secret. `diag` is empty on success.
+  int fieldCount = 0;     // comma-separated payload field count
+  int quartetIndex = -1;  // index of the validated <lat>,<N/S>,<lon>,<E/W>
+  std::string diag;       // short reason where parsing stopped (empty = ok)
+  int candidateIndex = -1;  // marker-only candidate quartet start (-1 = none)
+  std::string coordDiag;    // EXACT coordinate rule that failed (no values)
+
   // Position QUALITY (parsed only when the firmware-specific layout is known).
   bool qualityParsed = false;  // fix mode + satellite counts were recognised
   int fixMode = -1;            // 0/1 no fix, 2 = 2D, 3 = 3D (documented)
-  int satsUsed = -1;           // total of the leading constellation SV counts
+  int satsUsed = -1;           // reported SV total (empty counts ignored)
   bool dopParsed = false;      // PDOP/HDOP/VDOP were recognised
   double pdop = 0.0;
   double hdop = 0.0;

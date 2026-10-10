@@ -244,6 +244,144 @@ bool tryQuartetAt(const std::vector<std::string>& f,
   return true;
 }
 
+// Decimal-DEGREES coordinate, used ONLY by AT+CGNSSINFO: some builds report the
+// latitude/longitude as a plain decimal degree (for example "41.1234567")
+// instead of ddmm.mmmmm. Bounded and strict: 1..3 whole digits, an explicit '.',
+// 1..9 fraction digits; a SIGN is NOT accepted (the N/S and E/W markers carry
+// the direction). Empty / non-digit / over-long / NaN / Inf / out-of-range is
+// rejected. This does NOT change parseDdmm or AT+CGPSINFO.
+bool parseDecimalDegrees(const std::string& s, int maxDegrees, double& out) {
+  if (s.empty()) {
+    return false;
+  }
+  const size_t dot = s.find('.');
+  if (dot == std::string::npos) {
+    return false;  // decimal degrees require an explicit '.'
+  }
+  const std::string intPart = s.substr(0, dot);
+  const std::string fracPart = s.substr(dot + 1);
+  if (intPart.empty() || intPart.size() > 3) {
+    return false;
+  }
+  if (fracPart.empty() || fracPart.size() > 9) {
+    return false;
+  }
+  if (!allDigits(intPart) || !allDigits(fracPart)) {
+    return false;  // rejects a sign, a second '.', letters, spaces, NaN/Inf
+  }
+  int whole = 0;
+  if (!toIntBounded(intPart, 3, whole)) {
+    return false;
+  }
+  double value = static_cast<double>(whole);
+  double scale = 1.0;
+  for (size_t i = 0; i < fracPart.size(); ++i) {
+    scale /= 10.0;
+    value += static_cast<double>(fracPart[i] - '0') * scale;
+  }
+  if (!std::isfinite(value) || value < 0.0 ||
+      value > static_cast<double>(maxDegrees)) {
+    return false;
+  }
+  out = value;
+  return true;
+}
+
+// Try a DECIMAL-DEGREES quartet at fields[i]. Both coordinates MUST parse as
+// decimal degrees (the same form); a mixed ddmm/decimal pair is rejected.
+bool tryQuartetAtDecimal(const std::vector<std::string>& f,
+                         size_t i,
+                         double& lat,
+                         char& ns,
+                         double& lon,
+                         char& ew) {
+  if (i + 3 >= f.size()) {
+    return false;
+  }
+  const std::string& nsField = f[i + 1];
+  const std::string& ewField = f[i + 3];
+  if (nsField.size() != 1 || (nsField[0] != 'N' && nsField[0] != 'S')) {
+    return false;
+  }
+  if (ewField.size() != 1 || (ewField[0] != 'E' && ewField[0] != 'W')) {
+    return false;
+  }
+  double latDegrees = 0.0;
+  double lonDegrees = 0.0;
+  if (!parseDecimalDegrees(f[i], 90, latDegrees)) {
+    return false;
+  }
+  if (!parseDecimalDegrees(f[i + 2], 180, lonDegrees)) {
+    return false;
+  }
+  const double la = (nsField[0] == 'S') ? -latDegrees : latDegrees;
+  const double lo = (ewField[0] == 'W') ? -lonDegrees : lonDegrees;
+  if (!std::isfinite(la) || !std::isfinite(lo)) {
+    return false;
+  }
+  lat = la;
+  lon = lo;
+  ns = nsField[0];
+  ew = ewField[0];
+  return true;
+}
+
+// Diagnostic-only classifier: WHY a coordinate field would be rejected. It
+// mirrors parseDdmm's rules EXACTLY, but exposes NO value -- it only COUNTS the
+// digits before/after the dot. Returns one of:
+//   missing-coordinate / invalid-character / whole-digit-count /
+//   fraction-digit-count / minutes-range / degrees-range / ok
+std::string ddmmDiag(const std::string& field, size_t wholeDigits,
+                     int maxDegrees) {
+  if (field.empty()) {
+    return "missing-coordinate";
+  }
+  size_t dots = 0;
+  bool onlyDigitsAndDot = true;
+  for (size_t i = 0; i < field.size(); ++i) {
+    const char c = field[i];
+    if (c == '.') {
+      ++dots;
+    } else if (c < '0' || c > '9') {
+      onlyDigitsAndDot = false;
+    }
+  }
+  if (!onlyDigitsAndDot || dots > 1) {
+    return "invalid-character";
+  }
+  const size_t dot = field.find('.');
+  if (dot == std::string::npos) {
+    return "whole-digit-count";  // no decimal point -> cannot be ddmm.mmmm
+  }
+  const size_t before = dot;
+  const size_t after = field.size() - dot - 1;
+  if (before != wholeDigits) {
+    return "whole-digit-count";
+  }
+  if (after == 0 || after > kMaxCoordinateFractionDigits) {
+    return "fraction-digit-count";
+  }
+  int packed = 0;
+  for (size_t i = 0; i < before; ++i) {
+    packed = packed * 10 + (field[i] - '0');
+  }
+  const int degrees = packed / 100;
+  const int minutesWhole = packed % 100;
+  double minutes = static_cast<double>(minutesWhole);
+  double scale = 1.0;
+  for (size_t i = dot + 1; i < field.size(); ++i) {
+    scale /= 10.0;
+    minutes += static_cast<double>(field[i] - '0') * scale;
+  }
+  if (minutes >= 60.0) {
+    return "minutes-range";
+  }
+  if (degrees > maxDegrees || (degrees == maxDegrees && minutes > 0.0)) {
+    return "degrees-range";
+  }
+  return "ok";
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -724,6 +862,7 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
   std::string line;
   if (!findLine(response, "+CGNSSINFO:", line)) {
     out.reason = "no \"+CGNSSINFO:\" line in the response";
+    out.diag = "no-cgnssinfo-line";
     return out;
   }
   out.present = true;
@@ -746,10 +885,13 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
     }
   }
 
+  out.fieldCount = static_cast<int>(fields.size());
+
   // Documented no-fix answer: every field empty.
   if (!anyFieldPresent) {
     out.allEmpty = true;
     out.reason = "all fields empty -> no fix yet";
+    out.diag = "all-fields-empty";
     return out;
   }
 
@@ -762,7 +904,11 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
   char ew = 0;
   size_t q = fields.size();
   for (size_t i = 0; i + 3 < fields.size(); ++i) {
-    if (tryQuartetAt(fields, i, lat, ns, lon, ew)) {
+    // ddmm.mmmmm FIRST (the documented form). A build that reports DECIMAL
+    // DEGREES is tried SECOND -- and a pair is accepted ONLY when BOTH
+    // coordinates parse in the SAME form (a mixed pair is never guessed).
+    if (tryQuartetAt(fields, i, lat, ns, lon, ew) ||
+        tryQuartetAtDecimal(fields, i, lat, ns, lon, ew)) {
       q = i;
       break;
     }
@@ -770,11 +916,53 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
   if (q == fields.size()) {
     out.reason =
         "non-empty payload without a valid <lat>,<N/S>,<long>,<E/W> quartet";
+    out.diag = "no-quartet";
+    // Marker-ONLY candidate: locate <lat>,<N/S>,<long>,<E/W> by the SIGNS
+    // BEFORE validating any coordinate number, then report the EXACT rule that
+    // failed -- COUNTING digits only, never exposing a value.
+    int cand = -1;
+    for (size_t i = 0; i + 3 < fields.size(); ++i) {
+      const std::string& a = fields[i + 1];
+      const std::string& b = fields[i + 3];
+      if (a.size() == 1 && (a[0] == 'N' || a[0] == 'S') && b.size() == 1 &&
+          (b[0] == 'E' || b[0] == 'W')) {
+        cand = static_cast<int>(i);
+        break;
+      }
+    }
+    out.candidateIndex = cand;
+    if (cand < 0) {
+      out.coordDiag = "invalid-marker";
+    } else {
+      const std::string& latF = fields[static_cast<size_t>(cand)];
+      const std::string& lonF = fields[static_cast<size_t>(cand) + 2];
+      std::string r = ddmmDiag(latF, kLatitudeWholeDigits, 90);
+      const std::string* badField = &latF;
+      const char* which = "lat";
+      if (r == "ok") {
+        r = ddmmDiag(lonF, kLongitudeWholeDigits, 180);
+        badField = &lonF;
+        which = "lon";
+      }
+      if (r == "ok") {
+        out.coordDiag = "ok";
+      } else {
+        const std::string& f = *badField;
+        const size_t dot = f.find('.');
+        const size_t before = (dot == std::string::npos) ? f.size() : dot;
+        const size_t after =
+            (dot == std::string::npos) ? 0 : (f.size() - dot - 1);
+        out.coordDiag = r + "(field=" + which + ",before=" +
+                        std::to_string(before) + ",after=" +
+                        std::to_string(after) + ")";
+      }
+    }
     return out;
   }
   out.fix = true;
+  out.quartetIndex = static_cast<int>(q);
 
-  // --- Quality extraction for the two documented layouts -------------------
+  // --- Quality extraction for the three documented A76XX layouts -----------
   const auto asInt = [](const std::string& s, int& v) -> bool {
     if (s.empty() || s.size() > 3) {
       return false;
@@ -796,43 +984,137 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
     }
     return v > 0.0 && v <= 50.0;
   };
+  // A constellation SV count may be reported as an EMPTY field by some builds
+  // (that constellation has no/unknown satellites in view). An empty count is
+  // therefore "NOT REPORTED": it contributes NOTHING to the visible total but
+  // must NOT discard an otherwise valid layout. A NON-empty count must still be
+  // a valid, bounded, non-negative integer -- a decimal point, a sign, a
+  // >3-digit run or letters are rejected. `reported` is true only when a value
+  // was actually present (so the caller can tell "not reported" from "zero").
+  const auto asCount = [&asInt](const std::string& s, int& v,
+                                bool& reported) -> bool {
+    if (s.empty()) {
+      reported = false;
+      v = 0;
+      return true;
+    }
+    reported = true;
+    return asInt(s, v);
+  };
 
-  // STANDARD: <GPS>,<GLO>,<BDO>,<mode>,<PDOP>,<HDOP>,<VDOP>,<quartet>,...
-  if (q >= 7) {
+  // The layout is chosen by the QUARTET INDEX `q` -- the position of the already
+  // VALIDATED <lat>,<N/S>,<long>,<E/W> quartet (both the N/S and the E/W marker
+  // were checked by tryQuartetAt) -- and NEVER by the raw field count. The three
+  // official A76XX layouts differ ONLY in how many constellation counts LEAD the
+  // quartet:
+  //   q == 3 : <mode>,<GPS>,<BDO>, <quartet>, <date>,<UTC>,<alt>,<speed>,
+  //            <course>,<PDOP>,<HDOP>,<VDOP>,<valid-SVs>              (domestic)
+  //   q == 4 : <mode>,<GPS>,<GLO>,<BDO>, <quartet>, ... ,<PDOP>,<HDOP>,
+  //            <VDOP>                                                 (standard)
+  //   q == 5 : <mode>,<GPS>,<BDO>,<GLO>,<GAL>, <quartet>, ... ,<PDOP>,
+  //            <HDOP>,<VDOP>                                     (foreign/Galileo)
+  // In every layout the DOP trio trails exactly FIVE fields after the quartet
+  // (date, UTC-time, alt, speed, course), so PDOP/HDOP/VDOP sit at q+9/q+10/
+  // q+11. A payload whose validated quartet does not sit at 3, 4 or 5 is NOT one
+  // of the documented layouts: quality fields stay unrecognised (and a payload
+  // for one layout can never satisfy another, because `q` is unique per layout).
+  int mode = -1;
+  const bool modeOk = asInt(fields[0], mode) && mode >= 0 && mode <= 3;
+  const bool layoutOk = (q == 3 || q == 4 || q == 5) && fields.size() > q + 10;
+  if (modeOk && layoutOk) {
+    // Leading constellation counts. An EMPTY count is "not reported" and
+    // contributes nothing; a NON-empty count must be a valid, bounded,
+    // non-negative integer (otherwise the layout is rejected). The sum below is
+    // the REPORTED / VISIBLE satellite total of the non-empty counts ONLY -- it
+    // is NOT a "used" count, and an empty field is NOT asserted to be exactly
+    // zero. If EVERY count is empty, nothing is reported and the quality is NOT
+    // accepted.
+    int gps = 0, glo = 0, bdo = 0, gal = 0;
+    bool rep1 = false, rep2 = false, rep3 = false, rep4 = false;
+    bool ok1 = false, ok2 = false, ok3 = false, ok4 = false;
+    int satsVisible = -1;
+    if (q == 3) {  // domestic: GPS, BEIDOU
+      ok1 = asCount(fields[1], gps, rep1);
+      ok2 = asCount(fields[2], bdo, rep2);
+      satsVisible = gps + bdo;
+    } else if (q == 4) {  // standard: GPS, GLONASS, BEIDOU
+      ok1 = asCount(fields[1], gps, rep1);
+      ok2 = asCount(fields[2], glo, rep2);
+      ok3 = asCount(fields[3], bdo, rep3);
+      satsVisible = gps + glo + bdo;
+    } else {  // q == 5, foreign/Galileo: GPS, BEIDOU, GLONASS, GALILEO
+      ok1 = asCount(fields[1], gps, rep1);
+      ok2 = asCount(fields[2], bdo, rep2);
+      ok3 = asCount(fields[3], glo, rep3);
+      ok4 = asCount(fields[4], gal, rep4);
+      satsVisible = gps + bdo + glo + gal;
+    }
+    bool countsOk = false;
+    if (q == 3) {
+      countsOk = ok1 && ok2;
+    } else if (q == 4) {
+      countsOk = ok1 && ok2 && ok3;
+    } else {
+      countsOk = ok1 && ok2 && ok3 && ok4;
+    }
+    // All counts empty -> nothing was reported -> do NOT accept the quality.
+    const bool anyCount = rep1 || rep2 || rep3 || rep4;
+    if (!anyCount) {
+      countsOk = false;
+    }
+
+    // PDOP and HDOP are MANDATORY and must be positive bounded numbers; VDOP is
+    // OPTIONAL and its absence/emptiness must NOT reject an otherwise usable
+    // layout. `asDop` -> parseBoundedDouble rejects NaN/Inf, exponents and
+    // malformed/over-long fields, so only a genuine positive DOP survives.
     double pd = 0.0, hd = 0.0, vd = 0.0;
-    int g = 0, gl = 0, bd = 0, mode = -1;
-    if (asDop(fields[q - 3], pd) && asDop(fields[q - 2], hd) &&
-        asDop(fields[q - 1], vd) && asInt(fields[q - 7], g) &&
-        asInt(fields[q - 6], gl) && asInt(fields[q - 5], bd) &&
-        asInt(fields[q - 4], mode) && mode >= 0 && mode <= 3) {
+    const bool dopOk = asDop(fields[q + 9], pd) && asDop(fields[q + 10], hd);
+    if (countsOk && dopOk) {
+      // Domestic layout: the trailing <valid-SVs> is the number actually USED.
+      // Trust it ONLY when it is a sane positive integer; otherwise fall back to
+      // the visible GPS + BEIDOU total.
+      int satsUsed = satsVisible;
+      if (q == 3 && fields.size() > q + 12) {
+        int valid = 0;
+        if (asInt(fields[q + 12], valid) && valid > 0) {
+          satsUsed = valid;
+        }
+      }
       out.qualityParsed = true;
       out.dopParsed = true;
       out.fixMode = mode;
-      out.satsUsed = g + gl + bd;
+      out.satsUsed = satsUsed;
       out.pdop = pd;
       out.hdop = hd;
-      out.vdop = vd;
+      out.vdop =
+          (fields.size() > q + 11 && asDop(fields[q + 11], vd)) ? vd : 0.0;
       return out;
     }
-  }
-  // VARIANT: <mode>,<GPS>,<GLO>,<BDO>,<quartet>,...,<PDOP>,<HDOP>,<VDOP>
-  if (q >= 4 && fields.size() >= 3) {
-    int mode = -1, g = 0, gl = 0, bd = 0;
-    double pd = 0.0, hd = 0.0, vd = 0.0;
-    if (asInt(fields[q - 4], mode) && mode >= 0 && mode <= 3 &&
-        asInt(fields[q - 3], g) && asInt(fields[q - 2], gl) &&
-        asInt(fields[q - 1], bd) && asDop(fields[fields.size() - 3], pd) &&
-        asDop(fields[fields.size() - 2], hd) &&
-        asDop(fields[fields.size() - 1], vd)) {
-      out.qualityParsed = true;
-      out.dopParsed = true;
-      out.fixMode = mode;
-      out.satsUsed = g + gl + bd;
-      out.pdop = pd;
-      out.hdop = hd;
-      out.vdop = vd;
-      return out;
+    // Coordinate-free DIAGNOSTIC: which field rejected the layout (INDEX only).
+    if (!countsOk) {
+      if (!anyCount) {
+        out.diag = "counts-all-empty";
+      } else {
+        int bad = -1;
+        if (!ok1) {
+          bad = 1;
+        } else if (!ok2) {
+          bad = 2;
+        } else if (q >= 4 && !ok3) {
+          bad = 3;
+        } else if (q >= 5 && !ok4) {
+          bad = 4;
+        }
+        out.diag = "count-rejected(idx=" + std::to_string(bad) + ")";
+      }
+    } else {
+      out.diag = "dop-rejected(idx=" + std::to_string(q + 9) + "," +
+                 std::to_string(q + 10) + ")";
     }
+  } else if (!modeOk) {
+    out.diag = "mode-invalid";
+  } else {
+    out.diag = "layout-unsupported(q=" + std::to_string(q) + ")";
   }
   return out;
 }

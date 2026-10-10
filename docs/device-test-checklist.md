@@ -99,6 +99,40 @@
       were observed).
 - [ ] **Still not done:** the **power-off/restart** test and the **office** test.
 
+## GNSS quality parsing fix + stationary verification (2026-10-10, COM5)
+
+> **Status: PERFORMED ON HARDWARE (2026-10-10, COM5).** No coordinates, KML or
+> raw device answer are recorded here.
+
+- [x] **CGNSSINFO parsing:** the Foreign/Galileo layout (mode + four
+      constellation counts) with an **empty count field** is recognised (an
+      empty count is "not reported" and never breaks the visible total); the
+      device reports the CGNSSINFO coordinates as **decimal degrees**, now
+      handled by a bounded decimal-degree parser (lat ≤90, lon ≤180, 1..9
+      fraction digits, N/S + E/W markers; both coordinates must share ONE form).
+- [x] **CGPSINFO parsing is preserved** (`parseDdmm`/CGPSINFO path unchanged);
+      the `(0,0)` send guard is preserved; quality thresholds / TLS / movement
+      filter unchanged.
+- [x] **Checks:** `pio test -e native` → **289/289 PASSED**; the
+      `esp32-s3-a7670e-4g-track` build → **SUCCESS**.
+- [x] **COM5 upload (once):** esptool reported `Hash of data verified.` for **all
+      four** written regions.
+- [x] **Device:** the quality fields are now **recognised**; fix mode **3 (3D)**,
+      reported satellites **32–35**, PDOP **5.8–6.4**, HDOP **3.5–4.1**; low-DOP
+      samples were **rejected** with the real reason (**"HDOP too high"**) and a
+      better fix was accepted.
+- [x] **A median anchor was built from three quality fixes** and one position
+      send was attempted.
+- [x] **User confirmed** the Traccar data timestamp **advances**.
+- [x] **Inspected KML:** the 10 records share the SAME coordinates; the distance
+      between records is **0 m**. This is the **stationary test succeeding**, and
+      does NOT mean the absolute position error is zero or that the movement test
+      is complete.
+- [ ] **Not done:** the **five-sample weighted average** is not implemented; the
+      **HTTP status codes** and the **exact send interval** were not measured in
+      this observation; the **movement test** and the **hostname negative test**
+      have not been run.
+
 The firmware under test prints a single, bounded diagnostic run after every
 boot. Every exchange is bounded in **time** and in **bytes**, so it never loops
 forever and never waits indefinitely. The whole GNSS section has a worst case

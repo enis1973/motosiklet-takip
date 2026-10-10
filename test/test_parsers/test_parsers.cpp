@@ -604,6 +604,352 @@ static void test_cgnssinfo_reason_never_contains_the_coordinate() {
   TEST_ASSERT_TRUE(info.reason.find("9555") == std::string::npos);
 }
 
+// The STANDARD A76XX layout:
+//   <mode>,<GPS>,<GLO>,<BDO>,<quartet>,<date>,<UTC>,<alt>,<speed>,<course>,
+//   <PDOP>,<HDOP>,<VDOP>. All coordinates here are SYNTHETIC.
+static void test_cgnssinfo_standard_layout_quality_is_parsed() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_TRUE(info.fix);
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_TRUE(info.dopParsed);
+  TEST_ASSERT_EQUAL_INT(3, info.fixMode);    // 3D, read from the FIRST field
+  TEST_ASSERT_EQUAL_INT(18, info.satsUsed);  // GPS 12 + GLO 4 + BDO 2
+  TEST_ASSERT_TRUE(nearlyEqual(info.pdop, 1.5, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(info.hdop, 0.9, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(info.vdop, 1.2, 1e-9));
+}
+
+// The FOREIGN / Galileo A76XX layout:
+//   <mode>,<GPS>,<BDO>,<GLO>,<GAL>,<quartet>,...,<PDOP>,<HDOP>,<VDOP>.
+// The GALILEO count MUST be added to the visible total (30, not 18).
+static void test_cgnssinfo_foreign_galileo_layout_quality_is_parsed() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,6,4,8,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_TRUE(info.fix);
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_TRUE(info.dopParsed);
+  TEST_ASSERT_EQUAL_INT(3, info.fixMode);
+  TEST_ASSERT_EQUAL_INT(30, info.satsUsed);  // GPS 12 + BDO 6 + GLO 4 + GAL 8
+  TEST_ASSERT_TRUE(nearlyEqual(info.pdop, 1.5, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(info.hdop, 0.9, 1e-9));
+}
+
+// The DOMESTIC A76XX layout:
+//   <mode>,<GPS>,<BDO>,<quartet>,...,<PDOP>,<HDOP>,<VDOP>,<valid-SVs>.
+// The trailing <valid-SVs> is used when present and sane; otherwise the visible
+// GPS + BEIDOU total is the safe fallback.
+static void test_cgnssinfo_domestic_layout_uses_valid_svs() {
+  const parsers::CgnssInfo used = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,5,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2,11\r\nOK\r\n");
+  TEST_ASSERT_TRUE(used.fix);
+  TEST_ASSERT_TRUE(used.qualityParsed);
+  TEST_ASSERT_EQUAL_INT(3, used.fixMode);
+  TEST_ASSERT_EQUAL_INT(11, used.satsUsed);  // valid-SVs, NOT 14 + 5
+  TEST_ASSERT_TRUE(nearlyEqual(used.pdop, 1.5, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(used.hdop, 0.9, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(used.vdop, 1.2, 1e-9));
+
+  // valid-SVs == 0 -> fall back to GPS + BEIDOU = 19.
+  const parsers::CgnssInfo fallback = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,5,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2,0\r\nOK\r\n");
+  TEST_ASSERT_TRUE(fallback.qualityParsed);
+  TEST_ASSERT_EQUAL_INT(19, fallback.satsUsed);
+
+  // valid-SVs absent -> fall back to GPS + BEIDOU = 19.
+  const parsers::CgnssInfo absent = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,5,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(absent.qualityParsed);
+  TEST_ASSERT_EQUAL_INT(19, absent.satsUsed);
+}
+
+// The three layouts sit at DISTINCT validated-quartet indices (3 / 4 / 5), so a
+// payload for one layout can never be parsed as another: the visible totals
+// differ, and a malformed leading count is refused outright.
+static void test_cgnssinfo_layouts_are_not_cross_accepted() {
+  const parsers::CgnssInfo standard = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  const parsers::CgnssInfo foreign = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,6,4,8,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT(18, standard.satsUsed);
+  TEST_ASSERT_EQUAL_INT(30, foreign.satsUsed);
+  TEST_ASSERT_TRUE(standard.satsUsed != foreign.satsUsed);
+
+  // A STANDARD-shaped payload whose GLONASS count is malformed (has a decimal
+  // point) is NOT silently accepted: no layout may invent quality fields.
+  const parsers::CgnssInfo malformed = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4.0,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,"
+      "0.0,0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(malformed.fix);  // the coordinate quartet is still valid
+  TEST_ASSERT_FALSE(malformed.qualityParsed);
+}
+
+// The quality gate: 3D + >= 6 satellites + HDOP <= 2.5 + PDOP <= 4.0.
+static void test_cgnssinfo_quality_gate_accepts_and_rejects() {
+  std::string reason;
+  const parsers::CgnssInfo good = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(parsers::cgnssQualityAccepted(good, 3, 6, 2.5, 4.0, reason));
+
+  const parsers::CgnssInfo lowSats = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,2,1,1,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(
+      parsers::cgnssQualityAccepted(lowSats, 3, 6, 2.5, 4.0, reason));
+
+  const parsers::CgnssInfo highHdop = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,5.0,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(
+      parsers::cgnssQualityAccepted(highHdop, 3, 6, 2.5, 4.0, reason));
+
+  const parsers::CgnssInfo highPdop = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,9.0,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(
+      parsers::cgnssQualityAccepted(highPdop, 3, 6, 2.5, 4.0, reason));
+
+  const parsers::CgnssInfo not3d = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 2,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(
+      parsers::cgnssQualityAccepted(not3d, 3, 6, 2.5, 4.0, reason));
+
+  // VDOP missing/empty must NOT reject an otherwise usable layout.
+  const parsers::CgnssInfo noVdop = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,\r\nOK\r\n");
+  TEST_ASSERT_TRUE(noVdop.qualityParsed);
+  TEST_ASSERT_TRUE(parsers::cgnssQualityAccepted(noVdop, 3, 6, 2.5, 4.0, reason));
+}
+
+// THE REAL DEVICE: the FOREIGN/Galileo layout (mode + FOUR counts) but with one
+// count field EMPTY ("not reported"). An empty count must NOT discard the layout;
+// it contributes nothing to the reported (visible) total. Coordinates SYNTHETIC.
+static void test_cgnssinfo_foreign_layout_with_empty_count_is_parsed() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,5.61,3.53,4.3\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_TRUE(info.fix);
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_TRUE(info.dopParsed);
+  TEST_ASSERT_EQUAL_INT(3, info.fixMode);
+  TEST_ASSERT_EQUAL_INT(29, info.satsUsed);  // 14 + (empty, ignored) + 5 + 10
+  TEST_ASSERT_TRUE(nearlyEqual(info.pdop, 5.61, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(info.hdop, 3.53, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(info.vdop, 4.3, 1e-9));
+}
+
+// The SAME empty-count layout: a GOOD DOP is ACCEPTED; the MEASURED on-device DOP
+// (PDOP 5.61 / HDOP 3.53) PARSES but is REJECTED -- a parser SUCCESS that is a
+// genuine low-quality outcome, NOT a parse failure.
+static void test_cgnssinfo_empty_count_gate_accepts_good_and_rejects_bad() {
+  std::string reason;
+  const parsers::CgnssInfo good = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(good.qualityParsed);
+  TEST_ASSERT_EQUAL_INT(29, good.satsUsed);
+  TEST_ASSERT_TRUE(parsers::cgnssQualityAccepted(good, 3, 6, 2.5, 4.0, reason));
+
+  const parsers::CgnssInfo lowQ = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,5.61,3.53,4.3\r\nOK\r\n");
+  TEST_ASSERT_TRUE(lowQ.qualityParsed);  // PARSED ...
+  TEST_ASSERT_FALSE(
+      parsers::cgnssQualityAccepted(lowQ, 3, 6, 2.5, 4.0, reason));  // ... but low
+}
+
+// Empty / broken / overflowing fields must still be REJECTED.
+static void test_cgnssinfo_empty_or_broken_counts_are_rejected() {
+  std::string reason;
+  // ALL counts empty -> nothing reported -> NOT accepted.
+  const parsers::CgnssInfo allEmpty = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,,,,,4100.0000,N,02900.0000,E,010124,000000.0,50.6,0.000,"
+      "268.62,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(allEmpty.fix);
+  TEST_ASSERT_FALSE(allEmpty.qualityParsed);
+  TEST_ASSERT_FALSE(
+      parsers::cgnssQualityAccepted(allEmpty, 3, 6, 2.5, 4.0, reason));
+
+  // A NON-empty but BROKEN count (decimal point) -> rejected.
+  const parsers::CgnssInfo broken = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,4.0,05,10,4100.0000,N,02900.0000,E,010124,000000.0,"
+      "50.6,0.000,268.62,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(broken.qualityParsed);
+
+  // An OVERFLOWING count (>3 digits) -> rejected.
+  const parsers::CgnssInfo over = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,1400,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(over.qualityParsed);
+
+  // An empty PDOP/HDOP (MANDATORY) -> rejected.
+  const parsers::CgnssInfo noDop = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(noDop.qualityParsed);
+}
+
+// The tracker passes the WHOLE AT response (command echo + CRLF). The parser must
+// select the "+CGNSSINFO:" line (the echo "AT+CGNSSINFO" has no colon) and keep
+// EMPTY fields ("not reported" count). Coordinates SYNTHETIC.
+static void test_cgnssinfo_full_at_response_with_echo_is_parsed() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "AT+CGNSSINFO\r\n"
+      "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_TRUE(info.present);
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_EQUAL_INT(29, info.satsUsed);
+  TEST_ASSERT_EQUAL_INT(17, info.fieldCount);
+  TEST_ASSERT_EQUAL_INT(5, info.quartetIndex);
+  TEST_ASSERT_TRUE(info.diag.empty());
+}
+
+// A terminal-ERROR response (no "+CGNSSINFO:" line) is reported ABSENT.
+static void test_cgnssinfo_terminal_error_response_is_absent() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo("ERROR\r\n");
+  TEST_ASSERT_FALSE(info.present);
+  TEST_ASSERT_FALSE(info.qualityParsed);
+  TEST_ASSERT_TRUE(info.diag == "no-cgnssinfo-line");
+}
+
+// The coordinate-free diagnostic NAMES the failing stage (indices only).
+static void test_cgnssinfo_diag_names_the_failing_stage() {
+  // Empty PDOP/HDOP -> dop-rejected (INDICES only, never values).
+  const parsers::CgnssInfo noDop = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,,1.2\r\n");
+  TEST_ASSERT_FALSE(noDop.qualityParsed);
+  TEST_ASSERT_TRUE(noDop.diag.rfind("dop-rejected(", 0) == 0);
+
+  // All counts empty -> counts-all-empty.
+  const parsers::CgnssInfo noCounts = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,,,,,4100.0000,N,02900.0000,E,010124,000000.0,50.6,0.000,"
+      "268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_FALSE(noCounts.qualityParsed);
+  TEST_ASSERT_TRUE(noCounts.diag == "counts-all-empty");
+
+  // A quartet that is not at index 3, 4 or 5 (here q=2) -> unsupported layout.
+  const parsers::CgnssInfo weird = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,4100.0000,N,02900.0000,E,010124,000000.0,50.6,0.000,"
+      "268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_FALSE(weird.qualityParsed);
+  TEST_ASSERT_TRUE(weird.diag.rfind("layout-unsupported(", 0) == 0);
+}
+
+// The marker-ONLY candidate diagnostic separates the EXACT coordinate rule that
+// failed, without exposing any value (digits are only COUNTED). SYNTHETIC.
+static void test_cgnssinfo_quartet_subreason_is_reported() {
+  auto infoOf = [](const char* lat, const char* ns, const char* lon,
+                   const char* ew) {
+    const std::string p = std::string("+CGNSSINFO: 3,14,,05,10,") + lat + "," +
+                          ns + "," + lon + "," + ew +
+                          ",010124,000000.0,50.0,0.0,0.0,1.5,0.9,1.2\r\n";
+    return parsers::parseCgnssInfo(p);
+  };
+
+  const parsers::CgnssInfo miss = infoOf("", "N", "02900.0000", "E");
+  TEST_ASSERT_EQUAL_INT(5, miss.candidateIndex);
+  TEST_ASSERT_TRUE(miss.coordDiag.rfind("missing-coordinate", 0) == 0);
+
+  const parsers::CgnssInfo badch = infoOf("4100.00a0", "N", "02900.0000", "E");
+  TEST_ASSERT_TRUE(badch.coordDiag.rfind("invalid-character", 0) == 0);
+
+  const parsers::CgnssInfo whole = infoOf("410.0000", "N", "02900.0000", "E");
+  TEST_ASSERT_TRUE(whole.coordDiag.rfind("whole-digit-count", 0) == 0);
+
+  const parsers::CgnssInfo frac = infoOf("4100.", "N", "02900.0000", "E");
+  TEST_ASSERT_TRUE(frac.coordDiag.rfind("fraction-digit-count", 0) == 0);
+
+  const parsers::CgnssInfo mins = infoOf("4199.0000", "N", "02900.0000", "E");
+  TEST_ASSERT_TRUE(mins.coordDiag.rfind("minutes-range", 0) == 0);
+
+  const parsers::CgnssInfo degs = infoOf("9500.0000", "N", "02900.0000", "E");
+  TEST_ASSERT_TRUE(degs.coordDiag.rfind("degrees-range", 0) == 0);
+
+  // Longitude rule failure (lat valid, lon whole-digit-count).
+  const parsers::CgnssInfo lon = infoOf("4100.0000", "N", "0290.0000", "E");
+  TEST_ASSERT_TRUE(lon.coordDiag.rfind("whole-digit-count", 0) == 0);
+  TEST_ASSERT_TRUE(lon.coordDiag.find("field=lon") != std::string::npos);
+
+  // No valid N/S + E/W pair at all -> invalid-marker (no candidate).
+  const parsers::CgnssInfo marker = infoOf("4100.0000", "n", "02900.0000", "e");
+  TEST_ASSERT_EQUAL_INT(-1, marker.candidateIndex);
+  TEST_ASSERT_TRUE(marker.coordDiag == "invalid-marker");
+}
+
+// A build that reports DECIMAL DEGREES (2 whole + 7 fraction digits) is accepted
+// when BOTH coordinates use that form. SYNTHETIC.
+static void test_cgnssinfo_decimal_degrees_are_parsed() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,41.0082736,N,29.0123456,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_TRUE(info.fix);
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_EQUAL_INT(3, info.fixMode);
+  TEST_ASSERT_EQUAL_INT(29, info.satsUsed);
+  TEST_ASSERT_TRUE(nearlyEqual(info.pdop, 1.5, 1e-9));
+  TEST_ASSERT_TRUE(nearlyEqual(info.hdop, 0.9, 1e-9));
+}
+
+// Decimal-degree signs (S/W) and the inclusive/exclusive boundary values.
+static void test_cgnssinfo_decimal_degrees_signs_and_bounds() {
+  const parsers::CgnssInfo sw = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,33.0,S,151.0,W,010124,000000.0,50.6,0.000,"
+      "268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_TRUE(sw.qualityParsed);
+  const parsers::CgnssInfo max = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,90.0,N,180.0,E,010124,000000.0,50.6,0.000,"
+      "268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_TRUE(max.qualityParsed);
+  const parsers::CgnssInfo latBad = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,90.5,N,29.0,E,010124,000000.0,50.6,0.000,"
+      "268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_FALSE(latBad.fix);
+  const parsers::CgnssInfo lonBad = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,41.0,N,180.5,E,010124,000000.0,50.6,0.000,"
+      "268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_FALSE(lonBad.fix);
+}
+
+// A MIXED pair (one ddmm, one decimal) is NEVER guessed -> no quartet.
+static void test_cgnssinfo_mixed_coordinate_forms_are_rejected() {
+  const parsers::CgnssInfo latDdmm = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,4100.0000,N,29.0123456,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_FALSE(latDdmm.fix);
+  const parsers::CgnssInfo latDec = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,41.0082736,N,02900.0000,E,010124,000000.0,50.6,"
+      "0.000,268.62,1.5,0.9,1.2\r\n");
+  TEST_ASSERT_FALSE(latDec.fix);
+}
+
+// Broken decimal-degree values are rejected (no dot, sign, letters, >9 frac).
+static void test_cgnssinfo_broken_decimal_degrees_are_rejected() {
+  auto of = [](const char* lat) {
+    return parsers::parseCgnssInfo(
+        std::string("+CGNSSINFO: 3,14,,05,10,") + lat +
+        ",N,29.0,E,010124,000000.0,50.6,0.000,268.62,1.5,0.9,1.2\r\n");
+  };
+  TEST_ASSERT_FALSE(of("41").fix);             // no decimal point
+  TEST_ASSERT_FALSE(of("-41.0").fix);          // sign
+  TEST_ASSERT_FALSE(of("41.00a0").fix);        // letters
+  TEST_ASSERT_FALSE(of("41.1234567890").fix);  // 10 fraction digits
+}
+
 // ===========================================================================
 // NMEA -- GGA / GSV / RMC summary
 // ===========================================================================
@@ -2052,6 +2398,22 @@ int main(int, char**) {
   RUN_TEST(test_gnss_rejection_reason_never_contains_the_coordinate);
   RUN_TEST(test_cgnssinfo_finds_five_and_six_digit_precision_quartet);
   RUN_TEST(test_cgnssinfo_reason_never_contains_the_coordinate);
+  RUN_TEST(test_cgnssinfo_standard_layout_quality_is_parsed);
+  RUN_TEST(test_cgnssinfo_foreign_galileo_layout_quality_is_parsed);
+  RUN_TEST(test_cgnssinfo_domestic_layout_uses_valid_svs);
+  RUN_TEST(test_cgnssinfo_layouts_are_not_cross_accepted);
+  RUN_TEST(test_cgnssinfo_quality_gate_accepts_and_rejects);
+  RUN_TEST(test_cgnssinfo_foreign_layout_with_empty_count_is_parsed);
+  RUN_TEST(test_cgnssinfo_empty_count_gate_accepts_good_and_rejects_bad);
+  RUN_TEST(test_cgnssinfo_empty_or_broken_counts_are_rejected);
+  RUN_TEST(test_cgnssinfo_full_at_response_with_echo_is_parsed);
+  RUN_TEST(test_cgnssinfo_terminal_error_response_is_absent);
+  RUN_TEST(test_cgnssinfo_diag_names_the_failing_stage);
+  RUN_TEST(test_cgnssinfo_quartet_subreason_is_reported);
+  RUN_TEST(test_cgnssinfo_decimal_degrees_are_parsed);
+  RUN_TEST(test_cgnssinfo_decimal_degrees_signs_and_bounds);
+  RUN_TEST(test_cgnssinfo_mixed_coordinate_forms_are_rejected);
+  RUN_TEST(test_cgnssinfo_broken_decimal_degrees_are_rejected);
   RUN_TEST(test_nmea_gsv_counts_unique_in_view_satellites);
   RUN_TEST(test_nmea_in_view_total_sums_across_constellations);
   RUN_TEST(test_nmea_gb_and_bd_share_one_beidou_key);

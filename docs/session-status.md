@@ -665,6 +665,40 @@ olarak raporlandı (PASS değil).
   `Hash of data verified.` bildirdi.
 - `git diff --check`: **temiz**.
 
+## GNSS kalite ayrıştırma düzeltmesi + sabitlik (stationary) doğrulaması (2026-10-10, COM5)
+
+> **Durum: DONANIMDA GERÇEKLEŞTİRİLDİ (2026-10-10, COM5).** Gerçek koordinat,
+> KML veya ham cihaz yanıtı burada kaydedilmedi.
+
+- **AT+CGNSSINFO parser uyumluluğu:** Foreign/Galileo dizilimi (mode + dört
+  takımyıldız sayacı) ve **boş uydu-sayacı alanı** desteklenir hale getirildi;
+  boş sayaç "bildirilmemiş" sayılır (görünür toplamı bozmaz). Ayrıca cihazın
+  CGNSSINFO koordinatlarını **ondalık derece** olarak raporladığı ölçüldü ve
+  yalnız CGNSSINFO için **sınırlı bir ondalık-derece ayrıştırıcısı** eklendi
+  (enlem ≤90, boylam ≤180, 1..9 ondalık hane; yön N/S + E/W). İki koordinat
+  **aynı biçimde** olmalıdır; karışık çift sessizce kabul edilmez.
+- **AT+CGPSINFO ayrıştırması KORUNUYOR** (`parseDdmm` ve CGPSINFO yolu
+  değiştirilmedi); `(0,0)` gönderim koruması korundu.
+- **Kalite eşikleri / TLS / hareket filtresi değiştirilmedi.**
+- **Host testleri:** `platformio test -e native` → **289/289 PASSED**.
+- **Derleme:** `esp32-s3-a7670e-4g-track` → **SUCCESS**.
+- **COM5 yüklemesi:** bir kez; esptool **dört** flash bölgesinde
+  `Hash of data verified.` bildirdi.
+- **Cihaz sonucu:** kalite alanları **tanındı** (`qsend=OK, line=yes,
+  fields=17, q=5, diag=ok`); fix mode **3 (3D)**, bildirilen uydu toplamı
+  **32–35**, PDOP **5.8–6.4**, HDOP **3.5–4.1**. Düşük DOP'lu örnekler gerçek
+  gerekçeyle (**"HDOP too high"**) reddedildi; daha iyi fix'ler kabul edildi.
+  **Üç kaliteli fix ile medyan anchor kuruldu** ve bir konum gönderimi denendi.
+- **Kullanıcı doğrulaması:** kullanıcı, Traccar'da **konum zamanının
+  ilerlediğini** doğruladı.
+- **İncelenen KML:** 10 kaydın koordinatları **aynı**; kayıtlar arası mesafe
+  **0 m**. Bu, **sabitlik (stationary) testinin başarısıdır**; **mutlak konum
+  hatasının sıfır olduğu** veya **hareket testinin tamamlandığı** anlamına
+  GELMEZ.
+- **Henüz yapılmadı:** **beş ölçümlü ağırlıklı ortalama** uygulanmadı; **HTTP
+  kodları ve tam gönderim aralığı** bu son gözlemde ölçülmedi; **hareket testi**
+  ve **hostname negatif testi** yapılmadı.
+
 ## Kapsam Dışı / Not
 
 - Bu kayıt bir doğrulama veya onay beyanı değildir; yalnızca çalışma durumunu

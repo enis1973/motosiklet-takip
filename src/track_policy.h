@@ -82,7 +82,8 @@ uint32_t clipWait(uint32_t wantMs, uint32_t capMs);
 // reported speed field intermittently read >= 3 km/h. The GNSS speed ALONE must
 // therefore NEVER move the anchor. The policy:
 //
-//   * the FIRST valid fix becomes the anchor and is reported as-is;
+//   * the caller SEEDS the anchor (the estimator in this header) and a fix
+//     within anchorRadiusM of that anchor is reported as STATIONARY-ANCHORED;
 //   * a fix within anchorRadiusM of the anchor is STATIONARY-ANCHORED: the ANCHOR
 //     is reported with the NEW timestamp, speed forced to 0, no bearing/altitude
 //     (the map stays put while the data time advances) -- regardless of the
@@ -169,22 +170,112 @@ struct MovementFix {
   uint32_t epoch = 0;     // GNSS UTC epoch (0 = no valid time)
 };
 
-// Anchor builder: the FIRST anchor must NOT come from a single fix. It is the
-// MEDIAN (lat/lon) of THREE quality fixes whose greatest horizontal spread is
-// <= maxSpreadM. When the spread is too large the window RESETS and new quality
-// samples are awaited. Once established the anchor is kept.
-struct AnchorBuilder {
-  uint8_t count = 0;
-  double lat[3] = {0.0, 0.0, 0.0};
-  double lon[3] = {0.0, 0.0, 0.0};
+// ---------------------------------------------------------------------------
+// Initial ANCHOR estimation from matched quality samples.
+//
+// The FIRST anchor must NEVER come from a single fix -- and not from one fix
+// re-read either. It is estimated from `sampleGoal` quality samples that belong
+// to DISTINCT GNSS times: the same timestamp is never counted twice, because a
+// repeated measurement is not new evidence.
+//
+//   1. robust CENTRE = the per-axis MEDIAN of the retained samples;
+//   2. OUTLIER rejection around that centre: a sample is dropped when its
+//      distance from the centre exceeds BOTH `outlierFloorM` AND `madK` x (the
+//      MEDIAN distance of all retained samples from the centre). A median-based
+//      (MAD-style) rule is used because a mean/standard-deviation rule is
+//      itself dragged outwards by the very outlier it is meant to remove;
+//      `outlierFloorM` keeps the rule from firing on a healthy cluster whose
+//      points are all sub-metre close, where the ratio is pure noise;
+//   3. fewer than `minKept` samples left -> NO anchor at all. An inconsistent
+//      window is DISCARDED and reported as such: a guessed point is never
+//      produced;
+//   4. otherwise the anchor is the HDOP-WEIGHTED MEAN of the kept samples,
+//      computed in LOCAL METRIC coordinates (east/north metres around the
+//      centre) so that the averaging is geometrically meaningful, and then
+//      re-projected to degrees. The weights are bounded THREE times: every HDOP
+//      is clamped to [hdopFloor, hdopCeil], the shares are normalised, and no
+//      single sample may carry more than `maxWeightFraction` of the total
+//      weight -- so one very good-looking fix can NOT dictate the anchor.
+//
+// AVERAGING IS NOT A GUARANTEE. Averaging independent, zero-mean noise shrinks
+// it, but a SYSTEMATIC error common to every sample (a constant multipath bias,
+// an antenna offset, a wrong datum) survives averaging untouched. A tight
+// cluster is therefore evidence of STABILITY, not of absolute accuracy.
+//
+// ONE window is bounded in TIME (`windowMs`) as well as in samples, and a
+// window that never becomes consistent is discarded and restarted, so the
+// estimator can neither run forever nor keep a bad anchor.
+// ---------------------------------------------------------------------------
+constexpr uint8_t kMaxAnchorSamples = 10;  // hard cap on retained samples
+
+// One MATCHED quality sample: the position and the quality come from the SAME
+// modem answer (see parsers::CgnssInfo::coordinateValid).
+struct AnchorSample {
+  double lat = 0.0;
+  double lon = 0.0;
+  uint32_t epoch = 0;  // GNSS UTC of THIS sample (0 = no valid time)
+  double hdop = 0.0;   // HDOP of THIS sample (<= 0 = not usable as a weight)
+};
+
+struct AnchorThresholds {
+  uint8_t sampleGoal = 5;          // DISTINCT GNSS-time samples wanted
+  uint8_t minKept = 3;             // consistent samples required for an anchor
+  double outlierFloorM = 5.0;      // below this no sample is ever an outlier
+  double madK = 3.0;               // outlier when d > madK * median distance
+  double maxSpreadM = 60.0;        // hard sanity bound on the kept-set spread
+  double hdopFloor = 0.8;          // weight = 1/clamp(hdop, floor, ceil)^2 ...
+  double hdopCeil = 5.0;           // ... the clamp keeps every weight bounded
+  double maxWeightFraction = 0.5;  // no single sample may exceed this share
+  uint32_t windowMs = 900000;      // hard cap on ONE window (<= 15 min)
+};
+
+enum class AnchorOutcome {
+  Collecting,       // still gathering distinct samples
+  Established,      // the anchor exists (out coordinates filled)
+  InsufficientSet,  // enough samples, too few consistent -> window DISCARDED
+  WindowExpired,    // the window ran out of TIME -> window DISCARDED
+};
+
+struct AnchorEstimate {
+  AnchorOutcome outcome = AnchorOutcome::Collecting;
+  uint8_t acceptedSamples = 0;   // distinct-time samples in the CURRENT window
+  uint8_t duplicateSamples = 0;  // re-reads of an already counted timestamp
+  uint8_t untimedSamples = 0;    // samples with no GNSS time (never counted)
+  uint8_t outlierSamples = 0;    // dropped by the outlier rule
+  uint8_t keptSamples = 0;       // consistent samples behind the anchor
+  double spreadM = 0.0;          // max pairwise distance of the KEPT samples
+  double maxRadiusM = 0.0;       // max distance of a KEPT sample from the centre
+  double rejectedM = -1.0;       // distance of the worst dropped outlier (-1 none)
+  double hdopMin = -1.0;         // of the KEPT samples (-1 = not available)
+  double hdopMax = -1.0;
+  double hdopMean = -1.0;
+  double anchorLat = 0.0;        // filled only when Established
+  double anchorLon = 0.0;
+};
+
+struct AnchorState {
+  AnchorSample sample[kMaxAnchorSamples];
+  uint8_t count = 0;            // distinct-time samples in the current window
+  uint8_t outliers = 0;         // dropped during the current window
+  uint16_t duplicates = 0;      // re-read timestamps seen in the current window
+  uint16_t untimed = 0;         // samples with no GNSS time in this window
+  uint32_t windowStartMs = 0;   // start of the current window
+  // An EXPLICIT activity flag rather than a `windowStartMs == 0` sentinel: a
+  // caller whose monotonic clock legitimately reads 0 (very early after boot)
+  // must still be able to start a window.
+  bool windowActive = false;
   bool hasAnchor = false;
   double anchorLat = 0.0;
   double anchorLon = 0.0;
 };
 
-// Feed ONE quality fix. Returns true once an anchor exists (out coords filled).
-bool buildAnchor(const MovementFix& fix, double maxSpreadM, AnchorBuilder& b,
-                 double& outAnchorLat, double& outAnchorLon);
+// Feed ONE matched quality sample. `nowMs` is the caller's monotonic clock and
+// bounds ONE window in time. Returns the current estimate; when the outcome is
+// Established the anchor is also written to `outAnchorLat`/`outAnchorLon` (and
+// kept in `state`, so later samples return it immediately).
+AnchorEstimate feedAnchorSample(const AnchorSample& sample, uint32_t nowMs,
+                                const AnchorThresholds& th, AnchorState& state,
+                                double& outAnchorLat, double& outAnchorLon);
 
 struct MovementResult {
   MovementDecision decision = MovementDecision::StationaryAnchored;

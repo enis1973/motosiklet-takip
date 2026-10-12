@@ -451,6 +451,12 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
   // --- 3) Bounded poll of AT+CGPSINFO for a VALID UTC date/time ------------
   reportStage(onStage, ctx, "poll AT+CGPSINFO for UTC time");
   out.polls = 0;
+  out.lastSamplesWanted = plan.qualitySampleGoal;
+  // Defensive: the caller can never index past the bounded array, whatever it
+  // passes in Plan::maxQualitySamples.
+  const uint8_t sampleCap = plan.maxQualitySamples > kMaxQualitySamples
+                                ? kMaxQualitySamples
+                                : plan.maxQualitySamples;
   uint32_t nextStatusAtMs = plan.statusIntervalMs;
   uint32_t errStreak = 0;
 
@@ -469,6 +475,10 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
     line += " busy=" + std::to_string(out.pollBusy);
     line += " invalidUtc=" + std::to_string(out.invalidUtcFixes);
     line += " resyncs=" + std::to_string(out.resyncs);
+    line += " samples=" + std::to_string(out.sampleCount) + "/" +
+            std::to_string(plan.qualitySampleGoal);
+    line += " dupTime=" + std::to_string(out.duplicateTimeSkipped);
+    line += " unmatched=" + std::to_string(out.unmatchedRejected);
     line += " lastPollMs=" + std::to_string(out.lastPollMs);
     line += " last=" + (out.lastPollOutcome.empty() ? std::string("none")
                                                    : out.lastPollOutcome);
@@ -585,9 +595,14 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
                 "channel could not be re-verified after an AT+CGNSSINFO query";
             return;
           }
+          // The POSITION and the QUALITY must come from the SAME answer. With the
+          // quality gate active the matched position is REQUIRED; with the gate
+          // disabled (host tests of the older behaviour) there is no quality to
+          // pair, so the AT+CGPSINFO position is used as before.
+          const bool keepMatchedPosition = plan.qualityGateEnabled;
           parsers::CgnssInfo qi;
           if (qok) {
-            qi = parsers::parseCgnssInfo(qresp);
+            qi = parsers::parseCgnssInfo(qresp, keepMatchedPosition);
           }
           out.lastFixMode = qi.fixMode;
           out.lastSats = qi.satsUsed;
@@ -640,27 +655,142 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
             }
             // Keep searching for a QUALITY fix (no anchor/position change here).
           } else {
-            ++out.qualityAcceptedCount;
-            out.lastQualityReason = "accepted";
-            out.timeFound = true;
-            out.utcDate = fix.utcDate;  // date only by default: no coordinate copy
-            out.utcTime = fix.utcTime;
-            out.epochUtc = epoch;
-            out.lastPollOutcome = "fix";
-            if (plan.captureFix) {
-              // OPT-IN: copy the validated fix (and its optional measurements) out
-              // ONLY when the caller explicitly asked for it. Never logged here.
-              out.fix.valid = true;
-              out.fix.latitude = fix.latitude;
-              out.fix.longitude = fix.longitude;
-              out.fix.speedValid = fix.speedValid;
-              out.fix.speedKmh = fix.speedKmh;
-              out.fix.courseValid = fix.courseValid;
-              out.fix.courseDeg = fix.courseDeg;
-              out.fix.altitudeValid = fix.altitudeValid;
-              out.fix.altitudeM = fix.altitude;
+            // --- A QUALITY fix. Now decide whether it may be USED -------------
+            // Position, QUALITY and TIME must all come from the SAME answer:
+            //   * a coordinate certified by the quality of a DIFFERENT command is
+            //     never used (it would claim a quality check that never happened);
+            //   * the TIME of a different command is never substituted either, so
+            //     an answer with a MISSING or INVALID date/time cannot become a
+            //     sample at all. Deduplication and the freshness check therefore
+            //     always run over the VERIFIED time of ONE measurement.
+            // (The AT+CGPSINFO time survives only as the LEGACY fallback for a
+            // caller that switched the quality gate off, where no matched
+            // measurement exists in the first place.)
+            uint32_t sampleEpoch = epoch;  // legacy: gate disabled, no match
+            bool timeFromCgnss = false;
+            bool usable = true;
+            const char* rejectWhat = nullptr;
+
+            if (keepMatchedPosition) {
+              uint32_t cgnssEpoch = 0;
+              if (!qi.coordinateValid) {
+                usable = false;
+                rejectWhat = "the same answer carried NO validated position";
+              } else if (!qi.timePresent) {
+                usable = false;
+                rejectWhat = "the same answer carried NO date/time";
+              } else if (!gnssUtcToEpoch(qi.utcDate, qi.utcTime, cgnssEpoch)) {
+                usable = false;
+                rejectWhat = "the reported date/time is INVALID";
+              } else {
+                sampleEpoch = cgnssEpoch;  // verified time OF THIS measurement
+                timeFromCgnss = true;
+              }
             }
-            break;
+
+            bool duplicateTime = false;
+            if (usable) {
+              for (uint8_t i = 0; i < out.sampleCount; ++i) {
+                if (out.samples[i].epoch == sampleEpoch) {
+                  duplicateTime = true;
+                  break;
+                }
+              }
+            }
+
+            bool acceptedNow = false;
+            if (!usable) {
+              ++out.unmatchedRejected;
+              out.lastQualityReason = "unmatched";
+              out.lastPollOutcome = "quality-unmatched";
+              reportStage(onStage, ctx,
+                          (std::string("quality unmatched: ") + rejectWhat +
+                           "; the fix is NOT used and NOT counted")
+                              .c_str());
+            } else if (duplicateTime) {
+              // A re-read of one measurement is NOT new evidence: it may not be
+              // counted twice, or a single fix could masquerade as a cluster.
+              ++out.duplicateTimeSkipped;
+              out.lastQualityReason = "duplicate-time";
+              out.lastPollOutcome = "quality-duplicate";
+              reportStage(onStage, ctx,
+                          "quality sample skipped: the SAME GNSS time was already "
+                          "counted (one fix is never counted twice)");
+            } else {
+              const double useLat =
+                  keepMatchedPosition ? qi.latitude : fix.latitude;
+              const double useLon =
+                  keepMatchedPosition ? qi.longitude : fix.longitude;
+              if (out.sampleCount < sampleCap) {
+                QualitySample& qs = out.samples[out.sampleCount];
+                qs.latitude = useLat;
+                qs.longitude = useLon;
+                qs.epoch = sampleEpoch;
+                qs.hdop = qi.dopParsed ? qi.hdop : 0.0;
+                qs.fixMode = qi.fixMode;
+                qs.satsUsed = qi.satsUsed;
+                qs.timeFromCgnss = timeFromCgnss;
+                ++out.sampleCount;
+                if (qs.hdop > 0.0) {
+                  if (out.sampleHdopMin < 0.0 || qs.hdop < out.sampleHdopMin) {
+                    out.sampleHdopMin = qs.hdop;
+                  }
+                  if (qs.hdop > out.sampleHdopMax) {
+                    out.sampleHdopMax = qs.hdop;
+                  }
+                }
+              }
+              ++out.qualityAcceptedCount;
+              acceptedNow = true;
+              out.lastQualityReason = "accepted";
+              out.timeFound = true;
+              out.utcDate = timeFromCgnss ? qi.utcDate : fix.utcDate;
+              out.utcTime = timeFromCgnss ? qi.utcTime : fix.utcTime;
+              out.epochUtc = sampleEpoch;
+              out.lastPollOutcome = "fix";
+              if (plan.captureFix) {
+                // OPT-IN: copy the MATCHED position (and the optional
+                // measurements of the same cycle) out ONLY when the caller
+                // explicitly asked for it. Never logged here.
+                out.fix.valid = true;
+                out.fix.latitude = useLat;
+                out.fix.longitude = useLon;
+                out.fix.speedValid = fix.speedValid;
+                out.fix.speedKmh = fix.speedKmh;
+                out.fix.courseValid = fix.courseValid;
+                out.fix.courseDeg = fix.courseDeg;
+                out.fix.altitudeValid = fix.altitudeValid;
+                out.fix.altitudeM = fix.altitude;
+              }
+              // Coordinate-free progress: how many DISTINCT quality samples the
+              // caller has, and what quality they carried.
+              char sl[176];
+              std::snprintf(
+                  sl, sizeof(sl),
+                  "quality sample %u/%d accepted: fix=%d sats=%d hdop=%.1f "
+                  "time=%s",
+                  static_cast<unsigned>(out.sampleCount),
+                  static_cast<int>(plan.qualitySampleGoal), qi.fixMode,
+                  qi.satsUsed, qi.dopParsed ? qi.hdop : -1.0,
+                  timeFromCgnss ? "cgnssinfo" : "cgpsinfo");
+              reportStage(onStage, ctx, sl);
+            }
+
+            // Stop only when the goal is reached; every rejection above simply
+            // falls through to the bounded, delayed next poll.
+            if (acceptedNow &&
+                (plan.qualitySampleGoal <= 1 ||
+                 out.sampleCount >= plan.qualitySampleGoal)) {
+              break;
+            }
+            if (acceptedNow && plan.sampleSpacingMs > 0 && !expired()) {
+              const uint32_t afterSample = remaining();
+              if (afterSample == 0) {
+                break;
+              }
+              delay(plan.sampleSpacingMs < afterSample ? plan.sampleSpacingMs
+                                                       : afterSample);
+            }
           }
         } else {
           // A valid COORDINATE fix whose UTC could not be validated.
@@ -711,6 +841,16 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
     out.reason =
         "GNSS readiness not confirmed and no valid UTC date/time within the "
         "bounded window";
+  }
+  // MATCHED-sample summary (coordinate-free): how many DISTINCT quality samples
+  // the caller received, and how many were refused because the position and the
+  // quality could not be paired or the GNSS time was a repeat.
+  if (plan.qualitySampleGoal > 1) {
+    out.reason += "; matched quality samples=" +
+                  std::to_string(out.sampleCount) + "/" +
+                  std::to_string(plan.qualitySampleGoal) +
+                  " (dupTime=" + std::to_string(out.duplicateTimeSkipped) +
+                  ", unmatched=" + std::to_string(out.unmatchedRejected) + ")";
   }
 }
 

@@ -699,6 +699,72 @@ olarak raporlandı (PASS değil).
   kodları ve tam gönderim aralığı** bu son gözlemde ölçülmedi; **hareket testi**
   ve **hostname negatif testi** yapılmadı.
 
+## Başlangıç anchor doğruluğu — eşleşmiş örnekler + çağrı başına 1 örnek (2026-10-12, COM5)
+
+> **Durum: DONANIMDA GERÇEKLEŞTİRİLDİ (2026-10-12, COM5).** Gerçek koordinat, KML
+> dosyası, ham modem yanıtı veya sır burada kaydedilmedi.
+
+### Tasarım (uygulandı)
+
+- **Aynı CGNSSINFO ölçümünden konum + kalite + DOĞRULANMIŞ zaman:**
+  [`src/gnss_time.cpp`](src/gnss_time.cpp) içinde `AT+CGPSINFO` artık yalnızca
+  "fix var mı" sondasıdır; kullanılan konum, kalite **ve** zaman **aynı**
+  `AT+CGNSSINFO` yanıtından alınır ([`parseCgnssInfo`](src/parsers.cpp) `keepFix`).
+  Konum+kalite eşleşmiyorsa ya da yanıtın kendi `<date>,<utc>` alanı eksik/geçersizse
+  örnek hiç kullanılmaz (sayılır ve raporlanır); başka bir komutun zamanı yerine
+  konmaz. Tekrarsızlık ve tazelik bu doğrulanmış zaman üzerinden yürür.
+- **Çağrı başına 1 örnek, çağrılar arasında 5 farklı zaman:** her sınırlı GNSS
+  kazanımı en fazla **bir** eşleşmiş örnek alır ve onu **anında** kalıcı tahminciye
+  aktarır ([`src/tracker.cpp`](src/tracker.cpp) `gp.qualitySampleGoal = 1`); anchor
+  beş **farklı GNSS zamanına** ait örnekten **birden çok çağrıda** birikir. Anchor
+  yokken TLS sağlama ve web-root kontrolü **tekrarlanmaz** (anchor kapısı onların
+  önüne alındı), böylece örnek toplama gecikmez; bu iki adım anchor kurulduğu
+  çağrıda bir kez çalışır.
+- **Aykırı eleme + sınırlı HDOP ağırlıklı anchor** ([`src/track_policy.cpp`](src/track_policy.cpp)):
+  merkez eksen-başına **medyan**; aykırı = merkezden hem 5 m tabandan hem
+  3 × (medyan uzaklık) eşiğinden büyük olan örnek; kalan en az 3 tutarlı örnek;
+  anchor **HDOP ağırlıklı ortalama** (HDOP 0.8–5.0 aralığına kırpılır, paylar
+  normalleştirilir, hiçbir örnek toplam payın %50'sini geçemez) yerel metre
+  düzleminde hesaplanıp dereceye geri izdüşürülür. Pencere hem süreyle (15 dk) hem
+  **örneklerin kendi doğrulanmış GNSS zamanlarıyla** sınırlıdır; tutarsız pencere
+  atılır ve asla tahmin edilmiş bir nokta üretilmez.
+- **Kalite eşikleri gevşetilmedi** (3D + ≥6 uydu + HDOP ≤ 2.5 + PDOP ≤ 4.0 aynen);
+  düşük kaliteli konum gönderilmez.
+
+### Doğrulama (bu oturumda)
+
+- `pio test -e native`: **304/304 PASSED** (4 paket). Yeni senaryolar: aynı GNSS
+  zamanının iki kez sayılmaması, aykırı örneğin ortalamayı bozmaması, yetersiz/
+  tutarsız kümenin anchor kurmaması, örnek zamanlarıyla pencere atılması, eksik/
+  geçersiz zamanlı örneğin reddi ve geçici TLS hatasında anchor'ın korunması.
+- `pio run -e esp32-s3-a7670e-4g-track`: **SUCCESS** (RAM %5.7, Flash %10.9).
+- **COM5 yüklemesi (bir kez):** port listeden doğrulandı (`VID:PID=1A86:55D3`,
+  `SER=5B90154829`); esptool **dört** flash bölgesinde de
+  `Hash of data verified.` bildirdi.
+- **Tek 300 s izleme penceresi (DTR/RTS kapalı, 115200 8N1, tx yok):**
+  - Aynı CGNSSINFO ölçümünden konum+kalite+zaman kabulü **doğrulandı**
+    (log bunu `time=cgnssinfo` olarak ayırt eder).
+  - Anchor örnekleri **1/5 → 2/5 → 3/5 → 4/5 → anchor kuruldu**; anchor **5 tutarlı
+    örnekten**, **aykırı 0**, **yayılım 42.1 m**, HDOP 1.4/2.0/2.5 (min/ort/maks).
+  - İlk gerçek gönderim **HTTP 200** (attempt 1, accepted 1).
+  - Sayaçlar: **tekrar zaman 0**, **eşleşmeyen/eksik-zaman reddi 0**, kalite reddi
+    **10**, pencere atılması **0**, **DESYNC yok**, yeniden başlama yok.
+  - TLS sağlama ve web-root kontrolü pencerede **birer kez**, yalnız anchor
+    kurulduktan sonra (gönderimden hemen önce) çalıştı.
+- **Kullanıcının KML karşılaştırması (tek açılış):** başlangıç anchor hatası
+  **47.4 m → 29.0 m**. Bu **tek açılışlık bir gözlemdir ve doğruluk garantisi
+  değildir**: ortalama yalnız **rastgele** hatayı azaltır, tüm örneklerde ortak
+  **sistematik** hatayı (çok yollu yansıma, anten ofseti, datum) gidermez.
+
+### Henüz doğrulanmadı
+
+- **Kesintisiz pil süresi** (pil ile uzun süreli çalışma) ölçülmedi.
+- **Gerçek hareket testi** (sürüş/rota) yapılmadı; yalnız sabitlik (stationary)
+  davranışı gözlendi.
+- Hostname doğrulamasının **negatif testi** hâlâ yok.
+- Önceki oturumun "beş ölçümlü ağırlıklı ortalama uygulanmadı" maddesi bu oturumla
+  kapatıldı; "HTTP kodları ölçülmedi" maddesi de bu oturumda ölçüldü (200).
+
 ## Kapsam Dışı / Not
 
 - Bu kayıt bir doğrulama veya onay beyanı değildir; yalnızca çalışma durumunu

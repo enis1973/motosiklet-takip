@@ -74,6 +74,12 @@ struct Config {
   double clusterMaxM = 20.0;        // relocation cluster radius
   double movingExitKmh = 1.5;       // derived speed below this (calm) exits
 
+  // Initial-anchor estimation (see trackpolicy::AnchorThresholds). The FIRST
+  // anchor is an HDOP-weighted estimate over `anchor.sampleGoal` MATCHED quality
+  // samples that belong to DISTINCT GNSS times; an inconsistent window produces
+  // NO anchor at all (an honest failure instead of a guessed point).
+  trackpolicy::AnchorThresholds anchor;
+
   // Bounded GNSS acquisition (each attempt is capped; the loop retries).
   uint32_t gnssMaxWaitMs = 600000;    // <= 10 min per acquisition attempt
   uint32_t gnssPollIntervalMs = 5000;
@@ -166,7 +172,7 @@ struct Status {
   // Movement-filter state + diagnostics. Only the decision text, distances (m)
   // and speeds (km/h) are safe to log; NO coordinate is stored here for logging.
   trackpolicy::MovementState movement;  // anchor / samples / cluster / moving
-  trackpolicy::AnchorBuilder anchorBuild;  // first anchor = median of 3 fixes
+  trackpolicy::AnchorState anchor;      // initial-anchor estimator (matched samples)
   std::string lastMovementDecision;     // FIRST / STATIONARY-ANCHORED / ...
   double lastMovementDistanceM = 0.0;   // distance from the anchor (m)
   double lastMovementStepM = 0.0;       // step from the candidate/last (m)
@@ -174,6 +180,22 @@ struct Status {
   double lastMovementComputedKmh = -1.0;// coordinate-derived speed (-1 = n/a)
   uint32_t stationarySends = 0;         // cycles reported at the anchor
   uint32_t movingSends = 0;             // cycles that reported a new fix
+
+  // Initial-anchor estimation DIAGNOSTICS (coordinate-free). They explain WHY an
+  // anchor does or does not exist yet: how many distinct-time samples arrived,
+  // how many were refused as repeats or as position/quality mismatches, how many
+  // windows were discarded, and what quality/spread the anchor was built from.
+  uint32_t anchorSamplesAccepted = 0;  // distinct-time quality samples received
+  uint32_t anchorDuplicates = 0;       // re-read GNSS times refused
+  uint32_t anchorUnmatched = 0;        // position+quality never paired -> refused
+  uint32_t anchorDiscards = 0;         // inconsistent / expired windows discarded
+  std::string lastAnchorOutcome;       // COLLECTING/ESTABLISHED/INSUFFICIENT/EXPIRED
+  uint8_t  lastAnchorKept = 0;         // consistent samples behind the anchor
+  uint8_t  lastAnchorOutliers = 0;     // samples dropped as outliers
+  double   lastAnchorSpreadM = 0.0;    // max pairwise spread of the kept samples
+  double   lastAnchorHdopMin = -1.0;   // HDOP of the kept samples (-1 = unknown)
+  double   lastAnchorHdopMean = -1.0;
+  double   lastAnchorHdopMax = -1.0;
 
   std::string lastReason;
 };

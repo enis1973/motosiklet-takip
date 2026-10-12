@@ -893,6 +893,44 @@ static void printTrackStatus(const tracker::Status& st, tracker::Step last) {
   Serial.print(F(" / "));
   Serial.println(static_cast<unsigned long>(st.movingSends));
 
+  Serial.println(F("  -- initial anchor (coordinate-free) --"));
+  Serial.print(F("  anchor            : "));
+  if (st.anchor.hasAnchor) {
+    Serial.println(F("established (bounded HDOP-weighted mean)"));
+  } else {
+    Serial.println(F("NOT established yet (nothing is sent until it exists)"));
+  }
+  Serial.print(F("  outcome           : "));
+  if (st.lastAnchorOutcome.empty()) {
+    Serial.println(F("n/a"));
+  } else {
+    Serial.println(st.lastAnchorOutcome.c_str());
+  }
+  Serial.print(F("  kept / outliers   : "));
+  Serial.print(static_cast<unsigned>(st.lastAnchorKept));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned>(st.lastAnchorOutliers));
+  Serial.print(F("  samples accepted  : "));
+  Serial.println(static_cast<unsigned long>(st.anchorSamplesAccepted));
+  Serial.print(F("  duplicate times   : "));
+  Serial.println(static_cast<unsigned long>(st.anchorDuplicates));
+  Serial.print(F("  unmatched         : "));
+  Serial.println(static_cast<unsigned long>(st.anchorUnmatched));
+  Serial.print(F("  window discards   : "));
+  Serial.println(static_cast<unsigned long>(st.anchorDiscards));
+  Serial.print(F("  spread (m)        : "));
+  Serial.println(st.lastAnchorSpreadM, 1);
+  Serial.print(F("  hdop min/mean/max : "));
+  if (st.lastAnchorHdopMin < 0.0) {
+    Serial.println(F("n/a"));
+  } else {
+    Serial.print(st.lastAnchorHdopMin, 1);
+    Serial.print(F(" / "));
+    Serial.print(st.lastAnchorHdopMean, 1);
+    Serial.print(F(" / "));
+    Serial.println(st.lastAnchorHdopMax, 1);
+  }
+
   Serial.print(F("  AT channel desync : "));
   Serial.println(st.desynced ? F("YES (stopped; restart the device)") : F("no"));
   Serial.print(F("  reason            : "));
@@ -940,6 +978,17 @@ static void runTrackLoop() {
   cfg.pairMinM = appcfg::TRACK_LOOP_PAIR_MIN_M;
   cfg.clusterMaxM = appcfg::TRACK_LOOP_CLUSTER_MAX_M;
   cfg.movingExitKmh = appcfg::TRACK_LOOP_MOVING_EXIT_KMH;
+  // Initial-anchor estimation: five DISTINCT-GNSS-time quality samples, robust
+  // outlier rejection, bounded HDOP-weighted mean. See config.h for the rationale.
+  cfg.anchor.sampleGoal = appcfg::TRACK_ANCHOR_SAMPLE_GOAL;
+  cfg.anchor.minKept = appcfg::TRACK_ANCHOR_MIN_KEPT;
+  cfg.anchor.outlierFloorM = appcfg::TRACK_ANCHOR_OUTLIER_FLOOR_M;
+  cfg.anchor.madK = appcfg::TRACK_ANCHOR_MAD_K;
+  cfg.anchor.maxSpreadM = appcfg::TRACK_ANCHOR_MAX_SPREAD_M;
+  cfg.anchor.hdopFloor = appcfg::TRACK_ANCHOR_HDOP_FLOOR;
+  cfg.anchor.hdopCeil = appcfg::TRACK_ANCHOR_HDOP_CEIL;
+  cfg.anchor.maxWeightFraction = appcfg::TRACK_ANCHOR_MAX_WEIGHT_FRACTION;
+  cfg.anchor.windowMs = appcfg::TRACK_ANCHOR_WINDOW_MS;
   cfg.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
   cfg.powerTimeoutMs = appcfg::AT_TIMEOUT_POWER_MS;
   cfg.urcTimeoutMs = appcfg::HTTPS_TEST_URC_TIMEOUT_MS;

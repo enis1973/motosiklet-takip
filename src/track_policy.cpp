@@ -162,6 +162,62 @@ double derivedSpeedKmh(double lat1, double lon1, uint32_t epoch1, double lat2,
   return (metres / seconds) * 3.6;
 }
 
+// --- Small, allocation-free numeric helpers for the anchor estimator --------
+// Insertion sort of a SHORT double array (never more than kMaxAnchorSamples
+// entries), so the estimator needs no container and no heap.
+void sortSmall(double* a, uint8_t n) {
+  for (uint8_t i = 1; i < n; ++i) {
+    const double key = a[i];
+    uint8_t j = i;
+    while (j > 0 && a[j - 1] > key) {
+      a[j] = a[j - 1];
+      --j;
+    }
+    a[j] = key;
+  }
+}
+
+// Median of an ALREADY SORTED array (0.0 for an empty one).
+double medianSorted(const double* a, uint8_t n) {
+  if (n == 0) {
+    return 0.0;
+  }
+  if ((n & 1u) != 0u) {
+    return a[n / 2];
+  }
+  return 0.5 * (a[n / 2 - 1] + a[n / 2]);
+}
+
+// WGS-84 metres per degree of latitude used by the LOCAL tangent plane. This is
+// the same constant the host tests use for their metre offsets, so the
+// estimator, the tests and the movement thresholds all speak the same units.
+constexpr double kMetresPerDegreeLat = 111320.0;
+constexpr double kDegToRadLocal = 3.14159265358979323846 / 180.0;
+
+// East/north offset in METRES of (latDeg, lonDeg) from the local origin
+// (refLat, refLon). Only valid for the SMALL offsets the estimator ever sees
+// (tens of metres), which is exactly the case here.
+void localMetres(double latDeg, double lonDeg, double refLat, double refLon,
+                 double& eastM, double& northM) {
+  const double mPerDegLon = kMetresPerDegreeLat * std::cos(refLat * kDegToRadLocal);
+  northM = (latDeg - refLat) * kMetresPerDegreeLat;
+  eastM = (lonDeg - refLon) * mPerDegLon;
+}
+
+// Drop the CURRENT window so the next sample starts a fresh one. An anchor that
+// is already established is NEVER discarded by this.
+void resetAnchorWindow(AnchorState& st) {
+  st.count = 0;
+  st.outliers = 0;
+  st.duplicates = 0;
+  st.untimed = 0;
+  st.windowStartMs = 0;
+  st.windowActive = false;
+}
+
+// Saturing uint16 -> uint8 conversion for the reported counters.
+uint8_t clampToU8(uint16_t v) { return v > 255u ? 255u : static_cast<uint8_t>(v); }
+
 }  // namespace
 
 MovementResult evaluateMovement(const MovementFix& fix,
@@ -170,8 +226,9 @@ MovementResult evaluateMovement(const MovementFix& fix,
   MovementResult r;
   r.gnssSpeedKmh = fix.speedValid ? fix.speedKmh : -1.0;
 
-  // The caller normally SEEDS the anchor (median of three quality fixes) before
-  // calling this. Without an anchor the fix becomes a placeholder anchor.
+  // The caller normally SEEDS the anchor (the estimator above: the HDOP-weighted
+  // mean of >= 3 CONSISTENT, matched quality samples) before calling this.
+  // Without an anchor the fix becomes a placeholder anchor.
   if (!state.hasAnchor) {
     state.hasAnchor = true;
     state.anchorLat = fix.lat;
@@ -328,43 +385,310 @@ MovementResult evaluateMovement(const MovementFix& fix,
   return r;
 }
 
-bool buildAnchor(const MovementFix& fix, double maxSpreadM, AnchorBuilder& b,
-                 double& outAnchorLat, double& outAnchorLon) {
-  if (b.hasAnchor) {
-    outAnchorLat = b.anchorLat;
-    outAnchorLon = b.anchorLon;
-    return true;
+AnchorEstimate feedAnchorSample(const AnchorSample& sample, uint32_t nowMs,
+                                const AnchorThresholds& th, AnchorState& st,
+                                double& outAnchorLat, double& outAnchorLon) {
+  AnchorEstimate est;
+
+  // Once established the anchor is final FOR THIS ESTIMATOR: the movement policy
+  // owns every later change (relocation), never this function. Re-feeding a
+  // sample is therefore idempotent.
+  if (st.hasAnchor) {
+    outAnchorLat = st.anchorLat;
+    outAnchorLon = st.anchorLon;
+    est.outcome = AnchorOutcome::Established;
+    est.acceptedSamples = st.count;
+    est.keptSamples = st.count;
+    est.anchorLat = st.anchorLat;
+    est.anchorLon = st.anchorLon;
+    return est;
   }
-  if (b.count < 3) {
-    b.lat[b.count] = fix.lat;
-    b.lon[b.count] = fix.lon;
-    ++b.count;
+
+  // --- The window is bounded in TIME, so a stuck window cannot live forever --
+  // The activity is tracked with an EXPLICIT flag, never with a
+  // `windowStartMs == 0` sentinel: a legitimate clock reading of 0 (very early
+  // after boot) must not prevent a window from starting or expiring.
+  bool expired = false;
+  if (!st.windowActive) {
+    st.windowActive = true;
+    st.windowStartMs = nowMs;
+  } else if (th.windowMs > 0 &&
+             elapsedMs(nowMs, st.windowStartMs) >= th.windowMs) {
+    resetAnchorWindow(st);
+    st.windowActive = true;
+    st.windowStartMs = nowMs;
+    expired = true;
   }
-  if (b.count < 3) {
-    return false;
+
+  const auto syncCounters = [&]() {
+    est.acceptedSamples = st.count;
+    est.duplicateSamples = clampToU8(st.duplicates);
+    est.untimedSamples = clampToU8(st.untimed);
+  };
+
+  // --- A sample with NO GNSS time can never prove a DISTINCT measurement -----
+  if (sample.epoch == 0) {
+    ++st.untimed;
+    syncCounters();
+    est.outcome =
+        expired ? AnchorOutcome::WindowExpired : AnchorOutcome::Collecting;
+    return est;
   }
-  double spread = haversineMeters(b.lat[0], b.lon[0], b.lat[1], b.lon[1]);
-  const double d02 = haversineMeters(b.lat[0], b.lon[0], b.lat[2], b.lon[2]);
-  const double d12 = haversineMeters(b.lat[1], b.lon[1], b.lat[2], b.lon[2]);
-  if (d02 > spread) {
-    spread = d02;
+
+  // --- The SAME GNSS time is NEVER counted twice -----------------------------
+  // A re-read of one measurement is not new evidence: counting it would let a
+  // single fix masquerade as a whole cluster.
+  for (uint8_t i = 0; i < st.count; ++i) {
+    if (st.sample[i].epoch == sample.epoch) {
+      ++st.duplicates;
+      syncCounters();
+      est.outcome =
+          expired ? AnchorOutcome::WindowExpired : AnchorOutcome::Collecting;
+      return est;
+    }
   }
-  if (d12 > spread) {
-    spread = d12;
+
+  if (st.count < kMaxAnchorSamples) {
+    st.sample[st.count] = sample;
+    ++st.count;
   }
-  if (spread <= maxSpreadM) {
-    b.hasAnchor = true;
-    b.anchorLat = median3(b.lat[0], b.lat[1], b.lat[2]);
-    b.anchorLon = median3(b.lon[0], b.lon[1], b.lon[2]);
-    outAnchorLat = b.anchorLat;
-    outAnchorLon = b.anchorLon;
-    return true;
+  syncCounters();
+
+  // --- The window is ALSO bounded by the samples' OWN verified GNSS times ----
+  // The boot-clock bound above says nothing about the AGE of the measurements in
+  // the window, so a late-returning OLD sample could keep a stale window alive
+  // and widen the estimate with measurements that no longer belong together. The
+  // GNSS timestamps are directly comparable to each other (unlike millis()), so
+  // the retained samples may span at most windowMs of MEASURED time. A wider
+  // window is DISCARDED and restarted from THIS sample -- never extended.
+  uint32_t newestEpoch = st.sample[0].epoch;
+  uint32_t oldestEpoch = st.sample[0].epoch;
+  for (uint8_t i = 1; i < st.count; ++i) {
+    if (st.sample[i].epoch > newestEpoch) {
+      newestEpoch = st.sample[i].epoch;
+    }
+    if (st.sample[i].epoch < oldestEpoch) {
+      oldestEpoch = st.sample[i].epoch;
+    }
   }
-  // Too scattered: reset the window and start again from THIS fix.
-  b.count = 1;
-  b.lat[0] = fix.lat;
-  b.lon[0] = fix.lon;
-  return false;
+  if (th.windowMs > 0 && (newestEpoch - oldestEpoch) > th.windowMs / 1000u) {
+    resetAnchorWindow(st);
+    st.windowActive = true;
+    st.windowStartMs = nowMs;
+    st.sample[0] = sample;  // the fresh window holds exactly THIS sample
+    st.count = 1;
+    syncCounters();
+    est.outcome = AnchorOutcome::WindowExpired;
+    return est;
+  }
+
+  if (st.count < th.sampleGoal || st.count < th.minKept) {
+    est.outcome =
+        expired ? AnchorOutcome::WindowExpired : AnchorOutcome::Collecting;
+    return est;
+  }
+
+  // --- 1) Robust centre: the per-axis MEDIAN of the retained samples --------
+  double lats[kMaxAnchorSamples];
+  double lons[kMaxAnchorSamples];
+  for (uint8_t i = 0; i < st.count; ++i) {
+    lats[i] = st.sample[i].lat;
+    lons[i] = st.sample[i].lon;
+  }
+  sortSmall(lats, st.count);
+  sortSmall(lons, st.count);
+  const double centreLat = medianSorted(lats, st.count);
+  const double centreLon = medianSorted(lons, st.count);
+
+  // --- 2) MAD-style outlier rejection around that centre --------------------
+  double dist[kMaxAnchorSamples];
+  double sortedDist[kMaxAnchorSamples];
+  for (uint8_t i = 0; i < st.count; ++i) {
+    dist[i] = haversineMeters(centreLat, centreLon, st.sample[i].lat,
+                              st.sample[i].lon);
+    sortedDist[i] = dist[i];
+  }
+  sortSmall(sortedDist, st.count);
+  const double medianDist = medianSorted(sortedDist, st.count);
+  const double cutM = th.madK * medianDist;
+
+  bool keep[kMaxAnchorSamples];
+  uint8_t kept = 0;
+  uint8_t dropped = 0;
+  double worstRejectedM = -1.0;
+  for (uint8_t i = 0; i < st.count; ++i) {
+    // A sample is an outlier only when it is BOTH far in absolute terms AND far
+    // compared with the rest of the cluster. Either test alone would fire on a
+    // healthy, very tight cluster whose spread is pure noise.
+    const bool isOutlier = dist[i] > th.outlierFloorM && dist[i] > cutM;
+    keep[i] = !isOutlier;
+    if (keep[i]) {
+      ++kept;
+    } else {
+      ++dropped;
+      if (dist[i] > worstRejectedM) {
+        worstRejectedM = dist[i];
+      }
+    }
+  }
+  est.outlierSamples = dropped;
+  est.rejectedM = worstRejectedM;
+
+  // --- 3) An inconsistent / insufficient set produces NO anchor -------------
+  double spread = 0.0;
+  double maxRadius = 0.0;
+  for (uint8_t i = 0; i < st.count; ++i) {
+    if (!keep[i]) {
+      continue;
+    }
+    if (dist[i] > maxRadius) {
+      maxRadius = dist[i];
+    }
+    for (uint8_t j = static_cast<uint8_t>(i + 1); j < st.count; ++j) {
+      if (!keep[j]) {
+        continue;
+      }
+      const double d = haversineMeters(st.sample[i].lat, st.sample[i].lon,
+                                       st.sample[j].lat, st.sample[j].lon);
+      if (d > spread) {
+        spread = d;
+      }
+    }
+  }
+  est.spreadM = spread;
+  est.maxRadiusM = maxRadius;
+  est.keptSamples = kept;
+
+  if (kept < th.minKept || spread > th.maxSpreadM) {
+    // Honest failure: the window is DISCARDED (no point is guessed) so a fresh
+    // set of distinct samples can be gathered. The dropped count stays visible.
+    const uint16_t merged = static_cast<uint16_t>(st.outliers) + dropped;
+    st.outliers = clampToU8(merged);
+    resetAnchorWindow(st);
+    est.outcome = AnchorOutcome::InsufficientSet;
+    return est;
+  }
+
+  // --- 4) HDOP-weighted mean in LOCAL METRIC coordinates (bounded weights) ---
+  double w[kMaxAnchorSamples];
+  double totalW = 0.0;
+  for (uint8_t i = 0; i < st.count; ++i) {
+    if (!keep[i]) {
+      w[i] = 0.0;
+      continue;
+    }
+    double h = st.sample[i].hdop;
+    if (!(h > 0.0)) {
+      h = th.hdopCeil;  // unknown quality gets the LEAST influence, never more
+    }
+    if (h < th.hdopFloor) {
+      h = th.hdopFloor;
+    }
+    if (h > th.hdopCeil) {
+      h = th.hdopCeil;
+    }
+    w[i] = 1.0 / (h * h);
+    totalW += w[i];
+  }
+  if (!(totalW > 0.0)) {
+    resetAnchorWindow(st);
+    est.outcome = AnchorOutcome::InsufficientSet;
+    return est;
+  }
+
+  double share[kMaxAnchorSamples];
+  for (uint8_t i = 0; i < st.count; ++i) {
+    share[i] = keep[i] ? (w[i] / totalW) : 0.0;
+  }
+  // Cap every share and redistribute the surplus proportionally. Each pass caps
+  // at least one share and the redistribution conserves the total (1.0), so the
+  // loop is bounded and a stable solution always exists because
+  // minKept x maxWeightFraction >= 1. A single outstanding fix can therefore
+  // never dominate the anchor.
+  const double cap =
+      th.maxWeightFraction > 0.0 ? th.maxWeightFraction : 1.0;
+  for (uint8_t pass = 0; pass < kMaxAnchorSamples; ++pass) {
+    double surplus = 0.0;
+    uint8_t capped = 0;
+    for (uint8_t i = 0; i < st.count; ++i) {
+      if (keep[i] && share[i] > cap) {
+        surplus += share[i] - cap;
+        share[i] = cap;
+        ++capped;
+      }
+    }
+    if (capped == 0) {
+      break;
+    }
+    double room = 0.0;
+    for (uint8_t i = 0; i < st.count; ++i) {
+      if (keep[i] && share[i] < cap) {
+        room += share[i];
+      }
+    }
+    if (!(room > 0.0)) {
+      break;  // unreachable while kept >= minKept (cap x minKept >= 1)
+    }
+    for (uint8_t i = 0; i < st.count; ++i) {
+      if (keep[i] && share[i] < cap) {
+        share[i] += surplus * (share[i] / room);
+      }
+    }
+  }
+
+  double dEastM = 0.0;
+  double dNorthM = 0.0;
+  for (uint8_t i = 0; i < st.count; ++i) {
+    if (!keep[i]) {
+      continue;
+    }
+    double e = 0.0;
+    double nn = 0.0;
+    localMetres(st.sample[i].lat, st.sample[i].lon, centreLat, centreLon, e, nn);
+    dEastM += share[i] * e;
+    dNorthM += share[i] * nn;
+  }
+  const double mPerDegLon =
+      kMetresPerDegreeLat * std::cos(centreLat * kDegToRadLocal);
+  const double outLat = centreLat + dNorthM / kMetresPerDegreeLat;
+  const double outLon = (std::fabs(mPerDegLon) > 1e-6)
+                            ? (centreLon + dEastM / mPerDegLon)
+                            : centreLon;
+
+  st.hasAnchor = true;
+  st.anchorLat = outLat;
+  st.anchorLon = outLon;
+  outAnchorLat = outLat;
+  outAnchorLon = outLon;
+
+  // HDOP summary of the KEPT samples (diagnostics only; no coordinate).
+  double hMin = -1.0;
+  double hMax = -1.0;
+  double hSum = 0.0;
+  uint8_t hN = 0;
+  for (uint8_t i = 0; i < st.count; ++i) {
+    if (!keep[i]) {
+      continue;
+    }
+    const double h = st.sample[i].hdop;
+    if (h > 0.0) {
+      if (hMin < 0.0 || h < hMin) {
+        hMin = h;
+      }
+      if (h > hMax) {
+        hMax = h;
+      }
+      hSum += h;
+      ++hN;
+    }
+  }
+  est.hdopMin = hMin;
+  est.hdopMax = hMax;
+  est.hdopMean = hN > 0 ? (hSum / static_cast<double>(hN)) : -1.0;
+  est.anchorLat = outLat;
+  est.anchorLon = outLon;
+  est.outcome = AnchorOutcome::Established;
+  return est;
 }
 
 }  // namespace trackpolicy

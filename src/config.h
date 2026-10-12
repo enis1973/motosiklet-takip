@@ -299,6 +299,41 @@ constexpr double   TRACK_LOOP_PAIR_MIN_M            = 15.0;  // min confirming s
 constexpr double   TRACK_LOOP_CLUSTER_MAX_M         = 20.0;  // relocation cluster
 constexpr double   TRACK_LOOP_MOVING_EXIT_KMH       = 1.5;   // derived speed (calm)
 
+// --- Initial ANCHOR estimation (see trackpolicy::AnchorThresholds) ----------
+// The FIRST anchor is estimated from FIVE quality samples that belong to FIVE
+// DISTINCT GNSS times -- a repeated timestamp is never counted twice -- instead
+// of the median of three samples that could all come from one short window. The
+// estimate is robust and weighted:
+//   * the centre is the per-axis MEDIAN, so one wild fix cannot drag it;
+//   * a sample further from that centre than BOTH TRACK_ANCHOR_OUTLIER_FLOOR_M
+//     and TRACK_ANCHOR_MAD_K x (the median distance) is dropped as an outlier;
+//   * at least TRACK_ANCHOR_MIN_KEPT consistent samples are required; otherwise
+//     NO anchor is produced at all (an honest failure, never a guessed point);
+//   * the anchor is the HDOP-WEIGHTED mean of the kept samples, computed in
+//     local metres. The weights are bounded THREE times: every HDOP is clamped
+//     to [TRACK_ANCHOR_HDOP_FLOOR, TRACK_ANCHOR_HDOP_CEIL], the shares are
+//     normalised, and no single sample may carry more than
+//     TRACK_ANCHOR_MAX_WEIGHT_FRACTION of the total weight.
+// ONE window is bounded in TIME (TRACK_ANCHOR_WINDOW_MS) and in samples (the
+// goal); a window that never becomes consistent is discarded and restarted, so
+// the anchor can never be assembled from an endless dribble of samples.
+//
+// WHY THESE NUMBERS: the anchor only has to place a PARKED motorcycle well
+// inside the 35 m stationary radius, so every threshold is TIED TO THAT RADIUS
+// (the outlier floor is far below it, the spread cap a little above it) rather
+// than to any claim about absolute accuracy. Averaging removes part of the
+// RANDOM error only: a SYSTEMATIC error shared by every sample (a constant
+// multipath bias, an antenna offset, a wrong datum) survives averaging intact.
+constexpr uint8_t  TRACK_ANCHOR_SAMPLE_GOAL         = 5;      // distinct GNSS times
+constexpr uint8_t  TRACK_ANCHOR_MIN_KEPT            = 3;      // consistent samples
+constexpr double   TRACK_ANCHOR_OUTLIER_FLOOR_M     = 5.0;    // below: never outlier
+constexpr double   TRACK_ANCHOR_MAD_K               = 3.0;    // d > K x median dist
+constexpr double   TRACK_ANCHOR_MAX_SPREAD_M        = 60.0;   // kept-set sanity bound
+constexpr double   TRACK_ANCHOR_HDOP_FLOOR          = 0.8;    // weight=1/clamp(hdop)^2
+constexpr double   TRACK_ANCHOR_HDOP_CEIL           = 5.0;    // ... bounded weights
+constexpr double   TRACK_ANCHOR_MAX_WEIGHT_FRACTION = 0.5;    // no sample dominates
+constexpr uint32_t TRACK_ANCHOR_WINDOW_MS           = 900000; // <= 15 min per window
+
 // --- Laptop-provided UTC over the USB console (bounded; no Wi-Fi/NTP) --------
 // The firmware prints the token "TIME_REQUEST" on the USB console and waits a
 // BOUNDED time for ONE message "TIME:<epoch>" from the operator's laptop (see

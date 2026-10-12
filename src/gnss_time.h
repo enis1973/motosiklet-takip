@@ -36,6 +36,26 @@ bool gnssUtcToEpoch(const std::string& date,
                     const std::string& time,
                     uint32_t& outEpoch);
 
+// Hard cap on the samples ONE bounded acquisition can hand out. The anchor
+// estimator keeps its own cap (trackpolicy::kMaxAnchorSamples); both are 10 so a
+// single acquisition can always satisfy one whole estimator window.
+constexpr uint8_t kMaxQualitySamples = 10;
+
+// ONE quality sample whose POSITION and QUALITY come from the SAME
+// AT+CGNSSINFO answer (never a position from one command paired with the quality
+// of another). `epoch` is the GNSS UTC of this sample; a sample whose GNSS time
+// could not be validated is never handed out, because samples from the same
+// GNSS time may not be counted twice.
+struct QualitySample {
+  double latitude = 0.0;
+  double longitude = 0.0;
+  uint32_t epoch = 0;
+  double hdop = 0.0;   // 0 = the answer carried no usable HDOP
+  int fixMode = -1;    // 3 = 3D (documented encoding)
+  int satsUsed = -1;
+  bool timeFromCgnss = false;  // the UTC came from the SAME CGNSSINFO answer
+};
+
 struct Plan {
   uint32_t maxWaitMs = 120000;      // HARD cap for the WHOLE search (<= 120 s)
   uint32_t pollIntervalMs = 2000;   // pause between AT+CGPSINFO polls
@@ -70,6 +90,22 @@ struct Plan {
   int    qualityMinSats = 6;        // total satellites used >= 6
   double qualityMaxHdop = 2.5;
   double qualityMaxPdop = 4.0;
+
+  // How many MATCHED quality samples ONE bounded acquisition should collect.
+  // The DEFAULT (1) preserves the original single-fix behaviour used by the
+  // one-shot tests. A caller that needs an anchor sets this to its sample goal
+  // (5), and the acquisition keeps polling -- inside the SAME bounded window --
+  // until it has that many DISTINCT GNSS times, the window expires, or the poll
+  // cannot continue. The samples are always taken from the same AT+CGNSSINFO
+  // answer as their quality, and a position that cannot be paired with its
+  // quality is REJECTED (counted) instead of being guessed. A sample must ALSO
+  // carry its OWN validated date/time: an answer whose date/time is MISSING or
+  // INVALID is refused (counted) rather than paired with the time of another
+  // command, so deduplication and the freshness check always run over the
+  // verified time of ONE measurement.
+  uint8_t  qualitySampleGoal = 1;
+  uint8_t  maxQualitySamples = kMaxQualitySamples;  // hard array cap
+  uint32_t sampleSpacingMs = 0;  // extra pause between two accepted samples
 
   // While the bounded search keeps waiting, emit ONE short, coordinate-free and
   // raw-free status line approximately this often (progress without a position
@@ -128,6 +164,18 @@ struct Result {
   double lastPdop = -1.0;             // -1 = not recognised
   double lastHdop = -1.0;             // -1 = not recognised
   std::string lastQualityReason;      // short, coordinate-free reason
+
+  // --- MATCHED quality samples (opt-in: Plan::qualitySampleGoal > 1) --------
+  // Each entry carries the position AND the quality AND the GNSS time of ONE
+  // AT+CGNSSINFO answer. The list is bounded and never contains two samples from
+  // the same GNSS time.
+  QualitySample samples[kMaxQualitySamples];
+  uint8_t sampleCount = 0;
+  uint32_t duplicateTimeSkipped = 0;  // a sample whose GNSS time was already held
+  uint32_t unmatchedRejected = 0;     // position/quality could not be paired
+  double sampleHdopMin = -1.0;        // over the collected samples (-1 = none)
+  double sampleHdopMax = -1.0;
+  int lastSamplesWanted = 1;          // Plan::qualitySampleGoal for this run
 
   // Coordinate-free / raw-free acquisition DIAGNOSTICS (NEVER a position and
   // NEVER a raw modem answer). These make a long wait explainable on the serial

@@ -856,7 +856,7 @@ GnssResult parseCgpsInfo(const std::string& response, GnssFix& out) {
 // GNSS (AT+CGNSSINFO)
 // ---------------------------------------------------------------------------
 
-CgnssInfo parseCgnssInfo(const std::string& response) {
+CgnssInfo parseCgnssInfo(const std::string& response, bool keepFix) {
   CgnssInfo out;
 
   std::string line;
@@ -903,13 +903,19 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
   char ns = 0;
   char ew = 0;
   size_t q = fields.size();
+  int form = 0;  // 1 = ddmm.mmmmm (documented), 2 = decimal degrees
   for (size_t i = 0; i + 3 < fields.size(); ++i) {
     // ddmm.mmmmm FIRST (the documented form). A build that reports DECIMAL
     // DEGREES is tried SECOND -- and a pair is accepted ONLY when BOTH
     // coordinates parse in the SAME form (a mixed pair is never guessed).
-    if (tryQuartetAt(fields, i, lat, ns, lon, ew) ||
-        tryQuartetAtDecimal(fields, i, lat, ns, lon, ew)) {
+    if (tryQuartetAt(fields, i, lat, ns, lon, ew)) {
       q = i;
+      form = 1;
+      break;
+    }
+    if (tryQuartetAtDecimal(fields, i, lat, ns, lon, ew)) {
+      q = i;
+      form = 2;
       break;
     }
   }
@@ -1088,6 +1094,26 @@ CgnssInfo parseCgnssInfo(const std::string& response) {
       out.hdop = hd;
       out.vdop =
           (fields.size() > q + 11 && asDop(fields[q + 11], vd)) ? vd : 0.0;
+      // OPT-IN: THIS one answer carried BOTH the validated position quartet and
+      // a recognised quality layout, so the position and the quality may be
+      // handed out together -- a caller never has to pair the position of one
+      // command with the quality of another. The <date>,<utc> fields sit at
+      // q+4/q+5 in every documented layout (the DOP trio trails exactly five
+      // fields after the quartet). A build that reported no date/time leaves
+      // `timePresent` false rather than inventing one.
+      if (keepFix) {
+        out.coordinateValid = true;
+        out.latitude = lat;
+        out.longitude = lon;
+        out.coordForm = form;
+        const std::string& dateField = fields[q + 4];
+        const std::string& timeField = fields[q + 5];
+        if (!dateField.empty() && !timeField.empty()) {
+          out.timePresent = true;
+          out.utcDate = dateField;
+          out.utcTime = timeField;
+        }
+      }
       return out;
     }
     // Coordinate-free DIAGNOSTIC: which field rejected the layout (INDEX only).

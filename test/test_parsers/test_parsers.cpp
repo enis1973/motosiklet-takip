@@ -543,6 +543,89 @@ static void test_gnss_course_accepts_any_finite_degrees_no_range_documented() {
 // The leading metadata fields vary between firmware builds, so the parser scans
 // for a valid <lat>,<N/S>,<long>,<E/W> quartet instead of assuming indices.
 // ===========================================================================
+// ===========================================================================
+// AT+CGNSSINFO opt-in POSITION/TIME retention. A caller that explicitly asks for
+// the fix receives the position AND the quality AND the UTC of the SAME answer --
+// never a position from one command paired with the quality of another. The
+// DEFAULT call retains nothing, so the module's privacy rule is unchanged.
+// ===========================================================================
+static void test_cgnssinfo_keeps_the_matched_position_when_asked() {
+  const std::string payload =
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n";
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(payload, /*keepFix=*/true);
+  TEST_ASSERT_TRUE(info.fix);
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_TRUE(info.coordinateValid);    // position + quality: ONE answer
+  TEST_ASSERT_EQUAL_INT(1, info.coordForm);  // ddmm.mmmmm: the documented form
+  TEST_ASSERT_TRUE(info.latitude > 40.999 && info.latitude < 41.001);
+  TEST_ASSERT_TRUE(info.longitude > 28.999 && info.longitude < 29.001);
+  TEST_ASSERT_TRUE(info.timePresent);
+  TEST_ASSERT_TRUE(info.utcDate == "010124");
+  TEST_ASSERT_TRUE(info.utcTime == "000000.0");
+}
+
+static void test_cgnssinfo_default_call_retains_no_position() {
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_FALSE(info.coordinateValid);  // the default keeps the privacy rule
+  TEST_ASSERT_FALSE(info.timePresent);
+  TEST_ASSERT_TRUE(info.latitude == 0.0);
+  TEST_ASSERT_TRUE(info.longitude == 0.0);
+}
+
+static void test_cgnssinfo_keeps_the_decimal_form_position() {
+  // The DECIMAL-degree coordinate form must be retained just as well as ddmm.mmmm.
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,,05,10,41.0082736,N,29.0123456,E,010124,000000.0,50.6,"
+      "0.000,0.000,2.000,0.800,1.400\r\n",
+      /*keepFix=*/true);
+  TEST_ASSERT_TRUE(info.qualityParsed);
+  TEST_ASSERT_TRUE(info.coordinateValid);
+  TEST_ASSERT_EQUAL_INT(2, info.coordForm);  // decimal degrees
+  TEST_ASSERT_TRUE(info.latitude > 41.0082 && info.latitude < 41.0083);
+  TEST_ASSERT_TRUE(info.longitude > 29.0123 && info.longitude < 29.0124);
+  TEST_ASSERT_TRUE(info.timePresent);
+}
+
+static void test_cgnssinfo_no_position_is_retained_without_a_known_layout() {
+  // A VALID quartet whose payload is not one of the documented layouts: the
+  // quality stays unrecognised, so NO position may be handed out -- it could
+  // never be paired with a quality check.
+  const parsers::CgnssInfo info = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,14,4100.0000,N,02900.0000,E,010124,000000.0,50.6,0.000,"
+      "0.000,2.000,0.800,1.400\r\n",
+      /*keepFix=*/true);
+  TEST_ASSERT_TRUE(info.fix);               // the quartet itself is valid
+  TEST_ASSERT_FALSE(info.qualityParsed);    // ... but the layout is NOT supported
+  TEST_ASSERT_FALSE(info.coordinateValid);  // so NOTHING may be paired
+  TEST_ASSERT_FALSE(info.timePresent);
+}
+
+static void test_cgnssinfo_keepfix_changes_nothing_else() {
+  const std::string payload =
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n";
+  const parsers::CgnssInfo plain = parsers::parseCgnssInfo(payload);
+  const parsers::CgnssInfo kept = parsers::parseCgnssInfo(payload, true);
+  // The parsing RESULT and every diagnostic are identical either way.
+  TEST_ASSERT_EQUAL_INT(plain.fieldCount, kept.fieldCount);
+  TEST_ASSERT_EQUAL_INT(plain.quartetIndex, kept.quartetIndex);
+  TEST_ASSERT_EQUAL_INT(plain.fixMode, kept.fixMode);
+  TEST_ASSERT_EQUAL_INT(plain.satsUsed, kept.satsUsed);
+  TEST_ASSERT_TRUE(plain.pdop == kept.pdop);
+  TEST_ASSERT_TRUE(plain.hdop == kept.hdop);
+  TEST_ASSERT_TRUE(plain.diag == kept.diag);
+  std::string r1;
+  std::string r2;
+  TEST_ASSERT_TRUE(parsers::cgnssQualityAccepted(plain, 3, 6, 2.5, 4.0, r1));
+  TEST_ASSERT_TRUE(parsers::cgnssQualityAccepted(kept, 3, 6, 2.5, 4.0, r2));
+  TEST_ASSERT_TRUE(r1 == r2);
+}
+
+// ===========================================================================
 static void test_cgnssinfo_missing_line_is_reported_absent() {
   const parsers::CgnssInfo info = parsers::parseCgnssInfo("OK\r\n");
   TEST_ASSERT_FALSE(info.present);
@@ -2414,6 +2497,11 @@ int main(int, char**) {
   RUN_TEST(test_cgnssinfo_decimal_degrees_signs_and_bounds);
   RUN_TEST(test_cgnssinfo_mixed_coordinate_forms_are_rejected);
   RUN_TEST(test_cgnssinfo_broken_decimal_degrees_are_rejected);
+  RUN_TEST(test_cgnssinfo_keeps_the_matched_position_when_asked);
+  RUN_TEST(test_cgnssinfo_default_call_retains_no_position);
+  RUN_TEST(test_cgnssinfo_keeps_the_decimal_form_position);
+  RUN_TEST(test_cgnssinfo_no_position_is_retained_without_a_known_layout);
+  RUN_TEST(test_cgnssinfo_keepfix_changes_nothing_else);
   RUN_TEST(test_nmea_gsv_counts_unique_in_view_satellites);
   RUN_TEST(test_nmea_in_view_total_sums_across_constellations);
   RUN_TEST(test_nmea_gb_and_bd_share_one_beidou_key);

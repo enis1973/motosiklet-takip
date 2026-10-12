@@ -243,9 +243,29 @@ struct CgnssInfo {
   double pdop = 0.0;
   double hdop = 0.0;
   double vdop = 0.0;
+
+  // --- OPT-IN position/time retention of THIS SAME answer -------------------
+  // Filled ONLY when parseCgnssInfo() is called with keepFix == true, and ONLY
+  // when THIS ONE answer produced BOTH a validated position quartet AND a
+  // recognised quality layout. A position taken from one command can therefore
+  // never be paired with the quality of a DIFFERENT command: either the caller
+  // gets both from this measurement, or it gets neither. The default call
+  // (keepFix == false) retains nothing, so the module's existing privacy rule is
+  // unchanged. Nothing here is ever logged; a coordinate is copied out ONLY for
+  // a caller that explicitly asked for it (the anchor estimator).
+  bool coordinateValid = false;  // the quartet below belongs to THIS answer
+  double latitude = 0.0;         // decimal degrees (both documented forms)
+  double longitude = 0.0;        // decimal degrees
+  int coordForm = 0;             // 0 none, 1 = ddmm.mmmmm, 2 = decimal degrees
+  bool timePresent = false;      // <date> and <utc> were both reported
+  std::string utcDate;           // ddmmyy, exactly as reported (NOT a position)
+  std::string utcTime;           // hhmmss[.sss], exactly as reported
 };
 
-CgnssInfo parseCgnssInfo(const std::string& response);
+// `keepFix` (default false) asks the parser to also copy THIS answer's validated
+// position and UTC fields out (see the fields above). The quality rules, the
+// accepted coordinate forms and the diagnostics are IDENTICAL either way.
+CgnssInfo parseCgnssInfo(const std::string& response, bool keepFix = false);
 
 // Initial position-quality gate (manual §24.2.12). A fix is accepted only when
 // the layout was recognised, the mode is at least `minFixMode` (3 = 3D), the

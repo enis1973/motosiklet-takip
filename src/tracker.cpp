@@ -143,6 +143,18 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   gp.resyncTimeoutMs = cfg.gnssResyncTimeoutMs;
   gp.resyncTries = cfg.gnssResyncTries;
   gp.captureFix = true;  // this module needs the position
+  // Collect the MATCHED quality samples ONE anchor window needs, inside the SAME
+  // bounded acquisition: five distinct GNSS times must not cost five separate
+  // (10-minute) attempts. The array cap is the estimator's own hard bound.
+  // ONE verified sample per bounded call. It is handed to the PERSISTENT
+  // estimator IMMEDIATELY (below), and the NEXT call collects the next distinct
+  // GNSS time. Waiting for all `cfg.anchor.sampleGoal` samples inside ONE call
+  // would hold every already-collected sample until the whole acquisition budget
+  // (10 min) ran out -- exactly in the poor-quality conditions where samples are
+  // scarce. The "5 DISTINCT GNSS times" rule is enforced ACROSS calls by the
+  // estimator, never by one call's budget.
+  gp.qualitySampleGoal = 1;
+  gp.maxQualitySamples = trackpolicy::kMaxAnchorSamples;
 
   gnsstime::Result gr;
   gnsstime::run(at, now, delay, gp, gr, onStage, ctx);
@@ -177,6 +189,119 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.gnssRecoveryUsed = true;
   }
 
+  // Anchor-estimation counters are surfaced on EVERY cycle (also when the cycle
+  // ends before the anchor step), so a device that can never pair a position with
+  // its quality -- or that keeps re-reading ONE GNSS time -- says so out loud
+  // instead of looking like a silent "no fix".
+  st.anchorSamplesAccepted += gr.sampleCount;
+  st.anchorDuplicates += gr.duplicateTimeSkipped;
+  st.anchorUnmatched += gr.unmatchedRejected;
+
+  // --- Feed the MATCHED samples into the PERSISTENT estimator IMMEDIATELY -----
+  // This happens BEFORE the desync / "no valid fix" guards and BEFORE TLS
+  // provisioning, the startup web-root check and the cadence / freshness gates.
+  // A matched sample is the most expensive thing this firmware produces (a fresh
+  // GNSS time plus a quality-gated AT+CGNSSINFO answer inside a bounded window):
+  // feeding it only at the anchor step would silently DISCARD every sample of a
+  // cycle that failed LATER for an unrelated, transient reason. The anchor is
+  // therefore final the moment its window completes, whatever happens next in
+  // that same cycle. Feeding stops once the anchor exists (it could not change
+  // it), so the movement policy keeps ownership of the anchor from then on.
+  if (!st.anchor.hasAnchor && gr.sampleCount > 0) {
+    double aLat = 0.0;
+    double aLon = 0.0;
+    trackpolicy::AnchorEstimate est;
+    const uint16_t repeatsBefore = st.anchor.duplicates;
+    for (uint8_t i = 0; i < gr.sampleCount; ++i) {
+      trackpolicy::AnchorSample smp;
+      smp.lat = gr.samples[i].latitude;
+      smp.lon = gr.samples[i].longitude;
+      smp.epoch = gr.samples[i].epoch;
+      smp.hdop = gr.samples[i].hdop;
+      est = trackpolicy::feedAnchorSample(smp, now(), cfg.anchor, st.anchor,
+                                          aLat, aLon);
+      if (est.outcome == trackpolicy::AnchorOutcome::Established) {
+        // Seed the movement policy ONCE, at the moment the anchor becomes final;
+        // it is never overwritten by this estimator again.
+        st.movement.hasAnchor = true;
+        st.movement.anchorLat = aLat;
+        st.movement.anchorLon = aLon;
+        break;
+      }
+    }
+
+    // A repeat refused by the ESTIMATOR (the same GNSS time re-measured in a LATER
+    // call) is surfaced as well: `gr.duplicateTimeSkipped` only covers repeats
+    // inside ONE call, so a device that keeps re-reading one time would otherwise
+    // report "duplicates 0" forever.
+    if (st.anchor.duplicates > repeatsBefore) {
+      st.anchorDuplicates +=
+          static_cast<uint32_t>(st.anchor.duplicates - repeatsBefore);
+    }
+
+    st.lastAnchorKept = est.keptSamples;
+    st.lastAnchorOutliers = est.outlierSamples;
+    st.lastAnchorSpreadM = est.spreadM;
+    st.lastAnchorHdopMin = est.hdopMin;
+    st.lastAnchorHdopMean = est.hdopMean;
+    st.lastAnchorHdopMax = est.hdopMax;
+
+    // Coordinate-free progress or an HONEST failure (never a guessed coordinate).
+    char note[224];
+    switch (est.outcome) {
+      case trackpolicy::AnchorOutcome::Established:
+        st.lastAnchorOutcome = "ESTABLISHED";
+        std::snprintf(
+            note, sizeof(note),
+            "anchor established: HDOP-weighted mean of %u consistent quality "
+            "fixes (outliers %u, spread %.1f m, hdop min/mean/max "
+            "%.1f/%.1f/%.1f)",
+            static_cast<unsigned>(est.keptSamples),
+            static_cast<unsigned>(est.outlierSamples), est.spreadM, est.hdopMin,
+            est.hdopMean, est.hdopMax);
+        reportStage(onStage, ctx, note);
+        break;
+      case trackpolicy::AnchorOutcome::InsufficientSet:
+        st.lastAnchorOutcome = "INSUFFICIENT";
+        ++st.anchorDiscards;
+        std::snprintf(
+            note, sizeof(note),
+            "anchor NOT built: only %u of %u distinct samples were consistent "
+            "(outliers %u, spread %.1f m > %.1f m); window DISCARDED, a fresh "
+            "one starts -- no anchor is guessed",
+            static_cast<unsigned>(est.keptSamples),
+            static_cast<unsigned>(est.acceptedSamples),
+            static_cast<unsigned>(est.outlierSamples), est.spreadM,
+            cfg.anchor.maxSpreadM);
+        reportStage(onStage, ctx, note);
+        break;
+      case trackpolicy::AnchorOutcome::WindowExpired:
+        st.lastAnchorOutcome = "EXPIRED";
+        ++st.anchorDiscards;
+        std::snprintf(
+            note, sizeof(note),
+            "anchor window EXPIRED after %lu min without a consistent set (%u "
+            "distinct samples); window DISCARDED, a fresh one starts",
+            static_cast<unsigned long>(cfg.anchor.windowMs / 60000u),
+            static_cast<unsigned>(est.acceptedSamples));
+        reportStage(onStage, ctx, note);
+        break;
+      case trackpolicy::AnchorOutcome::Collecting:
+      default:
+        st.lastAnchorOutcome = "COLLECTING";
+        std::snprintf(
+            note, sizeof(note),
+            "anchor building: %u/%u distinct quality samples (duplicates %lu, "
+            "unmatched %lu) -- no anchor yet, nothing is sent",
+            static_cast<unsigned>(st.anchor.count),
+            static_cast<unsigned>(cfg.anchor.sampleGoal),
+            static_cast<unsigned long>(st.anchorDuplicates),
+            static_cast<unsigned long>(st.anchorUnmatched));
+        reportStage(onStage, ctx, note);
+        break;
+    }
+  }
+
   if (at.desynchronized() || gr.desynced) {
     st.desynced = true;
     st.lastReason = "AT channel desynchronised during GNSS acquisition";
@@ -207,6 +332,20 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   st.refEpoch = gr.epochUtc;
   st.refMs = now();
   st.lastFixEpoch = gr.epochUtc;
+
+  // --- 3b) No anchor yet -> do NOT spend this cycle on the SEND preparation ---
+  // While the anchor is still being assembled there is nothing to send, so TLS
+  // provisioning and the startup web-root check are NOT repeated here: they would
+  // only delay the next sample (each of them is several AT round-trips, the root
+  // check a whole HTTPS GET). The cycle returns at once and the next call takes
+  // the next distinct sample. The two steps still run -- exactly once -- on the
+  // cycle in which the anchor finally exists.
+  if (!st.anchor.hasAnchor) {
+    st.lastMovementDecision = "PENDING-ANCHOR";
+    st.lastReason = "estimating the first anchor from matched quality samples";
+    ++st.skipCount;
+    return Step::FixUnavailable;  // nothing is sent until an anchor exists
+  }
 
   // --- 4) Provision the TLS context ONCE from the trusted UTC --------------
   if (!st.contextVerified) {
@@ -313,29 +452,11 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   mth.clusterMaxM = cfg.clusterMaxM;
   mth.movingExitKmh = cfg.movingExitKmh;
 
-  // --- 7a) FIRST anchor: median of THREE quality fixes (never a single fix) --
-  // A position that failed the quality gate never reaches here (gnss_time only
-  // returns quality fixes), so every fix below is a vetted sample.
-  if (!st.anchorBuild.hasAnchor) {
-    double aLat = 0.0;
-    double aLon = 0.0;
-    if (!trackpolicy::buildAnchor(mf, cfg.anchorRadiusM, st.anchorBuild, aLat,
-                                  aLon)) {
-      char note[80];
-      std::snprintf(note, sizeof(note), "anchor building: %u/3 quality fixes",
-                    static_cast<unsigned>(st.anchorBuild.count));
-      reportStage(onStage, ctx, note);
-      st.lastMovementDecision = "PENDING-ANCHOR";
-      st.lastReason = "building the first anchor from quality fixes";
-      ++st.skipCount;
-      return Step::FixUnavailable;  // nothing is sent until an anchor exists
-    }
-    // Seed the movement state with the median anchor.
-    st.movement.hasAnchor = true;
-    st.movement.anchorLat = aLat;
-    st.movement.anchorLon = aLon;
-    reportStage(onStage, ctx, "anchor established (median of 3 quality fixes)");
-  }
+  // --- 7a) The anchor exists (checked already in 3b) -------------------------
+  // The samples were fed into the PERSISTENT estimator right after the
+  // acquisition, and the 3b guard above returned early while no anchor existed,
+  // so reaching this point means the anchor is final AND its movement seed is in
+  // place -- even when it became final in an EARLIER cycle that failed later.
 
   const trackpolicy::MovementResult mr =
       trackpolicy::evaluateMovement(mf, mth, st.movement);
@@ -424,6 +545,16 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.consecutiveFailures = 0;
     st.lastReason = "the server accepted the position (HTTP " +
                     std::to_string(pr.status) + ")";
+    // The HTTP result of THIS send, coordinate-free: never the URL, never a body.
+    {
+      char sr[112];
+      std::snprintf(sr, sizeof(sr),
+                    "send result: HTTP %d accepted (attempt %lu, accepted %lu)",
+                    st.lastHttpStatus,
+                    static_cast<unsigned long>(st.attemptCount),
+                    static_cast<unsigned long>(st.successCount));
+      reportStage(onStage, ctx, sr);
+    }
     return Step::Sent;
   }
 
@@ -432,6 +563,15 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   }
   st.lastReason =
       pr.reason.empty() ? "the position request failed" : pr.reason;
+  {
+    char sr[112];
+    std::snprintf(sr, sizeof(sr),
+                  "send result: HTTP %d NOT accepted (attempt %lu, failures %u)",
+                  st.lastHttpStatus,
+                  static_cast<unsigned long>(st.attemptCount),
+                  static_cast<unsigned>(st.consecutiveFailures));
+    reportStage(onStage, ctx, sr);
+  }
   return Step::BackoffWait;
 }
 

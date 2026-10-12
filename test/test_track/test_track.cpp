@@ -329,25 +329,16 @@ trackpolicy::MovementFix mvOffset(double baseLat, double baseLon, double eastM,
 // are NOT about anchor building can exercise a single cycle. The anchor-builder
 // path has its own tests.
 void seedAnchor(tracker::Status& st) {
-  st.anchorBuild.hasAnchor = true;
-  st.anchorBuild.anchorLat = 41.0;
-  st.anchorBuild.anchorLon = 29.0;
+  // The estimator is NOT exercised here: seed an already-established anchor so
+  // the movement/send tests can drive ONE cycle. The estimation itself is
+  // covered by the estimator tests and the tracker anchor tests below.
+  st.anchor.hasAnchor = true;
+  st.anchor.anchorLat = 41.0;
+  st.anchor.anchorLon = 29.0;
+  st.anchor.count = 5;
   st.movement.hasAnchor = true;
   st.movement.anchorLat = 41.0;
   st.movement.anchorLon = 29.0;
-}
-
-// A +CGPSINFO answer: lat 41.000000, lon 29.000000, 2024-01-01 00:00:00, speed 0
-// (the KML test's anchor point).
-const char* kCgpsAnchorA2024() {
-  return "+CGPSINFO: 4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,0.0\r\nOK\r\n";
-}
-
-// A ~15 m north DRIFT of the anchor with a NEW timestamp (00:01:00) and a NOISY
-// GNSS speed of 2.0 knots (= 3.7 km/h >= 3): still within the anchor radius, so it
-// MUST stay STATIONARY-ANCHORED (speed alone never moves the anchor).
-const char* kCgpsDriftB2024() {
-  return "+CGPSINFO: 4100.0081,N,02900.0000,E,010124,000100.0,52.0,2.0,0.0\r\nOK\r\n";
 }
 
 // TLS ctx 2 + CA + clock rules (needed only for the FIRST cycle of a boot).
@@ -359,26 +350,156 @@ void addTlsProvisionRules(ScriptedStream& s) {
   s.addRule("AT+CCLK?", "+CCLK: \"25/01/01,00:00:00+00\"\r\nOK\r\n");
 }
 
-// GNSS (engine ON, readiness answered by the fix) + HTTP 200 rules for ONE cycle
-// that does NOT provision TLS and does NOT re-check the root (a later cycle).
-void addTrackCycleRules(ScriptedStream& s, const char* cgpsLine) {
+// ONE cycle whose MATCHED answer reports a ~15 m north DRIFT of the anchor at a
+// NEW GNSS time (00:01:00) with a NOISY GNSS speed of 2.0 knots (= 3.7 km/h >= 3)
+// and a good HDOP. The drift is INSIDE the 35 m anchor radius, so it MUST stay
+// STATIONARY-ANCHORED: the ANCHOR is reported with the new timestamp and the
+// drifting coordinate is never sent (the noisy speed alone never moves a fix).
+void addDriftCycleRules(ScriptedStream& s) {
   s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
   s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
   s.addRule("AT+HTTPINIT", "OK\r\n");
   s.addRule("AT+HTTPPARA", "OK\r\n");
   s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
   s.addRule("AT+HTTPTERM", "OK\r\n");
+  addTlsProvisionRules(s);
   s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
-  s.addRule("AT+CGPSINFO", cgpsLine);
-  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());
+  // 000100 = 00:01:00 (+60 s). In ddmm.mmmm, 4100.0081 N is 41 deg 00.0081 min =
+  // 41.000135 deg = ~15.0 m north of the synthetic base point (4100.0000 N).
+  s.addRule("AT+CGPSINFO",
+            "+CGPSINFO: 4200.0000,N,03000.0000,E,010124,000100.0,50.0,2.0,0.0\r\nOK\r\n");
+  s.addRule("AT+CGNSSINFO",
+            "+CGNSSINFO: 3,12,4,2,4100.0081,N,02900.0000,E,010124,000100.0,50.0,"
+            "0.0,0.0,1.5,1.0,1.2\r\nOK\r\n");
   s.addRule("ATE0", "OK\r\n");
   s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 }
 
-// FIRST cycle: TLS ctx 2 + root + a fix + HTTP 200 (the full proven path).
-void addFirstCycleRules(ScriptedStream& s, const char* cgpsLine) {
+// --- Distinct-GNSS-time fixtures for the ANCHOR path ------------------------
+// The anchor estimator requires DISTINCT GNSS times, so these helpers build a
+// +CGPSINFO / +CGNSSINFO pair whose UTC can be varied per poll. EVERY coordinate
+// below is SYNTHETIC (the one synthetic point the other fixtures already use);
+// no real reference position is embedded in this project.
+constexpr double kBaseLat = 41.0;
+constexpr double kBaseLon = 29.0;
+constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+
+struct ScriptedSample {
+  double eastM = 0.0;
+  double northM = 0.0;
+  double hdop = 1.0;
+};
+
+// Seconds-of-day -> the documented hhmmss form. A naive "%06d" is WRONG past 59 s
+// (60 s would become "000060" = 00:00:60, an impossible time the fixture must
+// never produce).
+std::string hhmmss(int secondOfDay) {
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%02d%02d%02d", (secondOfDay / 3600) % 24,
+                (secondOfDay / 60) % 60, secondOfDay % 60);
+  return std::string(buf);
+}
+
+// A +CGPSINFO answer with a VALID but deliberately WRONG position (42 N / 30 E)
+// and the given UTC second (010124 = 2024-01-01). It acts ONLY as the
+// fix-presence probe: the anchor must come from the MATCHED +CGNSSINFO position,
+// never from this one -- which is exactly what the assertions below prove.
+std::string cgpsProbeAt(int secondOfDay) {
+  const std::string utcField = hhmmss(secondOfDay);
+  char buf[160];
+  std::snprintf(
+      buf, sizeof(buf),
+      "+CGPSINFO: 4200.0000,N,03000.0000,E,010124,%s.0,50.0,0.0,0.0\r\nOK\r\n",
+      utcField.c_str());
+  return std::string(buf);
+}
+
+// A MATCHED quality +CGNSSINFO (official STANDARD layout, q = 4): position =
+// the synthetic base point offset by (eastM, northM) metres, UTC = secondOfDay,
+// HDOP = hdop. `decimalForm` uses the decimal-degree coordinate form instead of
+// ddmm.mmmm, so BOTH documented forms stay covered.
+std::string cgnssMatchedAt(int secondOfDay, double eastM, double northM,
+                           double hdop, bool decimalForm = false) {
+  const double latDeg = kBaseLat + northM / 111320.0;
+  const double lonDeg =
+      kBaseLon + eastM / (111320.0 * std::cos(kBaseLat * kDegToRad));
+  char latField[24];
+  char lonField[24];
+  if (decimalForm) {
+    std::snprintf(latField, sizeof(latField), "%.6f", latDeg);
+    std::snprintf(lonField, sizeof(lonField), "%.6f", lonDeg);
+  } else {
+    // ddmm.mmmm means degrees*100 + MINUTES. Encoding `deg * 100` (treating the
+    // fractional degree as fractional minutes) is WRONG: it inflates every offset
+    // by a factor of 60.
+    const double latWhole = std::floor(latDeg);
+    const double lonWhole = std::floor(lonDeg);
+    std::snprintf(latField, sizeof(latField), "%09.4f",
+                  latWhole * 100.0 + (latDeg - latWhole) * 60.0);
+    std::snprintf(lonField, sizeof(lonField), "%010.4f",
+                  lonWhole * 100.0 + (lonDeg - lonWhole) * 60.0);
+  }
+  const std::string utcField = hhmmss(secondOfDay);
+  char buf[224];
+  std::snprintf(buf, sizeof(buf),
+                "+CGNSSINFO: 3,12,4,2,%s,N,%s,E,010124,%s.0,50.0,0.0,0.0,1.5,"
+                "%.2f,1.2\r\nOK\r\n",
+                latField, lonField, utcField.c_str(), hdop);
+  return std::string(buf);
+}
+
+// One cycle of rules that yields `n` MATCHED samples, each with its OWN GNSS time
+// (startSecond + i), plus the TLS/web-root/send path. Polls past the scripted
+// samples repeat one already-used time, so the acquisition cannot invent a new
+// sample and must end on its own bounded budget.
+void addAnchorCycleRules(ScriptedStream& s, const ScriptedSample* samples, int n,
+                         int startSecond, bool decimalForm = false,
+                         const char* cgnssOverride = nullptr,
+                         int sparePolls = 3) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
   addTlsProvisionRules(s);
-  addTrackCycleRules(s, cgpsLine);
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  for (int i = 0; i < n; ++i) {
+    s.addRule("AT+CGPSINFO", cgpsProbeAt(startSecond + i), 0, std::string(),
+              false, /*once=*/true);
+    s.addRule("AT+CGNSSINFO",
+              cgnssOverride != nullptr
+                  ? std::string(cgnssOverride)
+                  : cgnssMatchedAt(startSecond + i, samples[i].eastM,
+                                   samples[i].northM, samples[i].hdop,
+                                   decimalForm),
+              0, std::string(), false, /*once=*/true);
+  }
+  // SPARE answers with FURTHER distinct times: the GNSS readiness probes may
+  // consume answers BEFORE the poll loop starts, so the scripted samples must
+  // never be the only distinct times available.
+  const double sEast = (n > 0) ? samples[0].eastM : 0.0;
+  const double sNorth = (n > 0) ? samples[0].northM : 0.0;
+  const double sHdop = (n > 0) ? samples[0].hdop : 1.0;
+  for (int i = 0; i < sparePolls; ++i) {
+    const int sec = startSecond + n + i;
+    s.addRule("AT+CGPSINFO", cgpsProbeAt(sec), 0, std::string(), false,
+              /*once=*/true);
+    s.addRule("AT+CGNSSINFO",
+              cgnssOverride != nullptr
+                  ? std::string(cgnssOverride)
+                  : cgnssMatchedAt(sec, sEast, sNorth, sHdop, decimalForm),
+              0, std::string(), false, /*once=*/true);
+  }
+  // Anything past the scripted answers repeats the FIRST scripted time, so an
+  // extra poll can only ever be a DUPLICATE -- never an invented sample.
+  s.addRule("AT+CGPSINFO", cgpsProbeAt(startSecond));
+  s.addRule("AT+CGNSSINFO",
+            cgnssOverride != nullptr
+                ? std::string(cgnssOverride)
+                : cgnssMatchedAt(startSecond, 0.0, 0.0, 1.0, decimalForm));
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
 }
 
 tracker::Step runStep(ScriptedStream& s, const tracker::Config& cfg,
@@ -928,16 +1049,16 @@ static void test_recovery_desync_sends_no_power_command() {
   TEST_ASSERT_FALSE(st.gnssRecoveryUsed);  // no budget spent on a desynced channel
 }
 
-// After the ONE recovery makes the engine READY, the QUALITY-fix path must keep
-// working: the anchor is still built from THREE quality fixes (median) and the
-// next send happens -- with NO second power-cycle.
-static void test_recovery_then_quality_fix_builds_the_anchor() {
+// After the ONE recovery makes the engine READY, the quality path must keep
+// working: FIVE DISTINCT-GNSS-time matched samples build the anchor and the send
+// happens -- with NO second power-cycle.
+static void test_recovery_then_quality_samples_build_the_anchor() {
   tracker::Config cfg = testCfg();
   cfg.gnssAllowRecovery = true;
   tracker::Status st;  // fresh boot: NO seedAnchor
 
-  // Cycle 1: recovery runs (initial ON + both probes rejected), then a QUALITY
-  // fix arrives -> the FIRST anchor sample (1/3); nothing is sent yet.
+  // Cycle 1: recovery runs (initial ON + both probes rejected), then ONE matched
+  // quality sample arrives -> 1/5 distinct times; nothing is sent yet.
   ScriptedStream s1;
   addRecoverySuccessRules(s1);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable,
@@ -945,24 +1066,29 @@ static void test_recovery_then_quality_fix_builds_the_anchor() {
   TEST_ASSERT_TRUE(st.gnssRecoveryUsed);        // the ONE recovery ran
   TEST_ASSERT_FALSE(st.gnssRecoveryAvailable);  // and is spent
   TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(s1.tx(), "AT+CGNSSPWR=0"));
-  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);
-  TEST_ASSERT_EQUAL_UINT8(1u, st.anchorBuild.count);
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.anchor.count);
 
-  // Cycles 2-3: more quality fixes -> the MEDIAN anchor is built and reported.
-  ScriptedStream s2;
-  addTrackCycleRules(s2, kCgpsFixed2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable,
-                        (int)runStep(s2, cfg, st));
-  TEST_ASSERT_EQUAL_UINT8(2u, st.anchorBuild.count);
-
-  ScriptedStream s3;
-  addTrackCycleRules(s3, kCgpsFixed2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
+  // Cycles 2-5: ONE more DISTINCT GNSS time each -- the per-call goal is ONE, so
+  // the five-sample window is completed ACROSS calls and the recovery budget is
+  // never spent twice.
+  const ScriptedSample more[4] = {
+      {0.0, 0.0, 1.0}, {1.0, 0.0, 1.1}, {0.0, 1.0, 1.2}, {1.0, 1.0, 0.9}};
+  tracker::Step last = tracker::Step::FixUnavailable;
+  for (unsigned i = 0; i < 4; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &more[i], 1, static_cast<int>(1 + i),
+                        /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
+                        /*sparePolls=*/0);
+    last = runStep(si, cfg, st);
+    // The spent budget is never reset: no second power-cycle in later cycles.
+    TEST_ASSERT_EQUAL_UINT32(0u,
+                             (uint32_t)countOccurrences(si.tx(), "AT+CGNSSPWR=0"));
+  }
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)last);
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
   TEST_ASSERT_TRUE(st.movement.hasAnchor);
-
-  // The spent budget is never reset: no second power-cycle in later cycles.
-  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s2.tx(), "AT+CGNSSPWR=0"));
-  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s3.tx(), "AT+CGNSSPWR=0"));
 }
 
 // ===========================================================================
@@ -1098,32 +1224,201 @@ static void test_movement_invalid_speed_alone_is_not_movement() {
 }
 
 // ===========================================================================
-// Anchor builder: the FIRST anchor is the median of THREE close quality fixes
+// Initial anchor estimator: DISTINCT GNSS times, outlier rejection, bounded
+// weights, honest failure. Every coordinate below is SYNTHETIC.
 // ===========================================================================
-static void test_anchor_builder_needs_three_close_fixes() {
-  trackpolicy::AnchorBuilder b;
-  double lat = 0.0, lon = 0.0;
-  TEST_ASSERT_FALSE(trackpolicy::buildAnchor(mvFix(41.0, 29.0, false, 0.0), 35.0, b, lat, lon));
-  TEST_ASSERT_FALSE(trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 5.0, 0.0), 35.0, b, lat, lon));
-  TEST_ASSERT_FALSE(b.hasAnchor);
-  TEST_ASSERT_TRUE(trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 10.0, 0.0), 35.0, b, lat, lon));
-  TEST_ASSERT_TRUE(b.hasAnchor);
-  TEST_ASSERT_EQUAL_UINT8(3u, b.count);
-  // Median of {0, 5, 10} m east = 5 m east.
-  TEST_ASSERT_TRUE(lat < 41.0 + 0.001 && lat > 41.0 - 0.001);
-  TEST_ASSERT_TRUE(lon > 29.0);
+trackpolicy::AnchorSample anchorSamp(double northM, double eastM, uint32_t epoch,
+                                     double hdop = 1.0) {
+  trackpolicy::AnchorSample s;
+  s.lat = kBaseLat + northM / 111320.0;
+  s.lon = kBaseLon + eastM / (111320.0 * std::cos(kBaseLat * kDegToRad));
+  s.epoch = epoch;
+  s.hdop = hdop;
+  return s;
 }
 
-static void test_anchor_builder_resets_on_scatter() {
-  trackpolicy::AnchorBuilder b;
-  double lat = 0.0, lon = 0.0;
-  (void)trackpolicy::buildAnchor(mvFix(41.0, 29.0, false, 0.0), 35.0, b, lat, lon);
-  (void)trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 10.0, 0.0), 35.0, b, lat, lon);
-  // Third fix 100 m away -> spread > 35 -> window RESETS (count back to 1).
-  TEST_ASSERT_FALSE(
-      trackpolicy::buildAnchor(mvOffset(41.0, 29.0, 100.0, 0.0), 35.0, b, lat, lon));
-  TEST_ASSERT_FALSE(b.hasAnchor);
-  TEST_ASSERT_EQUAL_UINT8(1u, b.count);
+static void test_anchor_estimator_needs_five_distinct_times() {
+  trackpolicy::AnchorThresholds th;  // defaults: goal 5, minKept 3
+  trackpolicy::AnchorState stt;
+  double lat = 0.0;
+  double lon = 0.0;
+  trackpolicy::AnchorEstimate e;
+  // FOUR distinct GNSS times are NOT enough.
+  for (uint32_t i = 0; i < 4; ++i) {
+    e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 1000u + i), 0u, th, stt,
+                                      lat, lon);
+    TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::Collecting,
+                          (int)e.outcome);
+    TEST_ASSERT_FALSE(stt.hasAnchor);
+  }
+  TEST_ASSERT_EQUAL_UINT8(4u, e.acceptedSamples);
+  // The FIFTH distinct time establishes the anchor.
+  e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 1004u), 0u, th, stt, lat,
+                                    lon);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::Established, (int)e.outcome);
+  TEST_ASSERT_TRUE(stt.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(5u, e.acceptedSamples);
+  TEST_ASSERT_EQUAL_UINT8(5u, e.keptSamples);
+  TEST_ASSERT_EQUAL_UINT8(0u, e.outlierSamples);
+  TEST_ASSERT_EQUAL_DOUBLE(kBaseLat, lat);
+  TEST_ASSERT_EQUAL_DOUBLE(kBaseLon, lon);
+}
+
+static void test_anchor_estimator_never_counts_the_same_time_twice() {
+  trackpolicy::AnchorThresholds th;
+  trackpolicy::AnchorState stt;
+  double lat = 0.0;
+  double lon = 0.0;
+  trackpolicy::AnchorEstimate e;
+  // SIX feeds of ONE measurement (the same GNSS time) count ONCE: re-reading a
+  // fix is not new evidence and may not fake a five-sample cluster.
+  for (int i = 0; i < 6; ++i) {
+    e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 1000u), 0u, th, stt, lat,
+                                      lon);
+  }
+  TEST_ASSERT_FALSE(stt.hasAnchor);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::Collecting, (int)e.outcome);
+  TEST_ASSERT_EQUAL_UINT8(1u, e.acceptedSamples);
+  TEST_ASSERT_EQUAL_UINT8(5u, e.duplicateSamples);
+  // A sample with NO valid GNSS time can never prove a DISTINCT measurement.
+  e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 0u), 0u, th, stt, lat, lon);
+  TEST_ASSERT_EQUAL_UINT8(1u, e.acceptedSamples);
+  TEST_ASSERT_EQUAL_UINT8(1u, e.untimedSamples);
+  TEST_ASSERT_FALSE(stt.hasAnchor);
+}
+
+static void test_anchor_estimator_drops_an_outlier_without_being_dragged() {
+  trackpolicy::AnchorThresholds th;
+  trackpolicy::AnchorState stt;
+  double lat = 0.0;
+  double lon = 0.0;
+  // FOUR tight samples within 2 m plus ONE ~40 m east: the outlier must be
+  // dropped and the anchor must NOT be dragged towards it.
+  const double east[5] = {0.0, 2.0, -2.0, 0.0, 40.0};
+  const double north[5] = {0.0, 0.0, 0.0, 2.0, 0.0};
+  trackpolicy::AnchorEstimate e;
+  for (uint32_t i = 0; i < 5; ++i) {
+    e = trackpolicy::feedAnchorSample(anchorSamp(north[i], east[i], 2000u + i), 0u,
+                                      th, stt, lat, lon);
+  }
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::Established, (int)e.outcome);
+  TEST_ASSERT_EQUAL_UINT8(1u, e.outlierSamples);
+  TEST_ASSERT_EQUAL_UINT8(4u, e.keptSamples);
+  TEST_ASSERT_TRUE(e.rejectedM > 30.0);
+  // Without rejection the mean would sit 8 m east (40/5); it must stay under 3 m.
+  const double d = trackpolicy::haversineMeters(kBaseLat, kBaseLon, lat, lon);
+  TEST_ASSERT_TRUE(d < 3.0);
+}
+
+static void test_anchor_estimator_refuses_an_inconsistent_set() {
+  trackpolicy::AnchorThresholds th;
+  // This caller demands FOUR consistent samples (the default is three) so the
+  // "too few consistent samples" guard is REACHABLE: with the default goal 5 and
+  // minKept 3 the MAD rule mathematically keeps at least ceil(5/2) = 3 samples,
+  // so for the default configuration it is the SPREAD bound below that protects
+  // the anchor. Both guards are exercised here.
+  th.minKept = 4;
+  double lat = 0.0;
+  double lon = 0.0;
+  // (a) Three of five samples sit 30 m off while two sit on the centre: after the
+  // MAD rule only THREE consistent samples remain (< 4) -> NO anchor, DISCARDED.
+  trackpolicy::AnchorState st1;
+  const double eastA[5] = {0.0, 0.0, 30.0, 30.0, 30.0};
+  trackpolicy::AnchorEstimate e1;
+  for (uint32_t i = 0; i < 5; ++i) {
+    e1 = trackpolicy::feedAnchorSample(anchorSamp(0.0, eastA[i], 3000u + i), 0u, th,
+                                       st1, lat, lon);
+  }
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::InsufficientSet,
+                        (int)e1.outcome);
+  TEST_ASSERT_FALSE(st1.hasAnchor);
+  TEST_ASSERT_TRUE(e1.keptSamples < th.minKept);
+  TEST_ASSERT_EQUAL_UINT8(0u, st1.count);  // the window was DISCARDED
+
+  // (b) Five samples spread over ~200 m pass the MAD rule but violate the hard
+  // spread bound -> NO anchor either.
+  trackpolicy::AnchorState st2;
+  trackpolicy::AnchorEstimate e2;
+  for (uint32_t i = 0; i < 5; ++i) {
+    e2 = trackpolicy::feedAnchorSample(
+        anchorSamp(0.0, static_cast<double>(i) * 50.0, 4000u + i), 0u, th, st2, lat,
+        lon);
+  }
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::InsufficientSet,
+                        (int)e2.outcome);
+  TEST_ASSERT_FALSE(st2.hasAnchor);
+  TEST_ASSERT_TRUE(e2.spreadM > th.maxSpreadM);
+}
+
+static void test_anchor_estimator_expires_a_stale_window() {
+  trackpolicy::AnchorThresholds th;
+  th.windowMs = 10000;
+  trackpolicy::AnchorState stt;
+  double lat = 0.0;
+  double lon = 0.0;
+  trackpolicy::AnchorEstimate e = trackpolicy::feedAnchorSample(
+      anchorSamp(0.0, 0.0, 5000u), 0u, th, stt, lat, lon);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::Collecting, (int)e.outcome);
+  e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 5001u), 0u, th, stt, lat,
+                                    lon);
+  TEST_ASSERT_EQUAL_UINT8(2u, e.acceptedSamples);
+  // The third sample arrives AFTER the window budget: the stale window is
+  // DISCARDED and a FRESH one starts with this sample.
+  e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 5002u), 20000u, th, stt,
+                                    lat, lon);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::WindowExpired,
+                        (int)e.outcome);
+  TEST_ASSERT_FALSE(stt.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(1u, e.acceptedSamples);
+  TEST_ASSERT_EQUAL_UINT8(1u, stt.count);
+}
+
+static void test_anchor_estimator_bounds_the_window_by_sample_times() {
+  trackpolicy::AnchorThresholds th;
+  th.windowMs = 10000;  // 10 s of MEASURED time
+  trackpolicy::AnchorState stt;
+  double lat = 0.0;
+  double lon = 0.0;
+  trackpolicy::AnchorEstimate e = trackpolicy::feedAnchorSample(
+      anchorSamp(0.0, 0.0, 1000u), 0u, th, stt, lat, lon);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::Collecting, (int)e.outcome);
+  e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 1005u), 0u, th, stt, lat,
+                                    lon);
+  TEST_ASSERT_EQUAL_UINT8(2u, e.acceptedSamples);
+  // A third sample whose OWN verified time is 30 s later would make the window span
+  // 30 s > 10 s: the window is DISCARDED and restarted from THIS sample -- a
+  // late/old measurement never WIDENS the window it lands in.
+  e = trackpolicy::feedAnchorSample(anchorSamp(0.0, 0.0, 1030u), 0u, th, stt, lat,
+                                    lon);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::WindowExpired,
+                        (int)e.outcome);
+  TEST_ASSERT_EQUAL_UINT8(1u, e.acceptedSamples);
+  TEST_ASSERT_EQUAL_UINT8(1u, stt.count);
+  TEST_ASSERT_FALSE(stt.hasAnchor);
+}
+
+static void test_anchor_estimator_caps_one_samples_weight() {
+  trackpolicy::AnchorThresholds th;
+  trackpolicy::AnchorState stt;
+  double lat = 0.0;
+  double lon = 0.0;
+  // FOUR samples with a POOR HDOP (5.0) within 3 m of the base point plus ONE
+  // further north with a very GOOD HDOP (0.1). Unbounded weighting (1/hdop^2)
+  // would put ~91% of the weight on that ONE sample (~3.8 m north); the cap must
+  // limit it to half, so no single fix can dictate the anchor.
+  const double north[5] = {0.0, 1.0, 2.0, 3.0, 4.0};
+  const double hdop[5] = {5.0, 5.0, 5.0, 5.0, 0.1};
+  trackpolicy::AnchorEstimate e;
+  for (uint32_t i = 0; i < 5; ++i) {
+    e = trackpolicy::feedAnchorSample(anchorSamp(north[i], 0.0, 6000u + i, hdop[i]),
+                                      0u, th, stt, lat, lon);
+  }
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::AnchorOutcome::Established, (int)e.outcome);
+  TEST_ASSERT_EQUAL_UINT8(5u, e.keptSamples);
+  TEST_ASSERT_EQUAL_UINT8(0u, e.outlierSamples);
+  const double d = trackpolicy::haversineMeters(kBaseLat, kBaseLon, lat, lon);
+  TEST_ASSERT_TRUE(d <= 3.0);  // unbounded weighting would give ~3.8 m
+  TEST_ASSERT_TRUE(d >= 2.0);  // ... but the better sample still counts
 }
 
 static void test_movement_three_clustered_low_speed_relocates() {
@@ -1186,25 +1481,32 @@ static void test_tracker_stationary_reports_anchor_with_new_timestamp() {
   tracker::Config cfg = testCfg();
   tracker::Status st;
 
-  // Cycles 1-2: TWO close quality fixes accumulate, but no anchor exists yet ->
-  // nothing is sent (a single fix may never anchor).
-  ScriptedStream s1;
-  addFirstCycleRules(s1, kCgpsAnchorA2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s1, cfg, st));
-  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);
-  ScriptedStream s2;
-  addTrackCycleRules(s2, kCgpsAnchorA2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s2, cfg, st));
-  TEST_ASSERT_EQUAL_UINT8(2u, st.anchorBuild.count);
-
-  // Cycle 3: the THIRD close quality fix establishes the MEDIAN anchor (41.0,
-  // 29.0) and the very same point is reported STATIONARY-ANCHORED (the anchor).
-  ScriptedStream s3;
-  addTrackCycleRules(s3, kCgpsAnchorA2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
+  // Cycles 1-5: ONE DISTINCT-GNSS-time matched quality sample per call builds the
+  // anchor (never a single fix, and never one over-long acquisition), then the
+  // fixed point is reported STATIONARY-ANCHORED.
+  const ScriptedSample pts[5] = {{0.0, 0.0, 1.0},  {1.0, 0.0, 1.0},
+                                 {-1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
+                                 {0.0, -1.0, 1.0}};
+  tracker::Step lastStep = tracker::Step::FixUnavailable;
+  for (unsigned i = 0; i < 5; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &pts[i], 1, static_cast<int>(i),
+                        /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
+                        /*sparePolls=*/0);
+    lastStep = runStep(si, cfg, st);
+  }
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)lastStep);
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
   TEST_ASSERT_TRUE(st.movement.hasAnchor);
   TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
-  TEST_ASSERT_TRUE(s3.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+  // With EQUAL HDOP weights over a symmetric cluster the weighted mean sits ON
+  // the synthetic base point (well under a metre). The 6-decimal URL text is NOT
+  // used as the accuracy check: it is a display format, not a measurement.
+  TEST_ASSERT_TRUE(trackpolicy::haversineMeters(kBaseLat, kBaseLon,
+                                                st.anchor.anchorLat,
+                                                st.anchor.anchorLon) < 0.5);
+  const double anchorLat = st.anchor.anchorLat;
+  const double anchorLon = st.anchor.anchorLon;
 
   // Make the next send due (the 60 s cadence gate).
   g_now += 61000u;
@@ -1214,11 +1516,21 @@ static void test_tracker_stationary_reports_anchor_with_new_timestamp() {
   // ANCHOR point is reported with the NEW timestamp (00:01:00 -> +60 s), speed
   // forced to 0, and NO bearing/altitude. The drifting coordinate is NOT sent.
   ScriptedStream s4;
-  addTrackCycleRules(s4, kCgpsDriftB2024());
+  addDriftCycleRules(s4);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s4, cfg, st));
   TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
-  TEST_ASSERT_TRUE(s4.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+  // The evaluated fix REALLY was the ~15 m drift (so the stationary decision is
+  // not vacuous), and the reported point is the ANCHOR, never the drifting fix.
+  TEST_ASSERT_TRUE_MESSAGE(
+      st.lastMovementDistanceM > 14.0 && st.lastMovementDistanceM < 16.0,
+      (std::string("decision=") + st.lastMovementDecision +
+       " dist=" + std::to_string(st.lastMovementDistanceM))
+          .c_str());
+  TEST_ASSERT_TRUE(s4.tx().find("lat=41.000") != std::string::npos);
   TEST_ASSERT_TRUE(s4.tx().find("lat=41.000135") == std::string::npos);  // drift NOT sent
+  // ... and the anchor itself never moved.
+  TEST_ASSERT_EQUAL_DOUBLE(anchorLat, st.anchor.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(anchorLon, st.anchor.anchorLon);
   TEST_ASSERT_TRUE(s4.tx().find("timestamp=1704067260") != std::string::npos);
   TEST_ASSERT_TRUE(s4.tx().find("speed=0.00") != std::string::npos);
   TEST_ASSERT_TRUE(s4.tx().find("bearing=") == std::string::npos);
@@ -1287,31 +1599,193 @@ static void test_movement_candidate_not_confirmed_by_a_single_high_speed() {
   TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
 }
 
-static void test_tracker_anchor_from_three_quality_fixes() {
+// The anchor comes from the MATCHED AT+CGNSSINFO answer: the AT+CGPSINFO probe in
+// these fixtures deliberately reports a DIFFERENT (wrong) position, so an anchor
+// built from the probe would be impossible to miss.
+static void test_tracker_anchor_uses_the_matched_cgnss_position() {
   tracker::Config cfg = testCfg();
   tracker::Status st;
+  const ScriptedSample pts[5] = {{0.0, 0.0, 1.0},
+                                 {2.0, 1.0, 1.2},
+                                 {-1.0, 2.0, 0.9},
+                                 {1.0, -2.0, 1.4},
+                                 {0.5, 0.5, 1.1}};
+  // FIVE calls, ONE verified sample each: the anchor is assembled ACROSS calls and
+  // a call that is still collecting must not spend itself on the SEND preparation
+  // (no TLS provisioning, no web-root check) -- those would only delay the next
+  // sample.
+  tracker::Step last = tracker::Step::FixUnavailable;
+  for (unsigned i = 0; i < 5; ++i) {
+    ScriptedStream s;
+    addAnchorCycleRules(s, &pts[i], 1, static_cast<int>(i),
+                        /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
+                        /*sparePolls=*/0);
+    last = runStep(s, cfg, st);
+    if (i < 4) {
+      TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)last);
+      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(i + 1), st.anchor.count);
+      TEST_ASSERT_TRUE(s.tx().find("AT+CCERTLIST") == std::string::npos);
+      TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+    }
+  }
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)last);
 
-  // Cycles 1-2: quality fixes accumulate but NO anchor exists yet -> nothing is
-  // sent (a single fix may never anchor).
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
+  TEST_ASSERT_EQUAL_UINT32(5u, st.anchorSamplesAccepted);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.anchorDuplicates);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.anchorUnmatched);
+  TEST_ASSERT_EQUAL_STRING("ESTABLISHED", st.lastAnchorOutcome.c_str());
+  TEST_ASSERT_TRUE(st.lastAnchorKept >= 3u);
+  // The weighted mean of a tight cluster sits within a few metres of it.
+  TEST_ASSERT_TRUE(trackpolicy::haversineMeters(
+                       kBaseLat, kBaseLon, st.anchor.anchorLat,
+                       st.anchor.anchorLon) < 5.0);
+  // The probe's WRONG position (42 N / 30 E) was NEVER used.
+  TEST_ASSERT_TRUE(st.anchor.anchorLat < 41.5);
+  TEST_ASSERT_TRUE(st.anchor.anchorLon < 29.5);
+}
+
+// The DECIMAL-degree coordinate form must keep working end to end.
+static void test_tracker_anchor_accepts_the_decimal_coordinate_form() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  const ScriptedSample pts[5] = {{0.0, 0.0, 1.0},  {1.0, 1.0, 1.0},
+                                 {-1.0, 1.0, 1.0}, {1.0, -1.0, 1.0},
+                                 {-1.0, -1.0, 1.0}};
+  tracker::Step last = tracker::Step::FixUnavailable;
+  for (unsigned i = 0; i < 5; ++i) {
+    ScriptedStream s;
+    addAnchorCycleRules(s, &pts[i], 1, static_cast<int>(i), /*decimalForm=*/true,
+                        /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
+    last = runStep(s, cfg, st);
+  }
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)last);
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
+  TEST_ASSERT_TRUE(trackpolicy::haversineMeters(
+                       kBaseLat, kBaseLon, st.anchor.anchorLat,
+                       st.anchor.anchorLon) < 5.0);
+}
+
+// The same GNSS time may NEVER be counted twice, so one fix cannot fake a
+// cluster: with every poll reporting ONE time, no anchor is ever produced and
+// nothing is sent -- and the repeats are counted, not hidden.
+static void test_tracker_anchor_never_counts_the_same_gnss_time() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  const ScriptedSample pts[1] = {{0.0, 0.0, 1.0}};
+  // NO spare distinct times: every answer of EVERY call carries the SAME time.
   ScriptedStream s1;
-  addFirstCycleRules(s1, kCgpsAnchorA2024());
+  addAnchorCycleRules(s1, pts, 1, /*startSecond=*/0, /*decimalForm=*/false,
+                      /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s1, cfg, st));
-  TEST_ASSERT_EQUAL_UINT8(1u, st.anchorBuild.count);
-  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.anchor.count);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.anchorSamplesAccepted);
+  TEST_ASSERT_EQUAL_STRING("COLLECTING", st.lastAnchorOutcome.c_str());
 
+  // The NEXT call measures that SAME GNSS time again and then runs out of its
+  // bounded acquisition budget. Nothing new is stored, and NOTHING already held is
+  // lost: the repeat is refused and COUNTED, and the cycle still sends nothing.
   ScriptedStream s2;
-  addTrackCycleRules(s2, kCgpsAnchorA2024());
+  addAnchorCycleRules(s2, pts, 1, /*startSecond=*/0, /*decimalForm=*/false,
+                      /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s2, cfg, st));
-  TEST_ASSERT_EQUAL_UINT8(2u, st.anchorBuild.count);
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.anchor.count);  // the held sample SURVIVED
+  TEST_ASSERT_TRUE(st.anchorDuplicates > 0u);    // the repeat is counted
+  TEST_ASSERT_EQUAL_UINT32(2u, st.anchorSamplesAccepted);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.successCount);
+  TEST_ASSERT_EQUAL_STRING("COLLECTING", st.lastAnchorOutcome.c_str());
+}
 
-  // Cycle 3: the third close fix establishes the MEDIAN anchor; the fix is then
-  // STATIONARY-ANCHORED and reported.
-  ScriptedStream s3;
-  addTrackCycleRules(s3, kCgpsAnchorA2024());
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
-  TEST_ASSERT_TRUE(st.anchorBuild.hasAnchor);
-  TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
-  TEST_ASSERT_TRUE(s3.tx().find("lat=41.000000&lon=29.000000") != std::string::npos);
+// A matched position whose GNSS TIME cannot be validated is REFUSED (it is never
+// paired with another command's time) and reported as an unmatched sample.
+static void test_tracker_anchor_refuses_an_unverifiable_time() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  const ScriptedSample pts[5] = {{0.0, 0.0, 1.0}, {1.0, 0.0, 1.0}, {2.0, 0.0, 1.0},
+                                 {3.0, 0.0, 1.0}, {4.0, 0.0, 1.0}};
+  // Position and quality are FINE in every answer, but the date/time is
+  // IMPOSSIBLE (month 99, hour 99), so no sample may be used.
+  ScriptedStream s;
+  addAnchorCycleRules(
+      s, pts, 5, /*startSecond=*/0, /*decimalForm=*/false,
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,991299,999999.0,50.0,0.0,0.0,"
+      "1.5,1.0,1.2\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s, cfg, st));
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
+  TEST_ASSERT_TRUE(st.anchorUnmatched > 0u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+}
+
+// A transient TLS failure in the very call that COMPLETES the anchor must not lose
+// it: the anchor is final the moment its fifth distinct sample arrives, and the
+// failure only postpones the send (the NEXT call retries the preparation).
+static void test_tracker_anchor_completed_in_a_failing_cycle_is_kept() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  const ScriptedSample pts[5] = {{0.0, 0.0, 1.0},  {1.0, 0.0, 1.0},
+                                 {-1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
+                                 {0.0, -1.0, 1.0}};
+  // Calls 1-4: four distinct samples, still collecting, nothing sent.
+  for (unsigned i = 0; i < 4; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &pts[i], 1, static_cast<int>(i),
+                        /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
+                        /*sparePolls=*/0);
+    TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable,
+                          (int)runStep(si, cfg, st));
+  }
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(4u, st.anchor.count);
+
+  // Call 5: the fifth distinct sample arrives, but the TLS context can never be
+  // verified (sslversion=0 / authmode=0) -> the call fails honestly AFTER the
+  // anchor became final.
+  ScriptedStream s5;
+  s5.addRule("AT+CSSLCFG=2",
+             "+CSSLCFG: 2,0,0,0,300,\"isrgrootx1.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
+  addAnchorCycleRules(s5, &pts[4], 1, /*startSecond=*/4, /*decimalForm=*/false,
+                      /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotReady, (int)runStep(s5, cfg, st));
+
+  // The failure is reported honestly, the anchor and its samples SURVIVED, and
+  // nothing was sent.
+  TEST_ASSERT_FALSE(st.contextVerified);
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
+  TEST_ASSERT_EQUAL_STRING("ESTABLISHED", st.lastAnchorOutcome.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+  TEST_ASSERT_TRUE(s5.tx().find("AT+HTTPINIT") == std::string::npos);
+}
+
+// A matched answer whose OWN date/time is MISSING must not become an anchor
+// sample: the AT+CGPSINFO time of the same cycle (VALID in this fixture) may not
+// be substituted, because deduplication and freshness would then run over a
+// DIFFERENT measurement's time.
+static void test_tracker_anchor_refuses_a_missing_cgnss_time() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  const ScriptedSample pts[5] = {{0.0, 0.0, 1.0}, {1.0, 0.0, 1.0}, {2.0, 0.0, 1.0},
+                                 {3.0, 0.0, 1.0}, {4.0, 0.0, 1.0}};
+  // Position and quality are PERFECT every poll; the <date>,<utc> fields are EMPTY
+  // while the AT+CGPSINFO probe of the same poll carries a VALID time -- exactly
+  // the shape a silent fallback would accept.
+  ScriptedStream s;
+  addAnchorCycleRules(
+      s, pts, 5, /*startSecond=*/0, /*decimalForm=*/false,
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,,,50.0,0.0,0.0,1.5,1.0,"
+      "1.2\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s, cfg, st));
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.anchorSamplesAccepted);  // NOTHING was counted
+  TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
+  TEST_ASSERT_TRUE(st.anchorUnmatched > 0u);               // the refusal is visible
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);           // nothing was sent
 }
 
 static void test_tracker_quality_rejected_fix_is_not_anchored() {
@@ -1344,7 +1818,7 @@ static void test_tracker_quality_rejected_fix_is_not_anchored() {
       tracker::step(client, mockNow, mockDelay, cfg, st, collectStage, &g_stages);
 
   TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)r);
-  TEST_ASSERT_FALSE(st.anchorBuild.hasAnchor);  // no quality fix -> no anchor
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);  // no quality fix -> no anchor
   TEST_ASSERT_FALSE(st.hasSent);
   bool sawReject = false;
   for (size_t i = 0; i < g_stages.size(); ++i) {
@@ -1382,7 +1856,7 @@ int main(int, char**) {
   RUN_TEST(test_recovery_budget_is_available_on_a_fresh_boot);
   RUN_TEST(test_recovery_power_cycle_is_off_confirm_then_on);
   RUN_TEST(test_recovery_desync_sends_no_power_command);
-  RUN_TEST(test_recovery_then_quality_fix_builds_the_anchor);
+  RUN_TEST(test_recovery_then_quality_samples_build_the_anchor);
   RUN_TEST(test_movement_first_fix_anchors_and_reports);
   RUN_TEST(test_movement_kml_drift_pattern_stays_at_anchor);
   RUN_TEST(test_movement_high_speed_alone_never_moves_the_anchor);
@@ -1391,13 +1865,23 @@ int main(int, char**) {
   RUN_TEST(test_movement_inconsistent_sample_restarts_the_run);
   RUN_TEST(test_movement_inside_return_clears_the_run);
   RUN_TEST(test_movement_invalid_speed_alone_is_not_movement);
-  RUN_TEST(test_anchor_builder_needs_three_close_fixes);
-  RUN_TEST(test_anchor_builder_resets_on_scatter);
+  RUN_TEST(test_anchor_estimator_needs_five_distinct_times);
+  RUN_TEST(test_anchor_estimator_never_counts_the_same_time_twice);
+  RUN_TEST(test_anchor_estimator_drops_an_outlier_without_being_dragged);
+  RUN_TEST(test_anchor_estimator_refuses_an_inconsistent_set);
+  RUN_TEST(test_anchor_estimator_expires_a_stale_window);
+  RUN_TEST(test_anchor_estimator_bounds_the_window_by_sample_times);
+  RUN_TEST(test_anchor_estimator_caps_one_samples_weight);
   RUN_TEST(test_movement_three_clustered_low_speed_relocates);
   RUN_TEST(test_movement_moving_mode_exits_after_two_calm);
   RUN_TEST(test_movement_hardware_sequence_never_moves_anchor);
   RUN_TEST(test_movement_candidate_not_confirmed_by_a_single_high_speed);
-  RUN_TEST(test_tracker_anchor_from_three_quality_fixes);
+  RUN_TEST(test_tracker_anchor_uses_the_matched_cgnss_position);
+  RUN_TEST(test_tracker_anchor_accepts_the_decimal_coordinate_form);
+  RUN_TEST(test_tracker_anchor_never_counts_the_same_gnss_time);
+  RUN_TEST(test_tracker_anchor_refuses_an_unverifiable_time);
+  RUN_TEST(test_tracker_anchor_refuses_a_missing_cgnss_time);
+  RUN_TEST(test_tracker_anchor_completed_in_a_failing_cycle_is_kept);
   RUN_TEST(test_tracker_quality_rejected_fix_is_not_anchored);
   RUN_TEST(test_tracker_stationary_reports_anchor_with_new_timestamp);
 

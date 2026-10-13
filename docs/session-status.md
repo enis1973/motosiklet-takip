@@ -3,6 +3,417 @@
 Bu dosya, çalışmanın geçici durum kaydıdır. Amaç, mevcut teşhis iyileştirmelerinin
 son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işaretlenmesidir.
 
+## SAHA OLAYI + YIĞIN DÜZELTMESİ (2026-10-13) — yükleme sonrası reboot döngüsünün kanıtlı nedeni
+
+> **Gerçek donanım oturumu.** Cihaz: `VID_1A86&PID_55D3\5B90154829` → **COM5** (cihaz
+> listesinden doğrulandı, ad varsayılmadı). Yükleme **tek** kez yapıldı; ek reset/boot
+> döngüsü yok. Commit/push/merge/reset/clean ve sunucu değişikliği YAPILMADI.
+
+### 1) Gerçek reset nedeni (kanıt: cihaz seri çıktısı, filtre uygulanmadı)
+```
+Guru Meditation Error: Core  1 panic'ed (Unhandled debug exception).
+Debug exception reason: Stack canary watchpoint triggered (loopTask)
+Backtrace: 0x4037cf44 ... 0x4200fa47 0x420113ed 0x42007051 0x42007f7b 0x42012f82
+```
+ELF (yüklenen `-track` imajı) üzerinden `addr2line` ile çözülen zincir:
+`loopTask → setup() → runTrackLoop() → tracker::run() → tracker::step() →
+AtClient::send() → sendOnce() → ArduinoUartStream::write() → UART yazımı (ESP-IDF)`
+→ **loopTask yığını ilk AT yazımında taşıyordu** (`Stack canary watchpoint triggered (loopTask)`).
+Ölçülen döngü: **~2,8 s'de bir yeniden başlama** (60 s'de 21 panic, 600 s'de ≈216 reboot).
+
+### 2) Kök neden ve DÜZELTME (yığını büyütmeden)
+- Kök neden: `runTrackLoop()` içinde **yığın üzerinde** duran büyük durum nesneleri:
+  `tracker::Status` = **4752 B** ve `tracker::Config` = **424 B** → **5176 B**
+  (8 KB loopTask yığınının ~%63'ü), derin çağrı zinciri (step → AT → UART) için
+  yalnızca ~3 KB kalıyordu.
+- Düzeltme ([`src/main.cpp`](src/main.cpp:1061)): bu iki nesne **statik ömre** taşındı
+  (`static … cfgStorage / stStorage` + referanslar); **yığın boyutu BÜYÜTÜLMEDİ**
+  (beklenen yaşam süresi tüm çalışma olduğu için statik depolama doğru seçimdir).
+- Yeni **ölçülen** teşhis: durum bloğunda `loopTask stack free (min)`
+  (`uxTaskGetStackHighWaterMark`) → yığın payı artık SAYI olarak görünür
+  (sessiz reboot döngüsü yerine ölçüm).
+- Doğrulama: `-track` **RAM %5.7 → %7.3** (+5220 B .bss) = yığından alınan boyutun
+  doğrudan kanıtı; `.bss` sembolleri: `stStorage 0x1290`, `cfgStorage 0x1a8`.
+
+### 3) Doğrulama sonuçları
+- **331/331 native test PASSED**; **dört ortam SUCCESS** (`-4g` %10.5, `-httpstest`
+  %9.6, `-tracktest` %10.3, `-track` %7.3 RAM / %11.2 Flash 375009 B);
+  `git diff --check` **temiz**.
+- **Tek yükleme SUCCESS** ve **dört flash bölgesinin dördünde `Hash of data verified.`**
+  (0x0 bootloader 15104 B, 0x8000 partition 3072 B, 0xe000 boot_app0 8192 B,
+  0x10000 uygulama 375376 B).
+- **Tek 300 s izleme (DTR/RTS kapalı, TX yok): 0 panic, 0 stack-canary, 1 boot**
+  → **reboot döngüsü bitti** (düzeltme öncesi ~2,8 s/boot). Kanal desync/kalıcı duruş yok.
+
+### 4) Cihazın KALAN gerçek durumu (bu oturumda çözülmedi: ortam koşulu)
+- Cihaz **park hâlinde ve iç mekânda**; GNSS **fix yok**:
+  `AT+CGPSINFO wait: elapsed=287s polls=52 nofix=52 timeout=0 error=0 resyncs=0 samples=0/1 last=no-fix`
+  → **anchor 0/5** (1/5'e bile girilmedi), kayıt yok, **HTTP denemesi yok** (0 `send result`, 0 `HTTP 200`).
+- Yani "Traccar'da 2 saattir yeni konum yok" zinciri **fix yok → gönderim yok** olarak
+  görünür durumdadır; **HTTP/kuyruk/Traccar bu pencerede hiç devreye girmedi**. Ölçülen
+  GNSS **yoklama kadansı** ≈ 5,5 s (`polls=52` / 287 s, `lastPollMs≈306`).
+- **Dürüst sınır:** 2 saatlik sürenin tamamı log ile kanıtlı değildir (kalıcı log yok);
+  kanıt, iki ayrı pencerede aynı **fix-yok** aşamasının görülmesidir.
+- Bu nedenle **rota paketi (5 s çözünürlük, dönüş korunması, kuyruk/backlog) sahada
+  DOĞRULANMIŞ SAYILMAZ**; açık havada gerçek sürüş gerekir.
+
+### 5) Alan notları / araç
+- Cihazdan **hiçbir koordinat, URL, IMEI, ham AT yanıtı veya sır** yazdırılmadı; koordinat
+  benzeri satırlar filtrelendi, ancak **panic/reset/backtrace satırları filtre DIŞI** bırakıldı
+  (kanıt).
+- Bu oturumda kullanılan izleme aracı (`_tmp_serial_window.py`) **dökümü yazdırmadan ÖNCE
+  diske yazar** ve konsol kodlama hatasına toleranslıdır (önceki oturumda bu hata bir
+  pencereyi kaybettirmişti); proje/firmware kodu değildir.
+
+### 6) Kapanış kaydı ve KANIT SINIRLARI
+- **Kullanıcı bildirimi (bu oturumun sonrasında):** Traccar'da **yeni zaman damgalı
+  kayıtlar** ve **koordinat değişimi** görüldü → yığın düzeltmesinden sonra cihaz,
+  fix aldığında **gönderim yapıyor** ve harita ilerliyor.
+- **Doğrulanmış kanıtlar:** rota geliştirmesi + **331/331 native test**; **dört başarılı
+  derleme**; loopTask **stack-canary** hatasının yakalanması ve büyük durum nesnelerinin
+  (`Status` 4752 B + `Config` 424 B) **statik ömre** taşınması; **tek yükleme** + dört
+  flash bölgesi **hash doğrulaması**; ardından **300 s'de yeniden başlama görülmemesi**
+  (0 panic / 0 stack-canary / 1 boot); `git diff --check` temiz.
+- **DOĞRULANMADI (açıkça belirtilir):**
+  - **mutlak konum doğruluğu** (haritadaki noktanın gerçek konuma sapması) ölçülmedi;
+  - **sürüşte güzergâh başarısı**: 5 s rota çözünürlüğü, dönüş noktalarının korunması ve
+    backlog eritme sahada denenmedi (bu oturumun pencereleri park hâlinde ve fix-yok
+    aşamasındaydı);
+  - gerçek 2 s / 5 s örnekleme kadansı ve `maxSampleGapMs` değerleri donanımda ölçülmedi;
+  - **HTTP 200 ile sunucu DB/harita kaydı ayrı kanıttır**; bu oturumda hiç HTTP denemesi
+    olmadı, kullanıcının gözlemi sonraki bir gönderime aittir;
+  - hostname doğrulaması için **negatif test** hâlâ yok.
+
+## Rota çözünürlüğü paketi (2026-10-13, aynı dal/HEAD 96457ff) — kadans ayrımı, aynı-yanıt metriği, rota ölçümü
+
+> **Durum: YALNIZ HOST TESTLERİ + DERLEME.** Cihaza yükleme, seri monitör, commit/push
+> veya sunucu değişikliği YAPILMADI. Gerçek modem/şebeke davranışı doğrulanmadı.
+
+### 1) Park ve hareket kadansı AYRILDI; 60 s alt sınırı hareket için kaldırıldı
+- `Cadence`: **park `sendIntervalSec = 60`**, **hareket `movingSendIntervalSec = 5`**
+  (ROTA HEDEFİ), **backlog `backlogSendIntervalSec = 1`**
+  ([`src/track_policy.h`](src/track_policy.h:37), [`src/config.h`](src/config.h:251)).
+- Kapı etkin aralığı: **backlog varsa 1 s**; yoksa **hareket (veya MOVE-CANDIDATE
+  beklerken) 5 s**; parkta 60 s ([`src/tracker.cpp`](src/tracker.cpp:160)).
+  **Başarılı gönderimden sonra backlog varsa 60 s BEKLENMEZ.**
+- **Örnekleme önceliği korunur:** vadesi gelmiş örnek her zaman gönderimden ÖNCE
+  alınır; UART'ta tek işlem vardır.
+
+### 2) Kayıt seçimi: süre / mesafe / güvenilir dönüş; bütçe 5 s hedefini ENGELLEMEZ
+- Seçim koşulları: ilk nokta, **gerçek dönüş**, **hareket sırasında ≥ 50 m adım** veya
+  **mod aralığı** (hareket 5 s, park 60 s) ([`src/tracker.cpp`](src/tracker.cpp:566)).
+- Üretim bütçesi (**token bucket**) aralığı **mod aralığına** eşittir ve yalnızca
+  **ÖLÇÜLEN en uzun gönderim süresi** ondan büyükse yükseltilir
+  ([`src/tracker.cpp`](src/tracker.cpp:536)) → hızlı ağda 5 s hedefi bütçe tarafından
+  **kısıtlanmaz**.
+- **Kapasite yetmezse hedefin sağlanamadığı AÇIKÇA raporlanır:** `routeTargetMisses`
+  sayacı + `routeTargetMet` kararı + hedefin kendisi (`movingSendIntervalSec`, asla
+  sessizce 60 s'ye düşürülmez) — [`src/main.cpp`](src/main.cpp:1005).
+
+### 3) Sayaçlar: "deferred" yerine ELENEN/KAYBEDİLEN kayıt
+- `recordsEliminated` (**elenen/kaybedilen**, artık "deferred" değil),
+  `turnPointsEliminated` (**dönüş noktası elenmesi ayrıca görünür**),
+  `candidatesDiscarded` (hareket politikasının attığı tutulmuş adaylar:
+  [`MovementResult::discardedCount`](src/track_policy.h:325)),
+  `recordsDecimated` (yeni bilgi yok).
+- **Aynı GNSS zamanı YALNIZCA BİR KEZ saklanır** (`lastRecordEpoch`): teyit anında
+  geri verilen aday, park anchor'ı olarak zaten saklanmış olabilir → **yinelenen
+  nokta üretilmez** (FIFO monotonluğu korunur; [`src/tracker.cpp`](src/tracker.cpp:620)).
+
+### 4) Konum, zaman, kalite, SPEED ve COURSE aynı CGNSSINFO yanıtından
+- [`parseCgnssInfo`](src/parsers.cpp:1109) artık `<alt>`, `<speed>`, `<course>`
+  alanlarını **aynı yanıttan** ayrıştırır; boş/eksik alan **geçersiz kalır**.
+- Fix'e aktarım **yalnız bu ölçümden** yapılır ([`src/gnss_time.cpp`](src/gnss_time.cpp:764));
+  **eksik hız başka komuttan DOLDURULMAZ**.
+- **Hız birimi:** `<speed>` alanı, +CGPSINFO `<speed>` ile AYNI belgelenmiş birimdedir
+  (**KNOTS**: A76XX GNSS Application Note V1.03 §5.2; A76XX AT Command Manual V1.09
+  §24.2.11) ve aynı sınırlı `knots→km/h` dönüşümü kullanılır; testte **20 kn = 37.0
+  km/h** ölçüldü.
+- **Eksik hız** durumunda hareket kanıtı **geçerli zamanlı koordinatlardan türetilen
+  hız** ile sağlanır ([`MovementFix::derivedSpeedKmh`](src/track_policy.h:188),
+  [`src/track_policy.cpp`](src/track_policy.cpp:370)).
+
+### 5) ÖLÇÜLEN rota çözünürlüğü (15 dk, 5 s kadans, hızlı HTTP 200)
+- **Kayıt aralığı (steady): 5.26 s**; en uzun aralık **10.5 s** (yalnız rota başı
+  ısınması) → **hedef TUTTU: `routeTargetMisses = 0`, `routeTargetMet = true`**.
+- 180 örnek → **178 kayıt seçildi, 178 gönderildi**, `eliminated = 0`,
+  `dropped = 0`, kuyruk **≤ 1–3**; gönderimler **artan zaman damgalı (FIFO)**.
+- **Çok dönüşlü rota (17 dönüş):** `turnRecords = 17`, **`turnPointsEliminated = 0`**,
+  her dönüşün ölçüm zamanı gönderilen akışta **mevcut** (rota deliksiz), kayıt aralığı
+  yine **5.26 s**.
+- **Yavaş HTTP (7 s yanıt):** gönderim süresi ÖLÇÜLDÜ ≥ 6 s → **üretim aralığı 7 s'ye
+  uyarlandı**, `maxRecordGapMs ≥ 6 s`, **`routeTargetMisses > 0` ve `routeTargetMet =
+  false`** olarak **raporlandı**; hedef parametresi **5 s'de bırakıldı**, kuyruk taşmadı
+  (`dropped = 0`), kayıp kayıtlar `eliminated` ile sayıldı.
+- **Kesinti + toparlanma:** 6 dk `status 0` boyunca hiç kabul yok ve hiç kayıp yok;
+  toparlanmada **ilk gönderilen = kesintideki EN ESKİ kayıt** (FIFO), backlog **1 s
+  kapısı** ile hızla sayfalanır, kuyruk **yüksek su seviyesinde (8)** sınırlı kalır.
+
+### 6) 5 s hedefinin DÜRÜST SINIRI ve belgelenmiş alternatif mimari
+- Hedef **ölçülerek** doğrulandı (5.26 s) ancak bu **tek UART** ile şarta bağlıdır:
+  gönderim süresi + örnekleme süresi 5 s'yi aşarsa çözünürlük düşer. Kod bunu
+  **saklamaz**: süre ölçülür, aralık uyarlanır, hedef "TUTMADI" olarak yazılır.
+- **Belgelenmiş alternatif (uygulanmadı):** Traccar OsmAnd kipi **tek istekte tek
+  konum** kabul eder; toplu gönderim belgelenmiş **dosya yükleme** (GPX/KML/JSON) +
+  modem tarafında **`AT+HTTPDATA` POST** gerektirir. Bu, tek UART'ta **istek sayısını**
+  düşürüp 5 s çözünürlüğü koruyabilir; **sunucu yapılandırması ve yük boyutu
+  doğrulanmadan uygulanmadı.** İkinci seçenek: hedefi **açıkça** (sessizce değil) 10 s
+  yapmak — ölçülen 5.26 s bunu rahat karşılar. **Eşzamanlı AT komutu VARSAYILMAZ.**
+
+### 7) Test/derleme (bu oturum)
+- **331/331 native test PASSED** (test_at_client, test_https_test, test_parsers,
+  test_track). Yeni: kadans ayrımı/backlog, yarıçap-içi yinelenen zaman koruması,
+  aynı-yanıt hızı (+ yabancı komuttan DOLDURULMAMA testi), rota çözünürlüğü taban
+  çizgisi, çok dönüşlü rota dönüş korunması, yavaş HTTP hedef raporu, kesinti/toparlanma.
+- Dört ortam **SUCCESS**: `-4g` %10.5 (351953 B), `-httpstest` %9.6 (320173 B),
+  `-tracktest` %10.3 (344813 B), `-track` %11.2 (**374889 B**), RAM %5.7.
+- `git diff --check`: **temiz.** Dal/HEAD değişmedi.
+
+## Yükleme öncesi üretim/tüketim dengesi (2026-10-13, aynı dal/HEAD 96457ff)
+
+> **Durum: YALNIZ HOST TESTLERİ + DERLEME.** Cihaza yükleme, seri monitör, commit/push
+> veya sunucu değişikliği YAPILMADI. Gerçek modem/şebeke davranışı doğrulanmadı.
+
+### Ölçüm ≠ kayıt ayrımı (üretim kapasitesi sınırlandı)
+- **Artık her ölçüm kayıt değil.** Kayıt yalnız **yeni bilgi taşıyorsa** seçilir: ilk
+  nokta, **gerçek dönüş**, **hareket sırasında ≥ `TRACK_LOOP_RECORD_MIN_DIST_M`
+  (50 m) mesafe adımı** veya **sabit aralık** (`TRACK_LOOP_RECORD_INTERVAL_MS`,
+  60 s). Parkta gereksiz anchor kopyaları **kuyruğa yazılmaz** (yalnız 1/60 s).
+- **Üretim bütçesi (token bucket):** `trackpolicy::RecordBudget` — aralık başına
+  **1 kredi**, sınırlı başlangıç/patlama payı (`TRACK_LOOP_RECORD_BURST = 4`) ve her
+  kayıt için 1 kredi. Kredi bitince nokta **reddedilir ve SAYILIR**
+  (`recordsDeferred`); uygun olmayan örnek `recordsDecimated` ile sayılır →
+  **hiçbir kayıp sessiz değil.**
+- **Ölçülmüş kapasiteye uyarlama:** bütçe aralığı `max(60 s, ÖLÇÜLEN en uzun
+  gönderim süresi)` olarak alınır ([`src/tracker.cpp`](src/tracker.cpp:452)), böylece
+  üretim **gerçekleşen** gönderim kapasitesini aşamaz. (Varsayılan tek-UART
+  ayarında gönderim < 60 s olduğu için aralık 60 s'de kalır; uyarlama ancak ölçülen
+  süre 60 s'yi geçerse devreye girer — dürüst sınır budur.)
+- **Yüksek su seviyesi (backlog freni):** kuyruk `TRACK_LOOP_RECORD_HIGH_WATER = 8`
+  kayda ulaşınca **üretim DURUR** (deferred olarak sayılır) ve backlog gönderim
+  kapasitesinde eritilir; en eski kayıtlar ezilmez, kuyruk 48 kapasitesine yaklaşmaz.
+
+### Yük testleri (gerçek koşular, `test/test_track/test_track.cpp`)
+- **15 dk hareket + hızlı HTTP 200:** ~15 gönderim (1/60 s), **`dropped = 0`**,
+  kuyruk ≤ 8, `pushed == popped + count + dropped`, gönderimler **artan zaman
+  damgalı (FIFO)**, `recordsDecimated > 0`, `recordsDeferred > 0` → sağlıklı ağda
+  **kuyruk büyümüyor.**
+- **Yavaş HTTP 200 (URC 5 s gecikmeli):** gönderim **başarılı ama yavaş**,
+  `maxSendDurationMs >= 4 s` ÖLÇÜLDÜ, bütçe aralığı 60 s'de kaldı, `dropped = 0`,
+  hesap kimliği tutuyor.
+- **Kesinti + toparlanma:** 6 dk `status 0` (belgelenmiş "HTTP yanıtı olmadan
+  başarısız") boyunca **hiçbir kayıt kabul edilmedi ve hiçbiri silinmedi**; 15 dk
+  toparlanmada **ilk gönderilen kayıt kesinti sonundaki EN ESKİ kayıttır** (FIFO
+  eritme), `successCount >= backlog`, `dropped = 0`.
+- **Geç gelen yanıt:** sınırlı bekleme bittiği için **dürüst duruş** — hiçbir yanlış
+  başarı yok, kayıt kuyrukta kalıyor, hiçbir kayıt kaybolmuyor.
+- Toplam: **327/327 test PASSED** (test_at_client, test_https_test, test_parsers,
+  test_track).
+
+### Tek UART: denenen kırpma REDDEDİLDİ (kanıtlı)
+- **Kanıt:** +HTTPACTION beklemesini kısaltmak **yeni bir arıza modu** ekliyordu:
+  yanıt kırpılan süreden sonra gelirse satırda bayat girdi kalıyor ve kanal
+  **desenkronize** oluyor (yük testinde ölçüldü) — yani örnekleme kazancı, takibi
+  tümden durdurma riskiyle satın alınıyordu. Bu yüzden bekleme **belgelenmiş URC
+  süresi** (`HTTPS_TEST_URC_TIMEOUT_MS = 30000`) olarak bırakıldı.
+- **Gerçek sınır açıkça:** uzun bir gönderim sırasında örnekleme **durur**; tek UART
+  nedeniyle bu kapatılamaz ve **eşzamanlı AT komutu VARSAYILMAZ**. Örnekleme
+  önceliği **zamanlama düzeyinde** uygulanır: **vadesi gelmiş örnek her zaman
+  gönderimden ÖNCE** alınır. Kalan boşluk `sampleGapMs`/`maxSampleGapMs` ile
+  **ÖLÇÜLÜR**; "kesintisiz örnekleme sağlandı" DENMEZ.
+
+### Kuyruk kapasitesinin yeni karşılığı
+- Üretim **1 kayıt/60 s** ve boşaltma **1 kayıt/60 s** olduğu için kuyruk normal
+  ağda **1–2 kayıt** tutar; kesintide yükselen su seviyesi sayesinde **≤ 8 kayıt**
+  (≈ **8 dakikalık** rota) ile sınırlıdır. 48 kayıtlık sert kapasiteye pratikte
+  ulaşılmaz; yine de taşma olursa **en eski** kayıt atılır ve **zaman aralığı**
+  (`firstDroppedEpoch..lastDroppedEpoch`) ile raporlanır. Kuyruk **RAM'dir**.
+
+### Açık maddeler (kapatılmadı)
+- **`+CGNSSINFO` `<speed>`/`<course>` alanları ayrıştırılmıyor:** hareket kanıtındaki
+  hız **`+CGPSINFO`** yanıtından gelir, konum ise eşleştirilmiş `+CGNSSINFO`'dan —
+  yani hız ile konum **farklı** yanıtlardan eşleştiriliyor. Projenin "tek yanıttan
+  eşleştir" ilkesiyle çelişen bu nokta **açık madde** olarak bırakıldı (yük
+  testlerinde hız alanı bu nedenle `+CGPSINFO` tarafına yazıldı).
+- **Relocation belirsizliği sürüyor:** 20 s'den uzun süren tutarlı bir GNSS sapması
+  hâlâ gerçek taşınmadan ayırt edilemez; relocation **çıkarımdır**, kanıt değildir ve
+  **hareket moduna geçirmez** (testle doğrulandı).
+- Gerçek 2 s / 5 s kadans ve `maxSampleGapMs` değerleri **donanımda ölçülmedi**.
+
+### Derleme (bu oturum) — dört ortam SUCCESS
+| Ortam | RAM | Flash |
+|---|---|---|
+| `esp32-s3-a7670e-4g` | %5.7 (18544 B) | %10.5 (351689 B) |
+| `esp32-s3-a7670e-4g-httpstest` | %5.7 (18544 B) | %9.6 (320177 B) |
+| `esp32-s3-a7670e-4g-tracktest` | %5.7 (18544 B) | %10.3 (344141 B) |
+| `esp32-s3-a7670e-4g-track` | %5.7 (18548 B) | **%11.2 (372897 B)** |
+
+- `git diff --check`: **temiz.** Dal/HEAD değişmedi.
+
+### Tek kontrollü donanım testi planı (yükleme sonrası)
+1. **Park ~10 dk:** `records selected/decimated/deferred`, `queue depth`,
+   `pushed/sent/held/dropped` ve `sampleGapMs`/`maxSampleGapMs` kaydedilir; kayıt
+   üretiminin dakikada ~1 olduğu **doğrulanır** (kuyruk büyümemeli).
+2. **Gerçek sürüş ~30 dk:** kayıt sayısı ≈ süre/60 s ± patlama payı; gönderimlerin
+   haritada **sırayla** ve tekrarsız oluştuğu KML ile karşılaştırılır.
+3. **Uçak modu/şebeke kesintisi ~10 dk:** `queueDropped = 0` ve kesinti sonrası
+   **en eski kaydın ilk gönderildiği** doğrulanır; `recordsDeferred` artışı beklenir.
+4. **Yavaş şebeke:** `lastSendDurationMs/maxSendDurationMs` ve `maxSampleGapMs`
+   okunur; aralık uyarlamasının 60 s'de kaldığı (gönderim < 60 s) teyit edilir.
+5. Sonuç tek testle "doğrulandı" sayılmaz; ölçülen değerler bu dosyaya yazılır.
+
+## Devam oturumu (2026-10-13, aynı dal `wip/gnss-quality-gate-20261009`, HEAD 96457ff) — Kuyruk kabul kuralı + relocation zaman tabanı
+
+> **Durum: YALNIZ HOST TESTLERİ + DERLEME.** Cihaza yükleme, seri monitör, commit,
+> push veya sunucu değişikliği YAPILMADI. Gerçek modem/şebeke davranışı
+> doğrulanmadı; hiçbir gerçek-zaman değeri ÖLÇÜLMEDİ.
+
+### Kapatılan iki kanıtlı kusur (en küçük değişiklikle)
+- **Kuyruk, HTTP hatasında da siliniyordu.** Eski koşul `pr.status >= 100 && <= 599`
+  idi; yani **404/500 gibi bir HATA yanıtı** kaydı kuyruktan siliyordu. Artık
+  **yalnız HTTP 200** kabul edilir (`kAcceptedHttpStatus` —
+  [`src/tracker.cpp`](src/tracker.cpp:36), kullanım [`src/tracker.cpp`](src/tracker.cpp:648)).
+  Diğer her sonuç (4xx/5xx, 0, çözülemeyen yanıt) kaydı **kuyrukta bırakır** ve
+  sınırlı backoff ile yeniden dener; `successCount` artık yalnız 200'leri sayar.
+  200 dahi **yalnız taşıma kabulüdür**; sunucu veritabanı/harita kaydı **ayrı
+  kanıttır** ve teşhis satırı bunu açıkça yazar.
+- **Kısa taşınmada yalnız "tutarlı" küme yetiyordu.** Yön testi koordinat türevli
+  bearing'dir (**GNSS course/bearing DEĞİL**: `MovementFix`'te course alanı yoktur,
+  [`src/track_policy.h`](src/track_policy.h:189)), ancak 2 s örneklemede **3 tutarlı
+  örnek yalnız ~4-6 s** eder; sistematik bir multipath sapması bu pencerede ~25 m'lik
+  **yanlış relocation** üretebiliyordu. Artık küme, **ölçülmüş GNSS zamanında da
+  sürdürülmelidir**: `relocateMinSpanSec = 20 s`
+  ([`src/track_policy.h`](src/track_policy.h:140), [`src/config.h`](src/config.h:324)).
+  Kayan pencere **en eski örneği (slot 0) sabit tutar** ve yalnız yeni örnekleri
+  kaydırır; böylece bir sonraki örnekleme kadansı ne olursa olsun gerçek ~30 m
+  taşınma kanıtlanabilir kalır (aksi hâlde kadans arttıkça kanıt süresi kısalırdı).
+  Aynı kural **yarıçap dışı** düşük hızlı kümeye de uygulanır
+  ([`src/track_policy.cpp`](src/track_policy.cpp:396), [`src/track_policy.cpp`](src/track_policy.cpp:531)).
+  `relocateMinSpanSec = 0` eski davranışı verir.
+
+### Değişen dosyalar (bu devam oturumu)
+[`src/track_policy.h`](src/track_policy.h:126), [`src/track_policy.cpp`](src/track_policy.cpp:396),
+[`src/tracker.h`](src/tracker.h:77), [`src/tracker.cpp`](src/tracker.cpp:20),
+[`src/config.h`](src/config.h:317), [`src/main.cpp`](src/main.cpp:969),
+[`test/test_track/test_track.cpp`](test/test_track/test_track.cpp:1939),
+[`docs/session-status.md`](docs/session-status.md:6).
+
+### Testler (bu oturum, `pio test -e native` — GERÇEK çıktı `_tmp_native_tests.txt`)
+- **319/319 test PASSED** (4 paket): test_at_client PASSED 2.9 s, test_https_test
+  PASSED 3.2 s, test_parsers PASSED 7.7 s, test_track PASSED 7.8 s; toplam 21.7 s.
+- Yeni senaryolar: `test_displacement_rejects_a_short_consistent_bias` — içinde
+  **kontrol** olarak zaman tabanı kapatılır ve aynı 2 s'lik tutarlı sapmanın
+  **gerçekten yanlış relocation ürettiği** kanıtlanır; `test_displacement_relocates_a_sustained_carry`
+  (relocation tam olarak 20 s dolduğunda, bir kez);
+  `test_movement_outside_cluster_needs_a_sustained_displacement`;
+  `test_movement_park_return_never_restores_the_start_anchor` (rota bitince anchor
+  **son güvenilir konuma** geçer, **eski başlangıca DÖNMEZ**);
+  `test_tracker_queue_keeps_the_record_on_a_non_200_answer` (404 ve 500 sonrası kayıt
+  korunur, 200'de silinir).
+
+### Derleme (bu oturum) — dört ortam SUCCESS
+| Ortam | RAM | Flash | Süre |
+|---|---|---|---|
+| `esp32-s3-a7670e-4g` | %5.7 (18544 B) | %10.5 (351689 B) | 30.4 s |
+| `esp32-s3-a7670e-4g-httpstest` | %5.7 (18544 B) | %9.6 (320177 B) | 26.1 s |
+| `esp32-s3-a7670e-4g-tracktest` | %5.7 (18544 B) | %10.3 (344141 B) | 22.4 s |
+| `esp32-s3-a7670e-4g-track` | %5.7 (18548 B) | %11.1 (370253 B) | 22.6 s |
+
+- `git diff --check`: **temiz.** Dal/HEAD değişmedi (`...-20261009`, 96457ff).
+
+### Tek UART'ın GERÇEK sınırı (kapatılamaz)
+- Modemde **tek UART** vardır; `+HTTPACTION` beklenirken GNSS sorgusu **yapılmaz**
+  (belgelenmemiş eşzamanlılık kullanılmaz). Uzun bir HTTPS beklemesi sırasında
+  **örnek alınamaz**; kuyruk yalnız **alınmış** örnekleri saklar ve **alınmayan bir
+  örneği sonradan kurtaramaz**. Gerçekleşen boşluk `sampleGapMs`/`maxSampleGapMs` ile
+  **ölçülür ve raporlanır**; "kesintisiz örnekleme sağlandı" DENMEZ.
+
+### Kuyruk kapasitesinin karşılığı (48 kayıt) — gerçek sayı
+- Gönderim kapısı **60 s'de birdir**, yani kuyruk **en çok 1 kayıt/dk** boşaltır.
+  Kayıt ise **her kabul edilen örnekte** (artı onay anında geçmiş kayıtları)
+  eklenir: 2 s hedef kadansında **30 kayıt/dk**, 5 s kadansında 12 kayıt/dk.
+- Sonuç: kuyruk **48 dakikalık rota DEĞİL**, dolu kaldığı sürece **en yeni 48 örneği**
+  tutar ≈ **96 s** (2 s kadans) … **~4 dk** (5 s kadans). Dolu kuyrukta **en eski**
+  kayıt atılır ve `queueDropped` ile sayılır. Park hâlinde kayıtlar aynı park
+  anchor'ının zaman damgalı kopyaları olduğundan atılan en eski kopya rota bilgisi
+  taşımaz; **hareket hâlinde** ise atılan kayıt gerçek bir rota noktasıdır.
+- **Bu bir tasarım kararı gerektirir** (ör. parkta kayıt seyreltme veya gönderim
+  kapısına göre kayıt üretme); bu oturumda **uygulanmadı**, yalnız ölçülüp yazıldı.
+- Kuyruk **RAM'dir**: enerji kesilince gönderilmemiş her kayıt kaybolur.
+
+## Önceki oturum (2026-10-13, `wip/gnss-quality-gate-20261009`, HEAD 96457ff) — Örnekleme/gönderim ayrımı + kayıt kuyruğu
+
+> **Durum: YALNIZ HOST TESTLERİ + DERLEME.** Cihaza **yükleme, seri monitör, commit,
+> push veya sunucu değişikliği YAPILMADI.** Gerçek modem/şebeke davranışı
+> doğrulanmadı; aşağıdaki 2 s / 5 s değerleri **ÖLÇÜLMEDİ**, yalnız **hedeftir.**
+
+### Düzeltilen davranış (tek bütünleşik değişiklik)
+- **Readiness önbelleği:** doğrulanmış hazırlık akışı bir kez çalışır ve
+  `Status::gnssReadyCached` ile hatırlanır (`gnss_time::Plan::readinessVerified`).
+  Normal örneklerde uzun READY/probe turu **yapılmaz**. Bir **terminal ERROR / ERROR
+  fırtınası** (`Result::readinessInvalid`) önbelleği **geçersiz kılar** ve tam akış
+  yeniden çalışır. Sınırlı recovery/desync korunur.
+- **Örnekleme ve hareket kararı 60 s gönderim kapısından AYRILDI:** örnek kendi
+  kadansında (hedef: park 2 s, hareket 5 s) alınır; gönderim kapısı yalnızca
+  **kuyruktan** bir kaydın ne zaman gönderileceğini belirler.
+- **Hareket kararı her kabul edilen örnekte** verilir. `MOVING-CONFIRMED` /
+  `RELOCATED-STATIONARY` anında, bekletilen adayların **sıralı geçmişi**
+  (`MovementResult::history*`) kuyruğa yazılır: **rota başı kaybolmaz.**
+- **Kısa taşınma (yarıçap İÇİNDE, ör. ~30 m ofise yürütme):** park filtresi korunur;
+  hareketi **birkaç zaman sıralı, birbiriyle tutarlı ve AYNI yönde** kaliteli ölçüm
+  kümesiyle değerlendirir (`relocateMinM` / `relocateClusterM` /
+  `relocateBearingSpreadDeg`). Park **gürültüsü** anchor etrafında sıçrar, böyle bir
+  küme oluşturmaz → anchor kaymaz. **Yarıçap küçültülmedi.**
+- **Dönüşlerde ek nokta:** yeterli **mesafe + hız + baş değişimi** birlikte sağlanırsa
+  (`trackpolicy::isTurn`) dönüş sayılır; **düşük hızdaki gürültülü bearing dönüş
+  sayılmaz.**
+- **Sabit kapasiteli RAM kuyruğu** (`trackpolicy::TrackQueue`, 48 kayıt): kayıt
+  **zaman + konum + kalite** (+ park-filtreli anchor mı, gerçek GNSS mi) birlikte
+  saklanır. **FIFO** gönderim; başarısız gönderimde kayıt **silinmez** (peek → yalnız
+  HTTP 2xx'te pop), sınırlı retry/backoff. **Dolu kuyrukta en eski kayıt atılır** ve
+  `queueDropped` ile **sayılır** (kayıp politikası açık). **RAM kuyruğu enerji
+  kesilince KAYBOLUR** — bu sınır açıkça raporlanır.
+- **Tek modem UART sahibi:** eşzamanlı AT komutu çalıştırılmaz; **HTTPACTION
+  beklerken GNSS sorgusu YAPILMAZ** (belgelenmemiş eşzamanlılık varsayılmaz). Uzun
+  HTTPS işleminin ölçümü engellemesi **tek UART** nedeniyle tamamen kapatılamaz
+  (belgelenmiş paralel AT yoktur); engellenme süresi **`maxSampleGapMs` ile ÖLÇÜLÜP
+  raporlanır** — "kesintisiz örnekleme sağlandı" DENMEZ.
+- **Kalite eşikleri** (3D + ≥6 uydu + HDOP ≤ 2.5 + PDOP ≤ 4.0) ve **TLS context 2 /
+  ISRG Root X1** doğrulaması **değişmedi**; park-filtreli anchor ile gerçek GNSS
+  ölçümü sayaçlarda ayrılır (`anchorFilteredRecords` / `realGnssRecords`).
+- **Koordinatsız metrikler:** örnekleme aralığı + en uzun ölçüm boşluğu, hareket
+  teyit süresi, rota kayıt sayısı, kuyruk derinliği/kayıp/retry, HTTP sonucu.
+
+### Testler (bu oturum, `pio test -e native`)
+- **314/314 PASSED** (test_at_client, test_https_test, test_parsers, test_track).
+  Yeni anlamlı senaryolar: kuyruk FIFO + taşma/kayıp sayacı; dönüş eşikleri (yavaş
+  gürültü dönüş DEĞİL); kısa taşınma ile park gürültüsünün ayrılması; hareket
+  teyidinin sıralı geçmişi; **HTTP hatasında kuyruğun korunması + sıralı gönderim**;
+  desync'te kaydın korunması; **readiness önbelleğinin terminal ERROR sonrası
+  geçersizleşmesi** ve yeniden doğrulanması; tracker seviyesinde kısa taşınmanın
+  park anchor'ını yeniden kurması.
+
+### Derleme (bu oturum)
+- Dört ortam **SUCCESS**: `esp32-s3-a7670e-4g` (Flash %10.5), `...-httpstest` (%9.6),
+  `...-tracktest` (%10.3), `...-track` (RAM %5.7 ≈ 18548 B, Flash %11.1 ≈ 369777 B).
+- `git diff --check`: **temiz.** Dal/HEAD değişmedi (`...-20261009`, 96457ff).
+
+### Gerçek zaman hedeflerinin SINIRI
+- 2 s / 5 s / hareket teyit süresi ve en uzun ölçüm boşluğu **donanımda ölçülmedi**;
+  hedef değerlerdir. Gerçekleşen değerler `sampleGapMs` / `maxSampleGapMs` /
+  `lastMovementConfirmMs` ile cihazda okunacaktır.
+
+### Tek kontrollü saha testi planı (öneri)
+1. Firmware `...-track` cihaza yüklenir (bu görev kapsamı DIŞINDA).
+2. Park halinde ~5 dk: `sampleGapMs`/`maxSampleGapMs`, kuyruk derinliği ve anchor
+   sabitliği kaydedilir.
+3. Motosiklet gerçekten sürülür: hareket teyit süresi (`lastMovementConfirmMs`),
+   rota kayıt sayısı, dönüş kayıtları ve HTTP sonucu not edilir.
+4. **Kontrollü kısa taşınma** (ör. cihaz ~30 m yürütülür): anchor'ın **yeni**
+   konuma geçtiği ve eski başlangıç anchor'ına DÖNMEDİĞİ doğrulanır.
+5. KML ile karşılaştırma: tekrar eden sabit koordinatlar azalmalı; en büyük ardışık
+   boşluk küçülmeli. Sonuç yalnız bu tek testle "doğrulandı" sayılmaz.
+
 ## Bugünkü oturum (2026-10-08) — HTTPS / TLS teşhisi (kanıtla sınırlı)
 
 - **Gerçek HTTPS testi (cihazda):** tek `GET` (`+HTTPACTION`) sonucu **715**,

@@ -110,6 +110,123 @@ double haversineMeters(double lat1Deg, double lon1Deg, double lat2Deg,
   return 2.0 * kEarthRadiusM * std::asin(std::sqrt(a));
 }
 
+double bearingDeg(double lat1Deg, double lon1Deg, double lat2Deg, double lon2Deg) {
+  static const double kDegToRad = 3.14159265358979323846 / 180.0;
+  const double p1 = lat1Deg * kDegToRad;
+  const double p2 = lat2Deg * kDegToRad;
+  const double dl = (lon2Deg - lon1Deg) * kDegToRad;
+  const double y = std::sin(dl) * std::cos(p2);
+  const double x = std::cos(p1) * std::sin(p2) -
+                   std::sin(p1) * std::cos(p2) * std::cos(dl);
+  double b = std::atan2(y, x) / kDegToRad;
+  if (b < 0.0) {
+    b += 360.0;
+  }
+  return b;
+}
+
+double bearingDiffDeg(double aDeg, double bDeg) {
+  double d = std::fabs(aDeg - bDeg);
+  while (d > 360.0) {
+    d -= 360.0;
+  }
+  if (d > 180.0) {
+    d = 360.0 - d;
+  }
+  return d;
+}
+
+bool isTurn(double bearingDeltaDeg, double stepM, double speedKmh,
+            double minStepM, double minSpeedKmh, double minBearingDeltaDeg) {
+  if (stepM < minStepM) {
+    return false;  // too short to be a real direction change
+  }
+  if (speedKmh < minSpeedKmh) {
+    return false;  // slow / parked: a noisy bearing is NOT a turn
+  }
+  return bearingDeltaDeg >= minBearingDeltaDeg;
+}
+
+bool queuePush(TrackQueue& q, const TrackPoint& p) {
+  ++q.pushed;
+  if (q.count < kTrackQueueCapacity) {
+    const uint8_t idx = static_cast<uint8_t>((q.head + q.count) % kTrackQueueCapacity);
+    q.items[idx] = p;
+    ++q.count;
+    return true;
+  }
+  // FULL: overwrite the OLDEST record (the live route is what matters) and make
+  // the loss explicit and countable: the count AND the MEASUREMENT-time range of
+  // the dropped records are retained, so the gap can be reported as an interval.
+  const uint32_t droppedEpoch = q.items[q.head].epoch;
+  if (droppedEpoch != 0) {
+    if (q.firstDroppedEpoch == 0) {
+      q.firstDroppedEpoch = droppedEpoch;
+    }
+    q.lastDroppedEpoch = droppedEpoch;
+  }
+  q.items[q.head] = p;
+  q.head = static_cast<uint8_t>((q.head + 1) % kTrackQueueCapacity);
+  ++q.dropped;
+  return false;
+}
+
+bool queuePeek(const TrackQueue& q, TrackPoint& out) {
+  if (q.count == 0) {
+    return false;
+  }
+  out = q.items[q.head];
+  return true;
+}
+
+bool queuePop(TrackQueue& q, TrackPoint& out) {
+  if (q.count == 0) {
+    return false;
+  }
+  out = q.items[q.head];
+  q.head = static_cast<uint8_t>((q.head + 1) % kTrackQueueCapacity);
+  --q.count;
+  ++q.popped;
+  return true;
+}
+
+uint8_t refillRecordBudget(RecordBudget& budget, uint32_t budgetElapsedMs) {
+  if (!budget.started) {
+    budget.started = true;
+    budget.credits = budget.burstCredits;
+    budget.carryMs = 0;
+    return budget.credits;
+  }
+  if (budget.credits > budget.burstCredits) {
+    budget.credits = budget.burstCredits;  // never above the configured burst
+  }
+  if (budget.intervalMs == 0) {
+    budget.credits = budget.burstCredits;  // unlimited: no production control
+    budget.carryMs = 0;
+    return budget.credits;
+  }
+  budget.carryMs += budgetElapsedMs;
+  const uint32_t whole = budget.carryMs / budget.intervalMs;
+  if (whole > 0) {
+    budget.carryMs -= whole * budget.intervalMs;  // the remainder is KEPT
+    const uint32_t room =
+        budget.credits < budget.burstCredits
+            ? static_cast<uint32_t>(budget.burstCredits - budget.credits)
+            : 0u;
+    const uint32_t add = whole > room ? room : whole;
+    budget.credits = static_cast<uint8_t>(budget.credits + add);
+  }
+  return budget.credits;
+}
+
+bool takeRecordCredit(RecordBudget& budget) {
+  if (budget.credits == 0) {
+    return false;
+  }
+  --budget.credits;
+  return true;
+}
+
 const char* movementDecisionText(MovementDecision d) {
   switch (d) {
     case MovementDecision::First:
@@ -235,6 +352,7 @@ MovementResult evaluateMovement(const MovementFix& fix,
     state.anchorLon = fix.lon;
     state.moveCount = 0;
     state.relocCount = 0;
+    state.dispCount = 0;
     state.moving = false;
     state.calmCount = 0;
     state.lastLat = fix.lat;
@@ -249,7 +367,15 @@ MovementResult evaluateMovement(const MovementFix& fix,
   const double dist =
       haversineMeters(state.anchorLat, state.anchorLon, fix.lat, fix.lon);
   r.distanceFromAnchorM = dist;
-  const bool fixSpeedOk = fix.speedValid && fix.speedKmh >= th.gnssMoveSpeedKmh;
+  // Movement-SPEED evidence. A usable <speed> field from the SAME answer is
+  // preferred; when the answer carried none, the COORDINATE-DERIVED speed of the
+  // same measurement pair is used instead (nothing is taken from a different
+  // command). Either way this is only "a plausible motion speed": confirmation
+  // still requires consistent positions (a real step and a consistent derived
+  // speed), so the noisy GNSS field alone can never move the anchor.
+  const bool gnssSpeedOk = fix.speedValid && fix.speedKmh >= th.gnssMoveSpeedKmh;
+  const bool derivedSpeedOk = fix.derivedSpeedKmh >= th.gnssMoveSpeedKmh;
+  const bool fixSpeedOk = gnssSpeedOk || derivedSpeedOk;
 
   // --- MOVING mode (only the DERIVED speed keeps it alive) -----------------
   if (state.moving) {
@@ -283,6 +409,7 @@ MovementResult evaluateMovement(const MovementFix& fix,
       state.anchorLon = state.lastLon;
       state.moveCount = 0;
       state.relocCount = 0;
+      state.dispCount = 0;
       state.calmCount = 0;
       r.decision = MovementDecision::StationaryAnchored;
       r.reportAnchor = true;
@@ -295,13 +422,103 @@ MovementResult evaluateMovement(const MovementFix& fix,
 
   // --- STATIONARY / movement ----------------------------------------------
   if (dist <= th.anchorRadiusM) {
-    // Within the radius is stationary REGARDLESS of the (noisy) GNSS speed.
+    // Within the radius is stationary REGARDLESS of the (noisy) GNSS speed --
+    // UNLESS several time-ordered, mutually CONSISTENT samples form a tight
+    // cluster displaced from the anchor: that is a real SHORT carry (a walk),
+    // not park noise, and it must relocate the anchor instead of being hidden by
+    // the radius. The radius itself is NOT reduced for this.
+    // Coming back INSIDE the radius cancels a pending movement run: the held
+    // candidates are ELIMINATED (they are not recorded), so they are counted.
+    r.discardedCount = static_cast<uint8_t>(r.discardedCount + state.moveCount +
+                                            state.relocCount);
     state.moveCount = 0;
     state.relocCount = 0;
+    bool dispOk = (fix.epoch != 0) && dist >= th.relocateMinM;
+    const double fixBearing =
+        bearingDeg(state.anchorLat, state.anchorLon, fix.lat, fix.lon);
+    if (dispOk) {
+      for (uint8_t i = 0; i < state.dispCount && dispOk; ++i) {
+        const double legBearing =
+            bearingDeg(state.anchorLat, state.anchorLon, state.dispLat[i],
+                       state.dispLon[i]);
+        if (state.dispEpoch[i] == 0 || fix.epoch <= state.dispEpoch[i] ||
+            haversineMeters(state.dispLat[i], state.dispLon[i], fix.lat,
+                            fix.lon) > th.relocateClusterM ||
+            bearingDiffDeg(legBearing, fixBearing) >
+                th.relocateBearingSpreadDeg) {
+          dispOk = false;
+        }
+      }
+    }
+    if (!dispOk) {
+      // The displaced window did not stay consistent (or the fix came back closer
+      // than relocateMinM): every sample held in it is ELIMINATED.
+      r.discardedCount =
+          static_cast<uint8_t>(r.discardedCount + state.dispCount);
+      state.dispCount = 0;
+      if (dist >= th.relocateMinM && fix.epoch != 0) {
+        // A fresh displaced window starts with THIS sample.
+        state.dispLat[0] = fix.lat;
+        state.dispLon[0] = fix.lon;
+        state.dispEpoch[0] = fix.epoch;
+        state.dispCount = 1;
+      }
+    } else if (state.dispCount < 3) {
+      state.dispLat[state.dispCount] = fix.lat;
+      state.dispLon[state.dispCount] = fix.lon;
+      state.dispEpoch[state.dispCount] = fix.epoch;
+      ++state.dispCount;
+    } else {
+      // The window is FULL but has not been SUSTAINED long enough yet: keep slot
+      // 0 (the OLDEST displaced sample, so the MEASURED span can still grow) and
+      // roll the two newer slots. Without this, a fast sampling cadence (2 s)
+      // would cap the span at a few seconds and a real carry could never prove
+      // itself. Slot 0 stays bounded because the relocation fires as soon as the
+      // span threshold is met.
+      state.dispLat[1] = state.dispLat[2];
+      state.dispLon[1] = state.dispLon[2];
+      state.dispEpoch[1] = state.dispEpoch[2];
+      state.dispLat[2] = fix.lat;
+      state.dispLon[2] = fix.lon;
+      state.dispEpoch[2] = fix.epoch;
+    }
+    // A CONSISTENT cluster is not yet a carry: it must also be SUSTAINED in the
+    // samples' OWN GNSS time, so a systematic multipath bias that pulls a few
+    // consecutive fixes ~25 m in one direction cannot relocate a parked anchor.
+    // (relocateMinSpanSec == 0 keeps the older three-sample behaviour.)
+    const double dispSpanSec =
+        (state.dispCount >= 3 && fix.epoch >= state.dispEpoch[0])
+            ? static_cast<double>(fix.epoch - state.dispEpoch[0])
+            : 0.0;
+    if (state.dispCount >= 3 && dispSpanSec >= th.relocateMinSpanSec) {
+      const double centerLat =
+          median3(state.dispLat[0], state.dispLat[1], state.dispLat[2]);
+      const double centerLon =
+          median3(state.dispLon[0], state.dispLon[1], state.dispLon[2]);
+      for (uint8_t i = 0; i < 3; ++i) {  // ordered history for route fidelity
+        r.historyLat[i] = state.dispLat[i];
+        r.historyLon[i] = state.dispLon[i];
+        r.historyEpoch[i] = state.dispEpoch[i];
+        r.historySpeedValid[i] = false;
+        r.historySpeedKmh[i] = 0.0;
+      }
+      r.historyCount = 3;
+      state.anchorLat = centerLat;
+      state.anchorLon = centerLon;
+      state.lastLat = centerLat;
+      state.lastLon = centerLon;
+      state.lastEpoch = fix.epoch;
+      state.dispCount = 0;
+      r.decision = MovementDecision::RelocatedStationary;
+      r.reportAnchor = true;
+      return r;
+    }
     r.decision = MovementDecision::StationaryAnchored;
     r.reportAnchor = true;
     return r;
   }
+  // Beyond the radius: the OUTSIDE-cluster rule owns relocation.
+  state.dispCount = 0;
 
   if (fixSpeedOk) {
     // Movement-sample run: THREE consistent samples are required (each step
@@ -318,17 +535,31 @@ MovementResult evaluateMovement(const MovementFix& fix,
       r.computedSpeedKmh = derived;
       if (!(derived >= 0.0 && step >= th.pairMinM &&
             derived >= th.computedMoveMinKmh)) {
-        state.moveCount = 0;  // inconsistent: restart the run
+        // Inconsistent: the run restarts and the samples held in it are
+        // ELIMINATED (they are not recorded), so they are counted.
+        r.discardedCount =
+            static_cast<uint8_t>(r.discardedCount + state.moveCount);
+        state.moveCount = 0;
       }
     }
     if (state.moveCount < 3) {
       state.moveLat[state.moveCount] = fix.lat;
       state.moveLon[state.moveCount] = fix.lon;
       state.moveEpoch[state.moveCount] = fix.epoch;
+      state.moveSpeedValid[state.moveCount] = fix.speedValid;
+      state.moveSpeedKmh[state.moveCount] = fix.speedKmh;
       ++state.moveCount;
     }
     state.relocCount = 0;  // a high-speed fix is not part of a low-speed cluster
     if (state.moveCount >= 3) {
+      for (uint8_t i = 0; i < 3; ++i) {  // ordered history for route fidelity
+        r.historyLat[i] = state.moveLat[i];
+        r.historyLon[i] = state.moveLon[i];
+        r.historyEpoch[i] = state.moveEpoch[i];
+        r.historySpeedValid[i] = state.moveSpeedValid[i];
+        r.historySpeedKmh[i] = state.moveSpeedKmh[i];
+      }
+      r.historyCount = 3;
       state.moving = true;
       state.calmCount = 0;
       state.lastLat = fix.lat;
@@ -346,7 +577,9 @@ MovementResult evaluateMovement(const MovementFix& fix,
     return r;
   }
 
-  // Low/invalid-speed sample beyond the radius: only the relocation cluster.
+  // Low/invalid-speed sample beyond the radius: only the relocation cluster. The
+  // pending movement run is ELIMINATED here (its samples are not recorded).
+  r.discardedCount = static_cast<uint8_t>(r.discardedCount + state.moveCount);
   state.moveCount = 0;
   bool clusterOk = (fix.epoch != 0);
   for (uint8_t i = 0; i < state.relocCount && clusterOk; ++i) {
@@ -357,19 +590,51 @@ MovementResult evaluateMovement(const MovementFix& fix,
     }
   }
   if (!clusterOk) {
+    // The cluster broke: the samples held in it are ELIMINATED (not recorded).
+    r.discardedCount = static_cast<uint8_t>(r.discardedCount + state.relocCount);
     state.relocCount = 0;
   }
   if (state.relocCount < 3) {
     state.relocLat[state.relocCount] = fix.lat;
     state.relocLon[state.relocCount] = fix.lon;
     state.relocEpoch[state.relocCount] = fix.epoch;
+    state.relocSpeedValid[state.relocCount] = fix.speedValid;
+    state.relocSpeedKmh[state.relocCount] = fix.speedKmh;
     ++state.relocCount;
+  } else {
+    // Same rule as the INSIDE-radius cluster: keep the OLDEST sample of the
+    // cluster so the measured span can grow at any sampling cadence, and roll
+    // the two newer slots.
+    state.relocLat[1] = state.relocLat[2];
+    state.relocLon[1] = state.relocLon[2];
+    state.relocEpoch[1] = state.relocEpoch[2];
+    state.relocSpeedValid[1] = state.relocSpeedValid[2];
+    state.relocSpeedKmh[1] = state.relocSpeedKmh[2];
+    state.relocLat[2] = fix.lat;
+    state.relocLon[2] = fix.lon;
+    state.relocEpoch[2] = fix.epoch;
+    state.relocSpeedValid[2] = fix.speedValid;
+    state.relocSpeedKmh[2] = fix.speedKmh;
   }
-  if (state.relocCount >= 3) {
+  // A low-speed cluster must be SUSTAINED in GNSS time before it may relocate:
+  // consecutive biased fixes beyond the radius are not a carried displacement.
+  const double relocSpanSec =
+      (state.relocCount >= 3 && fix.epoch >= state.relocEpoch[0])
+          ? static_cast<double>(fix.epoch - state.relocEpoch[0])
+          : 0.0;
+  if (state.relocCount >= 3 && relocSpanSec >= th.relocateMinSpanSec) {
     const double centerLat =
         median3(state.relocLat[0], state.relocLat[1], state.relocLat[2]);
     const double centerLon =
         median3(state.relocLon[0], state.relocLon[1], state.relocLon[2]);
+    for (uint8_t i = 0; i < 3; ++i) {  // ordered history for route fidelity
+      r.historyLat[i] = state.relocLat[i];
+      r.historyLon[i] = state.relocLon[i];
+      r.historyEpoch[i] = state.relocEpoch[i];
+      r.historySpeedValid[i] = state.relocSpeedValid[i];
+      r.historySpeedKmh[i] = state.relocSpeedKmh[i];
+    }
+    r.historyCount = 3;
     state.anchorLat = centerLat;
     state.anchorLon = centerLon;
     state.lastLat = centerLat;

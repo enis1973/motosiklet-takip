@@ -931,6 +931,121 @@ static void printTrackStatus(const tracker::Status& st, tracker::Step last) {
     Serial.println(st.lastAnchorHdopMax, 1);
   }
 
+  Serial.println(F("  -- sampling / recording (coordinate-free, MEASURED) --"));
+  Serial.print(F("  readiness cached  : "));
+  Serial.println(st.gnssReadyCached ? F("yes (this boot)") : F("no (full flow)"));
+  Serial.print(F("  sample interval ms: "));
+  Serial.print(static_cast<unsigned long>(st.sampleGapMs));
+  Serial.print(F("  (longest gap "));
+  Serial.print(static_cast<unsigned long>(st.maxSampleGapMs));
+  Serial.println(F(")"));
+  Serial.print(F("  samples accepted  : "));
+  Serial.println(static_cast<unsigned long>(st.samplesAccepted));
+  Serial.print(F("  route records     : "));
+  Serial.println(static_cast<unsigned long>(st.routeRecords));
+  Serial.print(F("  anchor-filtered   : "));
+  Serial.print(static_cast<unsigned long>(st.anchorFilteredRecords));
+  Serial.print(F("  / real GNSS fixes "));
+  Serial.println(static_cast<unsigned long>(st.realGnssRecords));
+  Serial.print(F("  turn records      : "));
+  Serial.println(static_cast<unsigned long>(st.turnRecords));
+  Serial.print(F("  movement confirms : "));
+  Serial.print(static_cast<unsigned long>(st.movementConfirms));
+  Serial.print(F("  (last confirm ms "));
+  Serial.print(static_cast<unsigned long>(st.lastMovementConfirmMs));
+  Serial.println(F(")"));
+  Serial.print(F("  queue depth       : "));
+  Serial.print(static_cast<unsigned long>(st.queue.count));
+  Serial.print(F("  pushed/lost/sent  : "));
+  Serial.print(static_cast<unsigned long>(st.queuePushed));
+  Serial.print(F(" / "));
+  Serial.print(static_cast<unsigned long>(st.queueDropped));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.queueSent));
+  Serial.print(F("  send retries/fails: "));
+  Serial.print(static_cast<unsigned long>(st.sendRetries));
+  Serial.print(F(" / "));
+  Serial.println(static_cast<unsigned long>(st.httpFailures));
+  Serial.println(F("  -- record selection / send capacity (coordinate-free) --"));
+  Serial.print(F("  records selected  : "));
+  Serial.print(static_cast<unsigned long>(st.recordsSelected));
+  Serial.print(F("  (ELIMINATED/LOST "));
+  Serial.print(static_cast<unsigned long>(st.recordsEliminated));
+  Serial.print(F(", of which TURN points "));
+  Serial.print(static_cast<unsigned long>(st.turnPointsEliminated));
+  Serial.println(F(")"));
+  Serial.print(F("  not eligible      : "));
+  Serial.print(static_cast<unsigned long>(st.recordsDecimated));
+  Serial.print(F("  (no new information); movement candidates discarded "));
+  Serial.println(static_cast<unsigned long>(st.candidatesDiscarded));
+  Serial.print(F("  record interval ms: "));
+  Serial.print(static_cast<unsigned long>(st.recordGapMs));
+  Serial.print(F("  (longest "));
+  Serial.print(static_cast<unsigned long>(st.maxRecordGapMs));
+  Serial.println(F(") -- the MEASURED route resolution"));
+  Serial.print(F("  send interval used: "));
+  Serial.print(static_cast<unsigned long>(st.lastEffectiveSendIntervalSec));
+  Serial.print(F(" s; accepted-send gap ms "));
+  Serial.print(static_cast<unsigned long>(st.sendGapMs));
+  Serial.print(F("  (longest "));
+  Serial.print(static_cast<unsigned long>(st.maxSendGapMs));
+  Serial.println(F(")"));
+  Serial.print(F("  ROUTE TARGET      : "));
+  Serial.print(static_cast<unsigned long>(appcfg::TRACK_LOOP_MOVING_SEND_INTERVAL_SEC));
+  Serial.print(F(" s while moving -- "));
+  if (st.movement.moving) {
+    Serial.print(st.routeTargetMet ? F("MET") : F("NOT MET"));
+    Serial.print(F(" (misses "));
+    Serial.print(static_cast<unsigned long>(st.routeTargetMisses));
+    Serial.println(F(")"));
+  } else {
+    Serial.println(F("n/a (not moving; park cadence)"));
+  }
+  Serial.print(F("  queue accounting  : pushed "));
+  Serial.print(static_cast<unsigned long>(st.queue.pushed));
+  Serial.print(F(" = sent "));
+  Serial.print(static_cast<unsigned long>(st.queue.popped));
+  Serial.print(F(" + held "));
+  Serial.print(static_cast<unsigned long>(st.queue.count));
+  Serial.print(F(" + dropped "));
+  Serial.println(static_cast<unsigned long>(st.queue.dropped));
+  if (st.queue.dropped > 0) {
+    Serial.print(F("  dropped time span : "));
+    Serial.print(static_cast<unsigned long>(st.queue.firstDroppedEpoch));
+    Serial.print(F(" .. "));
+    Serial.print(static_cast<unsigned long>(st.queue.lastDroppedEpoch));
+    Serial.println(F(" (GNSS UTC seconds; 0 = not available)"));
+  }
+  Serial.print(F("  send duration ms  : "));
+  Serial.print(static_cast<unsigned long>(st.lastSendDurationMs));
+  Serial.print(F("  (longest "));
+  Serial.print(static_cast<unsigned long>(st.maxSendDurationMs));
+  Serial.println(F(") = the MEASURED send capacity the record budget obeys"));
+  Serial.print(F("  URC wait limit ms : "));
+  Serial.println(static_cast<unsigned long>(appcfg::HTTPS_TEST_URC_TIMEOUT_MS));
+  Serial.println(F("  NOTE: a send keeps the DOCUMENTED URC timeout (never a shorter"));
+  Serial.println(F("  one -- a late answer would desync the channel), so a long send"));
+  Serial.println(F("  still PAUSES sampling: the gap is measured above and is NEVER"));
+  Serial.println(F("  claimed absent."));
+  Serial.println(F("  NOTE: record production is budgeted to ONE per send interval"));
+  Serial.println(F("  (the interval rises with the MEASURED send duration), so a"));
+  Serial.println(F("  healthy link cannot make the queue grow without bound."));
+  Serial.println(F("  NOTE: the recording queue is in RAM ONLY -- a power cut LOSES"));
+  Serial.println(F("  every unsent record. A failed send keeps its record (retried)."));
+  Serial.println(F("  NOTE: the queue records only what was SAMPLED. The modem has ONE"));
+  Serial.println(F("  UART, so a long HTTPS wait blocks the next sample; the resulting"));
+  Serial.println(F("  gap is MEASURED above (longest gap) and a sample that was never"));
+  Serial.println(F("  taken cannot be recovered later by the queue."));
+  Serial.println(F("  NOTE: an accepted HTTP 200 is transport acceptance ONLY; the row in"));
+  Serial.println(F("  the server database/map is verified SEPARATELY, never inferred."));
+
+  // MEASURED stack headroom of the calling task (this is the loopTask): kept as a
+  // diagnostic so a future stack regression shows up as a NUMBER instead of a
+  // silent reboot loop ("Stack canary watchpoint triggered (loopTask)").
+  Serial.print(F("  loopTask stack free (min): "));
+  Serial.print(static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
+  Serial.println(F(" bytes -- MEASURED headroom (0 = it overflowed)"));
+
   Serial.print(F("  AT channel desync : "));
   Serial.println(st.desynced ? F("YES (stopped; restart the device)") : F("no"));
   Serial.print(F("  reason            : "));
@@ -950,7 +1065,25 @@ static void runTrackLoop() {
 
   atModem.begin();
 
-  tracker::Config cfg;
+  // STACK EVIDENCE (measured on the DEVICE, not assumed): with these two objects
+  // as plain LOCALS the 8 KB loopTask stack overflowed --
+  //   "Guru Meditation Error: Core 1 panic'ed (Unhandled debug exception)
+  //    Debug exception reason: Stack canary watchpoint triggered (loopTask)"
+  // and the decoded backtrace was
+  //   loopTask -> setup -> runTrackLoop -> tracker::run -> tracker::step ->
+  //   AtClient::send -> ArduinoUartStream::write -> UART write (ESP-IDF)
+  // i.e. it tripped on the FIRST AT write, because the tracker state is BIG (a
+  // fixed 48-record queue plus the anchor/movement state) while the deepest frames
+  // of the chain still need the stack. The correct LIFETIME of that state is the
+  // whole run, so it lives in STATIC storage and the stack is left to the call
+  // chain. The stack size is deliberately NOT enlarged: the big objects simply do
+  // not belong on it. `loopTask stack free` in the status block reports the
+  // MEASURED headroom.
+  static tracker::Config cfgStorage;
+  static tracker::Status stStorage;
+  tracker::Config& cfg = cfgStorage;
+  tracker::Status& st = stStorage;
+
   cfg.rootUrl = appcfg::TRACK_SERVER_ROOT_URL;
   cfg.ingestUrl = appcfg::TRACK_INGEST_URL;
   cfg.uniqueId = appcfg::TRACK_UNIQUE_ID;
@@ -959,6 +1092,10 @@ static void runTrackLoop() {
   cfg.caPem = tlsctx::kIsrgRootX1Pem;
   cfg.caPemLen = tlsctx::kIsrgRootX1PemLen;
   cfg.cadence.sendIntervalSec = appcfg::TRACK_LOOP_SEND_INTERVAL_SEC;
+  cfg.cadence.movingSendIntervalSec = appcfg::TRACK_LOOP_MOVING_SEND_INTERVAL_SEC;
+  cfg.cadence.backlogSendIntervalSec = appcfg::TRACK_LOOP_BACKLOG_SEND_INTERVAL_SEC;
+  cfg.backlogSendThreshold = appcfg::TRACK_LOOP_BACKLOG_SEND_THRESHOLD;
+  cfg.routeTargetSlackMs = appcfg::TRACK_LOOP_ROUTE_TARGET_SLACK_MS;
   cfg.cadence.maxFixAgeSec = appcfg::TRACK_LOOP_MAX_FIX_AGE_SEC;
   cfg.cadence.futureTolSec = appcfg::TRACK_LOOP_FUTURE_TOL_SEC;
   cfg.gnssMaxWaitMs = appcfg::TRACK_LOOP_GNSS_MAX_WAIT_MS;
@@ -978,6 +1115,21 @@ static void runTrackLoop() {
   cfg.pairMinM = appcfg::TRACK_LOOP_PAIR_MIN_M;
   cfg.clusterMaxM = appcfg::TRACK_LOOP_CLUSTER_MAX_M;
   cfg.movingExitKmh = appcfg::TRACK_LOOP_MOVING_EXIT_KMH;
+  cfg.relocateMinM = appcfg::TRACK_LOOP_RELOCATE_MIN_M;
+  cfg.relocateClusterM = appcfg::TRACK_LOOP_RELOCATE_CLUSTER_M;
+  cfg.relocateBearingSpreadDeg = appcfg::TRACK_LOOP_RELOCATE_BEARING_SPREAD_DEG;
+  cfg.relocateMinSpanSec = appcfg::TRACK_LOOP_RELOCATE_MIN_SPAN_SEC;
+  cfg.sampleIntervalMs = appcfg::TRACK_LOOP_SAMPLE_INTERVAL_MS;
+  cfg.recordIntervalParkMs = appcfg::TRACK_LOOP_RECORD_INTERVAL_MS;
+  cfg.recordIntervalMovingMs = appcfg::TRACK_LOOP_RECORD_INTERVAL_MOVING_MS;
+  cfg.recordBurstCredits = appcfg::TRACK_LOOP_RECORD_BURST;
+  cfg.recordMinDistanceM = appcfg::TRACK_LOOP_RECORD_MIN_DIST_M;
+  cfg.recordTurnPoints = appcfg::TRACK_LOOP_RECORD_TURN_POINTS;
+  cfg.recordHighWaterMark = appcfg::TRACK_LOOP_RECORD_HIGH_WATER;
+  cfg.movingSampleIntervalMs = appcfg::TRACK_LOOP_MOVING_SAMPLE_INTERVAL_MS;
+  cfg.turnMinStepM = appcfg::TRACK_LOOP_TURN_MIN_STEP_M;
+  cfg.turnMinSpeedKmh = appcfg::TRACK_LOOP_TURN_MIN_SPEED_KMH;
+  cfg.turnMinBearingDeltaDeg = appcfg::TRACK_LOOP_TURN_MIN_BEARING_DELTA_DEG;
   // Initial-anchor estimation: five DISTINCT-GNSS-time quality samples, robust
   // outlier rejection, bounded HDOP-weighted mean. See config.h for the rationale.
   cfg.anchor.sampleGoal = appcfg::TRACK_ANCHOR_SAMPLE_GOAL;
@@ -996,8 +1148,8 @@ static void runTrackLoop() {
   cfg.certDownTimeoutMs = appcfg::HTTPS_TEST_CCERTDOWN_TIMEOUT_MS;
   cfg.retries = 1;
 
-  tracker::Status st;
   // run() loops FOREVER and returns ONLY on an AT-channel desync (no reboot loop).
+  // `st` is the STATIC tracker state declared at the top of this function.
   tracker::run(atModem, nowMs, delayMs, cfg, st, trackStage, nullptr);
   printTrackStatus(st, tracker::Step::Desynced);
   logger::note("Tracking stopped: the AT channel is desynchronised. Restart the device.");

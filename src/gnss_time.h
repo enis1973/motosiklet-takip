@@ -85,6 +85,15 @@ struct Plan {
   // accepted only when it is a 3D fix with enough satellites and a good DOP; a
   // coordinate that fails the gate is NEVER handed to the caller (so it can never
   // build or move an anchor). Disable only for host tests of older behaviour.
+  // When true the caller CERTIFIES that the GNSS engine was already verified
+  // ready EARLIER in this boot, so the whole (bounded but long) readiness
+  // sequence -- power query, power-on, READY wait, probes -- is SKIPPED and the
+  // poll starts at once. The caller MUST clear this flag on any terminal ERROR,
+  // power loss or restart (see Result::readinessInvalid), so a cold boot or a
+  // real fault still runs the full flow. It changes NOTHING about the bounded
+  // recovery / desync protections.
+  bool   readinessVerified = false;
+
   bool   qualityGateEnabled = true;
   int    qualityMinFixMode = 3;     // 3 = 3D
   int    qualityMinSats = 6;        // total satellites used >= 6
@@ -202,6 +211,10 @@ struct Result {
   int probeCgpsOutcome = -1;    // -1 none, 0 rejected, 1 answered, 2 inconclusive
   int probeCgnssOutcome = -1;   // ...for AT+CGNSSINFO (same encoding)
   bool recoveryUsed = false;    // the ONE controlled power-cycle actually ran
+  // The engine stopped accepting position queries while the caller had certified
+  // it ready (a terminal ERROR / ERROR storm during the poll): the caller MUST
+  // treat the readiness cache as INVALID and run the full readiness flow again.
+  bool readinessInvalid = false;
   std::string readinessText;    // short "ready (...)" / "NOT ready (...)" summary
   uint32_t maxErrorStreak = 0;  // longest run of CONSECUTIVE poll terminal ERRORs
   bool errorStorm = false;      // the poll stopped early on repeated ERRORs

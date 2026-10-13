@@ -74,6 +74,66 @@ struct Config {
   double clusterMaxM = 20.0;        // relocation cluster radius
   double movingExitKmh = 1.5;       // derived speed below this (calm) exits
 
+  // Short-displacement relocation (a real SLOW carry INSIDE the radius): several
+  // time-ordered, mutually consistent quality samples displaced from the anchor
+  // relocate it. Park noise does not form such a cluster, so it never relocates.
+  // The direction is the COORDINATE-DERIVED bearing (anchor -> sample), never the
+  // GNSS course/bearing field, which is meaningless while (nearly) stationary.
+  // A merely CONSISTENT cluster is not enough: it must also be SUSTAINED in the
+  // samples' own MEASURED GNSS time (`relocateMinSpanSec`), because a systematic
+  // multipath bias can pull several consecutive fixes ~25 m in ONE direction.
+  double relocateMinM = 25.0;             // displaced-cluster distance (m)
+  double relocateClusterM = 20.0;         // max mutual spread of the cluster (m)
+  double relocateBearingSpreadDeg = 60.0; // max pairwise bearing disagreement
+  double relocateMinSpanSec = 20.0;       // sustained displacement (s; 0 = none)
+
+  // RECORD SELECTION / production control (sampling is NOT recording). A ROUTE
+  // RECORD is produced only when it carries new information (first point, a real
+  // turn, a MOVING distance step, or the mode's record interval) AND the send path
+  // can still catch up. The budget is a token bucket refilled at that interval with
+  // `recordBurstCredits` of allowance; its effective interval is raised to the
+  // MEASURED longest send duration, so production can never exceed the capacity
+  // that was actually achieved. The intervals are SPLIT BY MODE:
+  uint32_t recordIntervalParkMs = 60000;   // PARKED: one record per minute
+  uint32_t recordIntervalMovingMs = 5000;  // MOVING: the ROUTE TARGET resolution
+  uint8_t  recordBurstCredits = 4;     // bounded burst above the steady rate
+  double   recordMinDistanceM = 50.0;  // a MOVING point worth an early record
+  bool     recordTurnPoints = true;    // a real turn forces an early record
+  // A BACKLOG exists once the queue holds this many records: the send gate then
+  // uses the SHORT backlog interval (Cadence::backlogSendIntervalSec) instead of
+  // the park interval, so a fast link is never throttled after an outage.
+  uint8_t  backlogSendThreshold = 2;
+  // How much longer than the MOVING send target a gap may be before it is counted
+  // as a MISSED route-resolution target (reported, never silently tolerated).
+  uint32_t routeTargetSlackMs = 1000;
+  // HIGH-WATER MARK: while the queue already holds this many records (a backlog),
+  // record PRODUCTION PAUSES (counted as deferred) so the backlog can be drained
+  // at the send capacity instead of overflowing the queue. The oldest records are
+  // therefore never silently overwritten: the loss policy stays "refuse to
+  // produce", and the queue stays far below its 48-record capacity.
+  uint8_t  recordHighWaterMark = 8;
+  // SINGLE UART: a long +HTTPACTION wait also BLOCKS sampling (no documented
+  // concurrent AT command exists, so no concurrency is assumed). Sampling
+  // PRIORITY is applied at scheduling level -- a due sample is always taken
+  // before the send in the same cycle -- while the send keeps the DOCUMENTED URC
+  // timeout (cfg.urcTimeoutMs). Shortening that wait is NOT done: a late answer
+  // would leave stale input and desynchronise the channel. The residual sampling
+  // gap is therefore MEASURED (sampleGapMs/maxSampleGapMs) and reported, never
+  // declared absent.
+
+  // Sampling cadence, DECOUPLED from the send gate. These are TARGETS only: the
+  // actually achieved intervals depend on the modem and MUST be measured on the
+  // device (see Status::sampleGapMs / Status::maxSampleGapMs) -- they are never
+  // declared as achieved here.
+  uint32_t sampleIntervalMs = 2000;        // target: keep the GNSS warm while still
+  uint32_t movingSampleIntervalMs = 5000;  // target: a route point while moving
+
+  // Turn recording: an EXTRA point on a real direction change. A slow/ noisy
+  // bearing while (nearly) parked is never a turn (see trackpolicy::isTurn).
+  double turnMinStepM = 15.0;
+  double turnMinSpeedKmh = 3.0;
+  double turnMinBearingDeltaDeg = 30.0;
+
   // Initial-anchor estimation (see trackpolicy::AnchorThresholds). The FIRST
   // anchor is an HDOP-weighted estimate over `anchor.sampleGoal` MATCHED quality
   // samples that belong to DISTINCT GNSS times; an inconsistent window produces
@@ -133,7 +193,8 @@ struct Status {
 
   uint32_t lastSendMs = 0;      // start of the most recent send ATTEMPT
   bool hasSent = false;
-  uint32_t successCount = 0;    // positions the server accepted (HTTP 2xx/3xx...)
+  uint32_t successCount = 0;    // positions the server accepted (HTTP 200 ONLY;
+                                // a DB/map row is verified separately)
   uint32_t attemptCount = 0;    // send attempts
   uint32_t skipCount = 0;       // cycles skipped (not due / no fresh fix)
   uint8_t  consecutiveFailures = 0;
@@ -174,6 +235,11 @@ struct Status {
   trackpolicy::MovementState movement;  // anchor / samples / cluster / moving
   trackpolicy::AnchorState anchor;      // initial-anchor estimator (matched samples)
   std::string lastMovementDecision;     // FIRST / STATIONARY-ANCHORED / ...
+  // A MOVE-CANDIDATE (a recent sample beyond the radius) counts as "possibly
+  // moving": the MOVING cadence and the MOVING record resolution then apply from
+  // the FIRST candidate, so a route does not lose its beginning to the park
+  // cadence while movement is still being confirmed.
+  bool movementPending = false;
   double lastMovementDistanceM = 0.0;   // distance from the anchor (m)
   double lastMovementStepM = 0.0;       // step from the candidate/last (m)
   double lastMovementGnssKmh = -1.0;    // the reported GNSS speed (-1 = invalid)
@@ -197,11 +263,92 @@ struct Status {
   double   lastAnchorHdopMean = -1.0;
   double   lastAnchorHdopMax = -1.0;
 
+  // --- Sampling / recording metrics (coordinate-free) ------------------------
+  bool     gnssReadyCached = false;    // the readiness flow was verified this boot
+  bool     hasSampled = false;         // at least one sampling cycle has run
+  uint32_t lastSampleMs = 0;           // monotonic time of the last sample
+  uint32_t sampleGapMs = 0;            // most recently MEASURED sampling gap
+  uint32_t maxSampleGapMs = 0;         // longest MEASURED sampling gap
+  uint32_t samplesAccepted = 0;        // accepted samples (anchor feed)
+  uint32_t routeRecords = 0;           // points pushed to the recording queue
+  uint32_t turnRecords = 0;            // extra points recorded on a turn
+  uint32_t anchorFilteredRecords = 0;  // records that are the park-filtered anchor
+  uint32_t realGnssRecords = 0;        // records that are a REAL GNSS fix
+  uint32_t movementConfirms = 0;       // MOVING-CONFIRMED transitions observed
+  uint32_t lastMovementConfirmMs = 0;  // measured confirmation delay (0 = n/a)
+
+  // --- Recording queue (RAM only; lost on power loss) ------------------------
+  trackpolicy::TrackQueue queue;       // fixed-capacity ring (see track_policy.h)
+  uint32_t queueDepth = 0;
+  uint32_t queuePushed = 0;
+  uint32_t queueDropped = 0;           // loss policy: the OLDEST record is dropped
+  uint32_t queueSent = 0;
+  uint32_t sendRetries = 0;            // sends retried after a failure
+  uint32_t httpFailures = 0;           // non-2xx / unparsed HTTP results
+  bool     lastSentWasFilteredAnchor = false;
+  uint32_t movementStartMs = 0;        // when the current move-candidate run began
+
+  // --- Record SELECTION / budget accounting (coordinate-free) ----------------
+  trackpolicy::RecordBudget recordBudget;  // production control (token bucket)
+  uint32_t lastBudgetMs = 0;           // last budget refill time (monotonic)
+  bool     hasRecord = false;          // at least one route record exists
+  uint32_t lastRecordMs = 0;           // monotonic time of the last SELECTED record
+  // MEASUREMENT time of the last STORED record. A record may only be stored with a
+  // STRICTLY NEWER measurement time: the same GNSS time is one point, and a
+  // candidate held back during the movement-confirmation phase may already have
+  // been stored as the park anchor -- it must never be stored (or sent) twice.
+  uint32_t lastRecordEpoch = 0;
+  double   lastRecordLat = 0.0;        // position of the last SELECTED record
+  double   lastRecordLon = 0.0;
+  uint32_t recordsSelected = 0;        // records produced (oldest-first in the queue)
+  // ELIMINATED = an ELIGIBLE point that was NOT stored (budget spent / backlog
+  // brake). It is a LOST record, not a deferred one: it says so in the name.
+  uint32_t recordsEliminated = 0;
+  uint32_t turnPointsEliminated = 0;   // ... of which real TURN points (visible!)
+  uint32_t recordsDecimated = 0;       // samples not eligible (no new information)
+  // Candidates the MOVEMENT policy itself threw away (a restarted run, a rejected
+  // displaced window). They were never stored, so they are lost records too.
+  uint32_t candidatesDiscarded = 0;
+  // MEASURED route resolution: the interval between two SELECTED records.
+  uint32_t recordGapMs = 0;
+  uint32_t maxRecordGapMs = 0;
+  uint32_t lastSendDurationMs = 0;     // MEASURED duration of the last send attempt
+  uint32_t maxSendDurationMs = 0;      // MEASURED longest send attempt
+  // MEASURED send cadence + the ROUTE TARGET verdict (moving only).
+  uint32_t sendGapMs = 0;              // between two ACCEPTED sends
+  uint32_t maxSendGapMs = 0;
+  uint32_t routeTargetMisses = 0;      // accepted sends further apart than the target
+  bool     routeTargetMet = false;     // the moving target was met (no misses)
+  uint32_t lastEffectiveSendIntervalSec = 0;  // the gate actually used
+  // A relocation is an INFERENCE from a clustered, direction-consistent
+  // displacement -- NOT proof of motion (a sustained systematic bias looks the
+  // same). It is reported as such and never sets moving mode.
+  bool     lastRelocationInferred = false;
+  // The PREVIOUS accepted sample (position + its OWN valid GNSS time) and whether
+  // one exists: used ONLY to derive a local fallback movement speed.
+  bool     hasPrevSample = false;
+  double   prevSampleLat = 0.0;
+  double   prevSampleLon = 0.0;
+  uint32_t prevSampleEpoch = 0;
+  // The last ACCEPTED send and whether one happened: used to MEASURE the achieved
+  // route cadence and to report the target verdict honestly.
+  bool     hasAcceptedSend = false;
+  uint32_t lastAcceptedSendMs = 0;
+
+  // Last accepted REAL fix + the last leg bearing, used ONLY for turn detection.
+  bool     haveLastFixForTurn = false;
+  double   lastFixLat = 0.0;
+  double   lastFixLon = 0.0;
+  uint32_t lastFixEpochForTurn = 0;
+  bool     haveLastLeg = false;
+  double   lastLegBearing = 0.0;
+
   std::string lastReason;
 };
 
 enum class Step {
-  Sent,            // exactly one position was sent and the server accepted it
+  Sent,            // one position was sent and the server answered HTTP 200
+                   // (transport acceptance ONLY; the map/DB record is separate)
   NotDue,          // the 60 s cadence gate is not satisfied yet
   FixUnavailable,  // no valid/fresh fix this cycle (nothing sent)
   BackoffWait,     // a network failure occurred; back off before retrying

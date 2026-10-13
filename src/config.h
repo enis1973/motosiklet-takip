@@ -248,7 +248,21 @@ constexpr uint32_t    TRACK_MAX_FIX_AGE_SEC  = 900;               // vs trusted 
 // is ENABLED for the FIRST preparation failure only: the tracker holds a budget
 // of at most ONE controlled power-cycle for its whole lifetime (OFF is verified
 // before ON is sent again, and no power command is sent on a desynced channel).
-constexpr uint32_t TRACK_LOOP_SEND_INTERVAL_SEC     = 60;      // >= 60 s between sends
+constexpr uint32_t TRACK_LOOP_SEND_INTERVAL_SEC     = 60;      // PARKED cadence
+// The SEND cadence is SPLIT BY MODE: a parked device only needs a heartbeat, while
+// a MOVING device is judged by its ROUTE RESOLUTION. TRACK_LOOP_MOVING_SEND_INTERVAL_SEC
+// is the ROUTE TARGET (initial: 5 s). It is a TARGET, not a promise: the achieved
+// cadence is MEASURED (sendGapMs/maxSendGapMs) and reported as met/not met.
+constexpr uint32_t TRACK_LOOP_MOVING_SEND_INTERVAL_SEC = 5;
+// A BACKLOG (more than TRACK_LOOP_BACKLOG_SEND_THRESHOLD records waiting) is
+// drained with this SHORT interval instead of the park cadence, so a fast or
+// recovered link is never throttled after an outage. The UART still carries ONE
+// exchange at a time and a due sample is still taken before the send.
+constexpr uint32_t TRACK_LOOP_BACKLOG_SEND_INTERVAL_SEC = 1;
+constexpr uint8_t  TRACK_LOOP_BACKLOG_SEND_THRESHOLD    = 2;
+// A send gap longer than the moving target + this slack counts as a MISSED
+// route-resolution target (reported explicitly).
+constexpr uint32_t TRACK_LOOP_ROUTE_TARGET_SLACK_MS     = 1000;
 constexpr uint32_t TRACK_LOOP_MAX_FIX_AGE_SEC       = TRACK_MAX_FIX_AGE_SEC;
 constexpr uint32_t TRACK_LOOP_FUTURE_TOL_SEC        = 30;      // small forward skew
 constexpr uint32_t TRACK_LOOP_GNSS_MAX_WAIT_MS      = 600000;  // <= 10-min per attempt
@@ -298,6 +312,65 @@ constexpr double   TRACK_LOOP_COMPUTED_MOVE_MIN_KMH = 2.0;   // derived speed to
 constexpr double   TRACK_LOOP_PAIR_MIN_M            = 15.0;  // min confirming step
 constexpr double   TRACK_LOOP_CLUSTER_MAX_M         = 20.0;  // relocation cluster
 constexpr double   TRACK_LOOP_MOVING_EXIT_KMH       = 1.5;   // derived speed (calm)
+
+// --- Decoupled sampling cadence, short-displacement relocation, turns --------
+// SAMPLING and the movement decision run on their OWN cadence, independent of
+// TRACK_LOOP_SEND_INTERVAL_SEC (which only gates the HTTPS send). These are
+// TARGETS only: the achieved intervals MUST be measured on the device (the
+// firmware reports sampleGapMs / maxSampleGapMs); they are never assumed.
+//
+//   * a real SLOW carry that stays INSIDE the 35 m radius (for example the
+//     motorcycle walked ~30 m to an office) is recognised from SEVERAL
+//     time-ordered, mutually CONSISTENT quality samples displaced from the
+//     anchor -- NOT by shrinking the radius. Park NOISE jitters around the
+//     anchor and never forms such a cluster;
+//   * a turn is an EXTRA point only when it is LONG and FAST enough
+//     (step + speed + heading change): a slow, noisy bearing is never a turn.
+constexpr uint32_t TRACK_LOOP_SAMPLE_INTERVAL_MS          = 2000;  // target while parked
+constexpr uint32_t TRACK_LOOP_MOVING_SAMPLE_INTERVAL_MS   = 5000;  // target while moving
+constexpr double   TRACK_LOOP_RELOCATE_MIN_M              = 25.0;  // displaced cluster (m)
+constexpr double   TRACK_LOOP_RELOCATE_CLUSTER_M          = 20.0;  // cluster spread (m)
+constexpr double   TRACK_LOOP_RELOCATE_BEARING_SPREAD_DEG = 60.0;  // bearing agreement
+// A displaced cluster must ALSO be SUSTAINED for this many seconds of MEASURED
+// GNSS time before it may relocate the anchor: a systematic multipath bias can
+// pull a handful of CONSECUTIVE fixes ~25 m in one direction, and at the 2 s
+// sampling cadence that would look exactly like a real ~30 m carry. A real
+// carried displacement is held for far longer than a biased excursion.
+constexpr double   TRACK_LOOP_RELOCATE_MIN_SPAN_SEC       = 20.0;  // sustained (s)
+constexpr double   TRACK_LOOP_TURN_MIN_STEP_M             = 15.0;  // turn: min step (m)
+constexpr double   TRACK_LOOP_TURN_MIN_SPEED_KMH          = 3.0;   // turn: min speed
+constexpr double   TRACK_LOOP_TURN_MIN_BEARING_DELTA_DEG  = 30.0;  // turn: min heading Δ
+
+// RECORD SELECTION / production control: a MEASUREMENT is not a RECORD. A route
+// record is selected only when it carries new information (the first point, a real
+// turn, a MOVING distance step of TRACK_LOOP_RECORD_MIN_DIST_M, or the steady
+// interval) AND the production budget allows it. The budget is a token bucket
+// refilled with ONE credit per TRACK_LOOP_RECORD_INTERVAL_MS and capped at
+// TRACK_LOOP_RECORD_BURST credits; its interval is raised to the MEASURED longest
+// send duration. Production therefore cannot exceed the send capacity (one record
+// per send interval), so the queue does not grow without bound on a healthy link.
+// A refused point is COUNTED (recordsDeferred), never silently dropped.
+constexpr uint32_t TRACK_LOOP_RECORD_INTERVAL_MS        = 60000;  // PARKED: 1/min
+constexpr uint32_t TRACK_LOOP_RECORD_INTERVAL_MOVING_MS = 5000;   // MOVING: target
+constexpr uint8_t  TRACK_LOOP_RECORD_BURST       = 4;      // bounded burst above it
+constexpr double   TRACK_LOOP_RECORD_MIN_DIST_M  = 50.0;   // MOVING distance step (m)
+constexpr bool     TRACK_LOOP_RECORD_TURN_POINTS = true;   // a turn selects a record
+// HIGH-WATER MARK: once the queue holds this many records (a backlog, e.g. during
+// a network outage) record PRODUCTION PAUSES -- counted as deferred -- so the
+// backlog is drained at the send capacity instead of overflowing the queue and
+// overwriting the OLDEST route points. The queue therefore stays far below its
+// 48-record capacity and the loss policy remains "refuse to produce".
+constexpr uint8_t  TRACK_LOOP_RECORD_HIGH_WATER  = 8;
+// SINGLE UART / SAMPLING PRIORITY: a long +HTTPACTION wait also blocks sampling.
+// NO documented concurrent AT command exists, so no concurrency is assumed. The
+// priority is applied at SCHEDULING level (a DUE SAMPLE is always taken before
+// the send in the same cycle) and the send keeps the DOCUMENTED URC timeout
+// (HTTPS_TEST_URC_TIMEOUT_MS). Shortening that wait is deliberately NOT done: an
+// answer arriving after a shortened wait would leave stale input on the line and
+// desynchronise the channel -- a WORSE failure than the gap. The residual gap is
+// MEASURED (sampleGapMs / maxSampleGapMs) and reported, never declared absent.
+// Send DURATIONS are measured too, so the record budget is lowered automatically
+// if the achieved capacity is ever below one record per send interval.
 
 // --- Initial ANCHOR estimation (see trackpolicy::AnchorThresholds) ----------
 // The FIRST anchor is estimated from FIVE quality samples that belong to FIVE

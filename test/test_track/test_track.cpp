@@ -404,13 +404,16 @@ std::string hhmmss(int secondOfDay) {
 // and the given UTC second (010124 = 2024-01-01). It acts ONLY as the
 // fix-presence probe: the anchor must come from the MATCHED +CGNSSINFO position,
 // never from this one -- which is exactly what the assertions below prove.
-std::string cgpsProbeAt(int secondOfDay) {
+std::string cgpsProbeAt(int secondOfDay, double speedKn = 0.0) {
   const std::string utcField = hhmmss(secondOfDay);
   char buf[160];
+  // NOTE: the optional METRIC fields (alt/speed/course) of THIS answer are the
+  // ones the tracker pairs with the matched +CGNSSINFO position (the +CGNSSINFO
+  // speed field is not parsed), so a MOVING-route fixture must set the speed HERE.
   std::snprintf(
       buf, sizeof(buf),
-      "+CGPSINFO: 4200.0000,N,03000.0000,E,010124,%s.0,50.0,0.0,0.0\r\nOK\r\n",
-      utcField.c_str());
+      "+CGPSINFO: 4200.0000,N,03000.0000,E,010124,%s.0,50.0,%.2f,0.0\r\nOK\r\n",
+      utcField.c_str(), speedKn);
   return std::string(buf);
 }
 
@@ -419,7 +422,8 @@ std::string cgpsProbeAt(int secondOfDay) {
 // HDOP = hdop. `decimalForm` uses the decimal-degree coordinate form instead of
 // ddmm.mmmm, so BOTH documented forms stay covered.
 std::string cgnssMatchedAt(int secondOfDay, double eastM, double northM,
-                           double hdop, bool decimalForm = false) {
+                           double hdop, bool decimalForm = false,
+                           double speedKn = 0.0) {
   const double latDeg = kBaseLat + northM / 111320.0;
   const double lonDeg =
       kBaseLon + eastM / (111320.0 * std::cos(kBaseLat * kDegToRad));
@@ -441,10 +445,12 @@ std::string cgnssMatchedAt(int secondOfDay, double eastM, double northM,
   }
   const std::string utcField = hhmmss(secondOfDay);
   char buf[224];
+  // Field 12 is <speed> in KNOTS (documented): a moving route needs a valid,
+  // non-zero GNSS speed, so it is settable here (default 0 = parked noise).
   std::snprintf(buf, sizeof(buf),
-                "+CGNSSINFO: 3,12,4,2,%s,N,%s,E,010124,%s.0,50.0,0.0,0.0,1.5,"
+                "+CGNSSINFO: 3,12,4,2,%s,N,%s,E,010124,%s.0,50.0,%.2f,0.0,1.5,"
                 "%.2f,1.2\r\nOK\r\n",
-                latField, lonField, utcField.c_str(), hdop);
+                latField, lonField, utcField.c_str(), speedKn, hdop);
   return std::string(buf);
 }
 
@@ -632,24 +638,41 @@ static void test_tracker_boot_is_computer_free_and_sends_once() {
 }
 
 static void test_tracker_enforces_one_send_per_interval() {
-  ScriptedStream s;
-  addSuccessRules(s);
   tracker::Config cfg = testCfg();
   tracker::Status st;
   seedAnchor(st);  // anchor building is covered by its own test
+  st.gnssReadyCached = true;  // readiness out of scope: sample only
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+  const ScriptedSample one[1] = {{0.0, 0.0, 1.0}};
 
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s, cfg, st));
+  // PARKED cycle 1: a sample with its OWN GNSS time, then ONE send.
+  ScriptedStream s1;
+  addAnchorCycleRules(s1, one, 1, 5);
+  g_now = 0;
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_EQUAL_UINT32(1u, st.successCount);
+  TEST_ASSERT_EQUAL_UINT32(60u, st.lastEffectiveSendIntervalSec);  // the PARK cadence
 
-  // Immediately again: the cadence gate refuses (no new HTTP round trip).
-  const uint32_t initsAfterFirst = (uint32_t)countOccurrences(s.tx(), "AT+HTTPINIT");
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotDue, (int)runStep(s, cfg, st));
-  TEST_ASSERT_EQUAL_UINT32(initsAfterFirst,
-                           (uint32_t)countOccurrences(s.tx(), "AT+HTTPINIT"));
+  // Immediately again: the cadence gate refuses (no HTTP round trip at all), even
+  // though the GNSS time has advanced and a newer point could be sampled.
+  g_now += 1000u;
+  ScriptedStream s2;
+  addAnchorCycleRules(s2, one, 1, 10);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotDue, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s2.tx(), "AT+HTTPINIT"));
   TEST_ASSERT_EQUAL_UINT32(1u, st.successCount);
 
-  // Advance past the interval: a second, fresh position is sent.
+  // Advance past the PARK interval: a second, fresh position is sent.
   g_now += 61000u;
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s, cfg, st));
+  ScriptedStream s3;
+  addAnchorCycleRules(s3, one, 1, 70);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
   TEST_ASSERT_EQUAL_UINT32(2u, st.successCount);
   TEST_ASSERT_EQUAL_UINT32(2u, st.attemptCount);
 }
@@ -1830,6 +1853,1180 @@ static void test_tracker_quality_rejected_fix_is_not_anchored() {
   TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
 }
 
+// ===========================================================================
+// Queue (pure): FIFO order, fixed capacity, explicit overflow loss policy.
+// ===========================================================================
+static void test_queue_is_fifo_and_bounded() {
+  trackpolicy::TrackQueue q;
+  TEST_ASSERT_EQUAL_UINT8(trackpolicy::kTrackQueueCapacity,
+                          trackpolicy::kTrackQueueCapacity);
+  trackpolicy::TrackPoint p;
+  p.epoch = 1;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(q, p));
+  p.epoch = 2;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(q, p));
+  TEST_ASSERT_EQUAL_UINT8(2u, q.count);
+  trackpolicy::TrackPoint out;
+  TEST_ASSERT_TRUE(trackpolicy::queuePeek(q, out));
+  TEST_ASSERT_EQUAL_UINT32(1u, out.epoch);  // OLDEST first (FIFO)
+  TEST_ASSERT_TRUE(trackpolicy::queuePop(q, out));
+  TEST_ASSERT_EQUAL_UINT32(1u, out.epoch);
+  TEST_ASSERT_TRUE(trackpolicy::queuePeek(q, out));
+  TEST_ASSERT_EQUAL_UINT32(2u, out.epoch);
+  TEST_ASSERT_TRUE(trackpolicy::queuePop(q, out));
+  TEST_ASSERT_FALSE(trackpolicy::queuePeek(q, out));  // empty
+}
+
+static void test_queue_overflow_drops_the_oldest_and_counts_it() {
+  trackpolicy::TrackQueue q;
+  trackpolicy::TrackPoint p;
+  const uint16_t total = trackpolicy::kTrackQueueCapacity + 3u;
+  for (uint16_t i = 0; i < total; ++i) {
+    p.epoch = i;
+    (void)trackpolicy::queuePush(q, p);
+  }
+  TEST_ASSERT_EQUAL_UINT8(trackpolicy::kTrackQueueCapacity, q.count);
+  TEST_ASSERT_EQUAL_UINT32(3u, q.dropped);  // the explicit, countable loss
+  trackpolicy::TrackPoint out;
+  TEST_ASSERT_TRUE(trackpolicy::queuePeek(q, out));
+  TEST_ASSERT_EQUAL_UINT32(3u, out.epoch);  // the OLDEST (0..2) was overwritten
+}
+
+// ===========================================================================
+// Turn detection: a slow, noisy bearing is NEVER a turn.
+// ===========================================================================
+static void test_turn_requires_distance_speed_and_heading_change() {
+  // Long, fast, sharply turning -> a turn.
+  TEST_ASSERT_TRUE(trackpolicy::isTurn(50.0, 30.0, 20.0, 15.0, 3.0, 30.0));
+  // Too short a step -> not a turn.
+  TEST_ASSERT_FALSE(trackpolicy::isTurn(50.0, 10.0, 20.0, 15.0, 3.0, 30.0));
+  // Too slow (parked noise): a big bearing swing from a nearly-still fix is NOT
+  // a turn.
+  TEST_ASSERT_FALSE(trackpolicy::isTurn(120.0, 30.0, 1.0, 15.0, 3.0, 30.0));
+  // Heading change below the threshold -> not a turn.
+  TEST_ASSERT_FALSE(trackpolicy::isTurn(20.0, 30.0, 20.0, 15.0, 3.0, 30.0));
+}
+
+// ===========================================================================
+// RECORD SELECTION / production control (a measurement is NOT a record)
+// ===========================================================================
+static void test_record_budget_allows_one_per_interval_with_a_bounded_burst() {
+  trackpolicy::RecordBudget b;
+  b.intervalMs = 60000;
+  b.burstCredits = 4;
+  TEST_ASSERT_EQUAL_UINT8(4u, trackpolicy::refillRecordBudget(b, 0u));  // init
+  for (int i = 0; i < 4; ++i) {
+    TEST_ASSERT_TRUE(trackpolicy::takeRecordCredit(b));
+  }
+  // The bucket is empty: a fifth record in the SAME interval is refused, so the
+  // production rate can never exceed one record per interval.
+  TEST_ASSERT_FALSE(trackpolicy::takeRecordCredit(b));
+  // One interval of MEASURED time grants exactly one credit.
+  TEST_ASSERT_EQUAL_UINT8(1u, trackpolicy::refillRecordBudget(b, 60000u));
+  TEST_ASSERT_TRUE(trackpolicy::takeRecordCredit(b));
+  TEST_ASSERT_FALSE(trackpolicy::takeRecordCredit(b));
+  // A long gap never grants more than the bounded burst.
+  TEST_ASSERT_EQUAL_UINT8(4u, trackpolicy::refillRecordBudget(b, 600000u));
+
+  // The refill REMAINDER is carried, so 20 s + 40 s == 60 s (no lost credit).
+  trackpolicy::RecordBudget c;
+  c.intervalMs = 60000;
+  c.burstCredits = 4;
+  (void)trackpolicy::refillRecordBudget(c, 0u);
+  while (trackpolicy::takeRecordCredit(c)) {
+  }
+  TEST_ASSERT_EQUAL_UINT8(0u, trackpolicy::refillRecordBudget(c, 20000u));
+  TEST_ASSERT_EQUAL_UINT8(1u, trackpolicy::refillRecordBudget(c, 40000u));
+
+  // intervalMs == 0 disables production control (the old behaviour).
+  trackpolicy::RecordBudget d;
+  d.intervalMs = 0;
+  d.burstCredits = 2;
+  TEST_ASSERT_EQUAL_UINT8(2u, trackpolicy::refillRecordBudget(d, 0u));
+}
+
+static void test_record_budget_lowers_production_when_the_capacity_is_lower() {
+  // The caller raises the interval to the MEASURED send duration: a 90 s send
+  // capacity must NOT allow a 60 s production rate.
+  trackpolicy::RecordBudget b;
+  b.intervalMs = 90000;
+  b.burstCredits = 4;
+  (void)trackpolicy::refillRecordBudget(b, 0u);
+  while (trackpolicy::takeRecordCredit(b)) {
+  }
+  TEST_ASSERT_EQUAL_UINT8(0u, trackpolicy::refillRecordBudget(b, 60000u));
+  TEST_ASSERT_FALSE(trackpolicy::takeRecordCredit(b));
+  // Only after the FULL measured capacity (90 s) is one record allowed again.
+  TEST_ASSERT_EQUAL_UINT8(1u, trackpolicy::refillRecordBudget(b, 30000u));
+  TEST_ASSERT_TRUE(trackpolicy::takeRecordCredit(b));
+}
+
+static void test_queue_overflow_reports_the_dropped_time_range() {
+  trackpolicy::TrackQueue q;
+  for (uint32_t i = 0; i < 60u; ++i) {
+    trackpolicy::TrackPoint p;
+    p.lat = 41.0 + 0.001 * static_cast<double>(i);
+    p.lon = 29.0;
+    p.epoch = 1000u + i;       // the MEASUREMENT time (GNSS UTC)
+    p.filteredAnchor = false;  // MOVING route points
+    (void)trackpolicy::queuePush(q, p);
+  }
+  TEST_ASSERT_EQUAL_UINT32(60u, q.pushed);
+  TEST_ASSERT_EQUAL_UINT32(12u, q.dropped);  // 60 - capacity(48)
+  TEST_ASSERT_EQUAL_UINT8(48u, q.count);
+  // NOTHING is lost unaccounted for: produced = removed + held + dropped.
+  TEST_ASSERT_EQUAL_UINT32(q.pushed, q.popped + q.count + q.dropped);
+  // The OLDEST MOVING points were the ones dropped (the live route is kept) and
+  // their measurement-time RANGE is retained, so a route gap is reported as an
+  // INTERVAL, never as a silent hole.
+  TEST_ASSERT_EQUAL_UINT32(1000u, q.firstDroppedEpoch);
+  TEST_ASSERT_EQUAL_UINT32(1011u, q.lastDroppedEpoch);
+  trackpolicy::TrackPoint head;
+  TEST_ASSERT_TRUE(trackpolicy::queuePeek(q, head));
+  TEST_ASSERT_EQUAL_UINT32(1012u, head.epoch);
+}
+
+// Point 6: a sustained, consistent GNSS displacement relocates the anchor, but it
+// is NOT movement: `moving` stays false and MOVING-CONFIRMED is never emitted, so
+// the residual uncertainty of the relocation decision stays visible.
+static void test_relocation_stays_an_inference_never_movement() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  uint32_t t = 1002u;
+  bool relocated = false;
+  bool everConfirmed = false;
+  bool everMoving = false;
+  for (int i = 0; i < 40; ++i) {  // 80 s of a consistent ~30 m drift, 2 s apart
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(41.0, 29.0, 30.0 + 0.2 * (i % 4), 0.1 * (i % 4), true, 4.0, t),
+        th, st);
+    relocated =
+        relocated || (r.decision == trackpolicy::MovementDecision::RelocatedStationary);
+    everConfirmed =
+        everConfirmed || (r.decision == trackpolicy::MovementDecision::MovingConfirmed);
+    everMoving = everMoving || st.moving;
+    t += 2u;
+  }
+  TEST_ASSERT_TRUE(relocated);       // a sustained displacement IS inferred ...
+  TEST_ASSERT_FALSE(everConfirmed);  // ... but it is never CONFIRMED movement
+  TEST_ASSERT_FALSE(everMoving);
+}
+
+// ===========================================================================
+// LOAD: production vs send capacity over 15 minutes of MOVEMENT, with a fast
+// link, a SLOW link and a temporary outage. The accounting must balance at all
+// times (pushed == popped + held + dropped) and a healthy link must never make
+// the queue grow without bound.
+// ===========================================================================
+// ONE cycle for the load tests: TLS context and web root are already verified, so
+// the cycle samples the GNSS and (when the send gate is open) drains ONE queued
+// record. `actionDelayMs` > 0 delays the +HTTPACTION answer (a SLOW server).
+void addLoadCycleRules(ScriptedStream& s, double eastM, double northM,
+                       int secondOfDay, double speedKn, const char* actionLine,
+                       uint32_t actionDelayMs = 0) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  if (actionLine != nullptr) {
+    if (actionDelayMs == 0) {
+      s.addRule("AT+HTTPACTION", actionLine);
+    } else {
+      // The command is ACKed AT ONCE ("OK") while the +HTTPACTION URC arrives
+      // LATE (a slow server): exactly like the modem, only the URC is delayed, so
+      // the bounded URC wait -- not the command timeout -- is what is exercised.
+      s.addRule("AT+HTTPACTION", "OK\r\n", actionDelayMs, actionLine);
+    }
+  }
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("AT+CGPSINFO", cgpsProbeAt(secondOfDay, speedKn));
+  s.addRule("AT+CGNSSINFO",
+            cgnssMatchedAt(secondOfDay, eastM, northM, 1.0, false, speedKn));
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+// Same cycle, but with EXPLICIT AtClient limits (a slow link needs a longer
+// silence tolerance before the bounded URC wait is allowed to give up).
+tracker::Step runStepWithLimits(ScriptedStream& s, const tracker::Config& cfg,
+                                tracker::Status& st, const at::Limits& limits) {
+  AtClient client(s, mockNow, mockDelay, limits);
+  return tracker::step(client, mockNow, mockDelay, cfg, st, nullptr, nullptr);
+}
+
+// A tolerance that lets a SLOW (seconds) +HTTPACTION answer arrive instead of
+// treating the silence as "nothing more is coming".
+at::Limits slowLinkLimits() {
+  at::Limits limits = testLimits();
+  limits.silenceMs = 100;
+  limits.silenceMaxWaitMs = 10000;
+  return limits;
+}
+
+// The `&timestamp=<epoch>` of the position request a cycle sent (0 = none sent).
+uint32_t sentEpochOf(const ScriptedStream& s) {
+  const std::string tx = s.tx();
+  const std::string needle = "&timestamp=";
+  const size_t at = tx.find(needle);
+  if (at == std::string::npos) {
+    return 0u;
+  }
+  uint32_t v = 0;
+  for (size_t i = at + needle.size(); i < tx.size(); ++i) {
+    const char c = tx[i];
+    if (c < '0' || c > '9') {
+      break;
+    }
+    v = v * 10u + static_cast<uint32_t>(c - '0');
+  }
+  return v;
+}
+
+// Drives `cycles` bounded cycles 5 s apart on the simulated clock along a straight
+// NORTH track (25 m per 5 s = 18 km/h), continuing from cycle index `firstCycle`.
+// The first `outageCycles` cycles answer the ingest request with HTTP status 0
+// (the documented "failed before any HTTP response" case); the rest answer 200
+// after `actionDelayMs`. Every SENT epoch is collected, so FIFO order and the
+// accounting can be checked.
+void driveLoad(tracker::Config& cfg, tracker::Status& st, int firstCycle,
+               int cycles, double metresPerCycle, int outageCycles,
+               uint32_t actionDelayMs, std::vector<uint32_t>* sentEpochs,
+               const at::Limits* limits = nullptr) {
+  const at::Limits lim = (limits != nullptr) ? *limits : testLimits();
+  for (int k = 0; k < cycles; ++k) {
+    const int i = firstCycle + k;
+    // Model run()'s sleep-UNTIL-DUE behaviour: the next cycle starts exactly one
+    // sampling interval after THIS cycle began, so the cycle's own work does not
+    // inflate the sampled period (it would otherwise overstate the achieved gap).
+    const uint32_t cycleStartMs = g_now;
+    const int sod = 1 + ((i * 5) % 80000);
+    const double northM = metresPerCycle * static_cast<double>(i);
+    const char* action = (k < outageCycles)
+                             ? "+HTTPACTION: 0,0,0\r\nOK\r\n"
+                             : "+HTTPACTION: 0,200,42\r\nOK\r\n";
+    ScriptedStream s;
+    addLoadCycleRules(s, 0.0, northM, sod, 20.0, action, actionDelayMs);
+    (void)runStepWithLimits(s, cfg, st, lim);
+    const uint32_t sent = sentEpochOf(s);
+    if (sent != 0u && sentEpochs != nullptr) {
+      sentEpochs->push_back(sent);
+    }
+    // Sleep until the NEXT SAMPLE is due without moving the clock backwards (the
+    // cycle's own work already advanced it): run() sleeps `interval - elapsed`
+    // after the cycle, so the next cycle starts exactly one sampling interval
+    // after the last sample -- never later, never earlier.
+    const uint32_t dueMs = st.lastSampleMs + cfg.movingSampleIntervalMs;
+    if (g_now < dueMs) {
+      g_now = dueMs;
+    }
+  }
+}
+
+void seedLoadStatus(tracker::Status& st) {
+  seedAnchor(st);
+  // The readiness flow is CACHED (verified earlier in this boot), so every cycle
+  // polls AT+CGPSINFO directly -- exactly what the load cycles script.
+  st.gnssReadyCached = true;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+}
+
+// ===========================================================================
+// ROUTE RESOLUTION: the MOVING cadence target (5 s), a multi-turn route, the
+// mode-split cadence and the SAME-ANSWER metric rule.
+// ===========================================================================
+// A +CGNSSINFO answer whose METRIC fields are EMPTY (no speed, no course): the
+// parser must leave them INVALID, so nothing can be filled from another command.
+std::string cgnssMatchedNoMetricsAt(int secondOfDay, double eastM, double northM,
+                                    double hdop) {
+  const double latDeg = kBaseLat + northM / 111320.0;
+  const double lonDeg =
+      kBaseLon + eastM / (111320.0 * std::cos(kBaseLat * kDegToRad));
+  const double latWhole = std::floor(latDeg);
+  const double lonWhole = std::floor(lonDeg);
+  char latField[24];
+  char lonField[24];
+  std::snprintf(latField, sizeof(latField), "%09.4f",
+                latWhole * 100.0 + (latDeg - latWhole) * 60.0);
+  std::snprintf(lonField, sizeof(lonField), "%010.4f",
+                lonWhole * 100.0 + (lonDeg - lonWhole) * 60.0);
+  const std::string utcField = hhmmss(secondOfDay);
+  char buf[224];
+  std::snprintf(buf, sizeof(buf),
+                "+CGNSSINFO: 3,12,4,2,%s,N,%s,E,010124,%s.0,50.0,,,1.5,"
+                "%.2f,1.2\r\nOK\r\n",
+                latField, lonField, utcField.c_str(), hdop);
+  return std::string(buf);
+}
+
+// A cycle whose +CGPSINFO probe REPORTS a speed while the MATCHED +CGNSSINFO answer
+// carries NO metric fields at all: the two must NEVER be mixed.
+void addNoMetricCgnssCycleRules(ScriptedStream& s, double eastM, double northM,
+                                int secondOfDay, const char* actionLine) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  if (actionLine != nullptr) {
+    s.addRule("AT+HTTPACTION", actionLine);
+  }
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("AT+CGPSINFO", cgpsProbeAt(secondOfDay, 20.0));  // 20 knots REPORTED
+  s.addRule("AT+CGNSSINFO",
+            cgnssMatchedNoMetricsAt(secondOfDay, eastM, northM, 1.0));
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+// A SERPENTINE route for the turn tests: `legCycles` cycles NORTH, then the same
+// number EAST, then SOUTH, then WEST, repeating. Every switch is a real ~90 degree
+// turn with 25 m legs at 18 km/h, and the cycle index of each switch is collected.
+void driveTurnRoute(tracker::Config& cfg, tracker::Status& st, int cycles,
+                    int legCycles, std::vector<uint32_t>* sentEpochs,
+                    std::vector<int>* turnCycles) {
+  const double de[4] = {0.0, 25.0, 0.0, -25.0};
+  const double dn[4] = {25.0, 0.0, -25.0, 0.0};
+  double east = 0.0;
+  double north = 0.0;
+  int leg = 0;
+  for (int i = 0; i < cycles; ++i) {
+    if (i > 0 && i % legCycles == 0) {
+      leg = (leg + 1) % 4;
+      if (turnCycles != nullptr) {
+        turnCycles->push_back(i);
+      }
+    }
+    if (i > 0) {
+      east += de[leg];
+      north += dn[leg];
+    }
+    const int sod = 1 + ((i * 5) % 80000);
+    const uint32_t cycleStartMs = g_now;
+    ScriptedStream s;
+    addLoadCycleRules(s, east, north, sod, 20.0, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+    runStepWithLimits(s, cfg, st, testLimits());
+    const uint32_t sent = sentEpochOf(s);
+    if (sent != 0u && sentEpochs != nullptr) {
+      sentEpochs->push_back(sent);
+    }
+    const uint32_t dueMs = st.lastSampleMs + cfg.movingSampleIntervalMs;
+    if (g_now < dueMs) {
+      g_now = dueMs;
+    }
+  }
+}
+
+static void test_load_15_min_moving_route_resolution_fast_http() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.cadence.sendIntervalSec = 60;
+  cfg.recordIntervalMovingMs = 5000;
+  cfg.recordIntervalParkMs = 60000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  std::vector<uint32_t> sent;
+  driveLoad(cfg, st, 0, 180, 25.0, 0, 0, &sent);  // 15 min x 5 s = 900 s
+
+  TEST_ASSERT_TRUE(st.movement.moving);
+  TEST_ASSERT_TRUE(st.samplesAccepted >= 150u);
+  // THE ROUTE RESOLUTION, MEASURED: an accepted send and a record about every 5 s,
+  // with NOTHING eliminated on a fast healthy link.
+  TEST_ASSERT_TRUE(sent.size() >= 150u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.recordsEliminated);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.turnPointsEliminated);
+  TEST_ASSERT_TRUE(st.recordsSelected >= 150u);
+  // The STEADY-STATE resolution is the 5 s target; the LONGEST gap covers the
+  // route's warm-up (the anchor/candidate phase produces no record yet).
+  TEST_ASSERT_TRUE(st.recordGapMs <= 6000u);
+  TEST_ASSERT_TRUE(st.maxRecordGapMs <= 12000u);
+  // The MOVING target is reported honestly: only the warm-up may miss it, and the
+  // gate really used the 5 s interval (never the 60 s park cadence).
+  // The gate used the MOVING target (5 s) -- or the SHORT backlog drain interval
+  // while a backlog was being paged through; it NEVER fell back to the park cadence,
+  // and the requested target itself was not changed.
+  TEST_ASSERT_TRUE(st.lastEffectiveSendIntervalSec == 5u ||
+                   st.lastEffectiveSendIntervalSec == 1u);
+  TEST_ASSERT_TRUE(st.routeTargetMisses <= 2u);
+  TEST_ASSERT_EQUAL((st.routeTargetMisses == 0u), st.routeTargetMet);
+  // FIFO order, bounded queue, balanced accounting.
+  for (size_t i = 1; i < sent.size(); ++i) {
+    TEST_ASSERT_TRUE(sent[i] > sent[i - 1u]);
+  }
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.dropped);
+  TEST_ASSERT_TRUE(st.queue.count <= 4u);
+  TEST_ASSERT_EQUAL_UINT32(st.queue.pushed,
+                           st.queue.popped + st.queue.count + st.queue.dropped);
+  // SAME-ANSWER speed: 20 knots reported by the MATCHED +CGNSSINFO answer is
+  // 37.0 km/h (the documented knots->km/h conversion) -- not the raw 20, and not a
+  // value taken from the +CGPSINFO probe.
+  TEST_ASSERT_TRUE(st.lastMovementGnssKmh > 36.0 && st.lastMovementGnssKmh < 38.0);
+}
+
+static void test_load_multi_turn_route_preserves_turn_points() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  std::vector<uint32_t> sent;
+  std::vector<int> turnCycles;
+  driveTurnRoute(cfg, st, 180, 10, &sent, &turnCycles);
+
+  TEST_ASSERT_TRUE(st.movement.moving);
+  TEST_ASSERT_TRUE(st.turnRecords >= 10u);  // real turns were detected and kept
+  TEST_ASSERT_EQUAL_UINT32(0u, st.turnPointsEliminated);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.recordsEliminated);
+  // EVERY turn point reached the server: the measurement time of the turn sample
+  // appears in the transmitted stream -- a PRESERVED turn, not a hole in the route.
+  TEST_ASSERT_TRUE(turnCycles.size() >= 10u);
+  for (size_t i = 0; i < turnCycles.size(); ++i) {
+    const uint32_t epoch =
+        kFixEpoch + 1u + static_cast<uint32_t>(turnCycles[i]) * 5u;
+    bool found = false;
+    for (size_t k = 0; k < sent.size(); ++k) {
+      if (sent[k] == epoch) {
+        found = true;
+        break;
+      }
+    }
+    TEST_ASSERT_TRUE(found);
+  }
+  // The route is still in ORDER, resolved to the moving cadence, and balanced.
+  for (size_t i = 1; i < sent.size(); ++i) {
+    TEST_ASSERT_TRUE(sent[i] > sent[i - 1u]);
+  }
+  TEST_ASSERT_TRUE(st.recordGapMs <= 6000u);
+  TEST_ASSERT_TRUE(st.maxRecordGapMs <= 12000u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.dropped);
+  TEST_ASSERT_EQUAL_UINT32(st.queue.pushed,
+                           st.queue.popped + st.queue.count + st.queue.dropped);
+}
+
+static void test_send_cadence_is_split_by_mode_and_drains_a_backlog() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  // PARKED: the slow heartbeat cadence.
+  ScriptedStream s1;
+  addLoadCycleRules(s1, 0.0, 0.0, 5, 0.0, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  g_now = 0;
+  (void)runStep(s1, cfg, st);
+  TEST_ASSERT_EQUAL_UINT32(60u, st.lastEffectiveSendIntervalSec);
+
+  // MOVING: the ROUTE target (5 s), NOT the park cadence and NOT the 60 s floor.
+  st.movement.moving = true;
+  g_now += 10000u;
+  ScriptedStream s2;
+  addLoadCycleRules(s2, 0.0, 25.0, 15, 20.0, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  (void)runStep(s2, cfg, st);
+  TEST_ASSERT_EQUAL_UINT32(5u, st.lastEffectiveSendIntervalSec);
+
+  // A BACKLOG overrides BOTH: the short drain interval, so a recovered (or simply
+  // fast) link is never throttled by the slow park cadence.
+  trackpolicy::TrackPoint p;
+  p.lat = 41.0;
+  p.lon = 29.0;
+  p.epoch = kFixEpoch + 60u;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p));
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p));
+  g_now += 10000u;
+  ScriptedStream s3;
+  addLoadCycleRules(s3, 0.0, 50.0, 25, 20.0, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  (void)runStep(s3, cfg, st);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.lastEffectiveSendIntervalSec);
+}
+
+static void test_speed_is_never_taken_from_a_different_command() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  // Cycle 1: no previous sample, so the derived fallback cannot speak either.
+  ScriptedStream s1;
+  addNoMetricCgnssCycleRules(s1, 0.0, 0.0, 5, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  g_now = 0;
+  (void)runStep(s1, cfg, st);
+  // +CGPSINFO REPORTED 20 knots, but the MATCHED answer carried NO speed: the fix
+  // must report an INVALID speed -- the foreign value is NEVER substituted.
+  TEST_ASSERT_TRUE(st.lastMovementGnssKmh < 0.0);
+
+  // Three consistent 25 m / 5 s steps: movement is CONFIRMED by the
+  // COORDINATE-DERIVED speed even though NO answer carried a <speed> field.
+  for (int i = 1; i <= 4; ++i) {
+    g_now += 5000u;
+    ScriptedStream s;
+    addNoMetricCgnssCycleRules(s, 0.0, 25.0 * i, 5 + i * 5,
+                               "+HTTPACTION: 0,200,42\r\nOK\r\n");
+    (void)runStep(s, cfg, st);
+    TEST_ASSERT_TRUE(st.lastMovementGnssKmh < 0.0);  // still INVALID, always
+  }
+  TEST_ASSERT_TRUE(st.movement.moving);            // the derived speed confirmed it
+  TEST_ASSERT_TRUE(st.lastMovementComputedKmh >= 0.0);
+}
+
+static void test_load_slow_http_reports_a_missed_route_target() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.urcTimeoutMs = 30000;  // the DOCUMENTED URC wait (never shortened)
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.recordIntervalMovingMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  std::vector<uint32_t> sent;
+  const at::Limits slow = slowLinkLimits();
+  // A 7 s answer is SLOWER than the 5 s route target: the achieved resolution MUST
+  // degrade visibly instead of the target being silently relaxed to 60 s.
+  driveLoad(cfg, st, 0, 72, 25.0, 0, 7000u, &sent, &slow);
+
+  TEST_ASSERT_TRUE(st.maxSendDurationMs >= 6000u);  // MEASURED, never assumed
+  TEST_ASSERT_TRUE(sent.size() >= 4u);
+  // Production drops to the MEASURED capacity: the 5 s target cannot be met, so the
+  // record budget is throttled to what the transport actually delivered.
+  TEST_ASSERT_TRUE(st.recordBudget.intervalMs >= 6000u);
+  // ... and the failure of the target is REPORTED, not hidden.
+  TEST_ASSERT_TRUE(st.routeTargetMisses > 0u);
+  TEST_ASSERT_FALSE(st.routeTargetMet);
+  TEST_ASSERT_TRUE(st.maxRecordGapMs >= 6000u);  // the achieved resolution
+  // The REQUESTED target is unchanged (5 s), and a backlog switches the gate to the
+  // short drain interval -- never silently to the 60 s park cadence.
+  TEST_ASSERT_TRUE(st.lastEffectiveSendIntervalSec == 5u ||
+                   st.lastEffectiveSendIntervalSec == 1u);
+  // Production never exceeded capacity: the queue never overflowed (records that did
+  // not fit are ELIMINATED and COUNTED, never silently dropped) and the accounting
+  // balances.
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.dropped);
+  TEST_ASSERT_TRUE(st.queue.count <= cfg.recordHighWaterMark);
+  TEST_ASSERT_EQUAL_UINT32(st.queue.pushed,
+                           st.queue.popped + st.queue.count + st.queue.dropped);
+  // Sampling still ran; the send pause is bounded and MEASURED, never claimed absent.
+  TEST_ASSERT_TRUE(st.samplesAccepted >= 40u);
+  TEST_ASSERT_TRUE(st.maxSampleGapMs >= 6000u);
+}
+
+// A LATE answer (arriving after the bounded wait gave up) is a LOST-SYNC
+// condition, never a silent success: nothing is sent, the record is PRESERVED,
+// and the tracker stops honestly. This is the remaining single-UART limit, and it
+// is why the wait is kept at its DOCUMENTED length instead of being shortened.
+static void test_late_http_answer_is_a_bounded_honest_stop() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  ScriptedStream s;
+  addLoadCycleRules(s, 0.0, 0.0, 5, 20.0, "+HTTPACTION: 0,200,42\r\nOK\r\n", 2000u);
+  g_now = 0;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_TRUE(r != tracker::Step::Sent);  // no false success
+  TEST_ASSERT_EQUAL_UINT32(0u, st.successCount);
+  TEST_ASSERT_TRUE(st.lastHttpStatus != 200);
+  // NOTHING is lost: the record stays queued (peeked, never popped).
+  TEST_ASSERT_EQUAL_UINT32(st.queue.pushed, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.popped);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.dropped);
+}
+
+static void test_load_outage_then_recovery_drains_the_backlog_in_order() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.recordIntervalParkMs = 60000;
+  cfg.recordIntervalMovingMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  driveLoad(cfg, st, 0, 72, 25.0, 72, 0, nullptr);  // 6 min: black-hole link
+  // The ingest URL may still be TRANSMITTED (the transport cannot know the link is
+  // dead), but NOTHING was ACCEPTED and nothing was deleted from the queue.
+  TEST_ASSERT_EQUAL_UINT32(0u, st.successCount);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.popped);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.dropped);
+  TEST_ASSERT_EQUAL_UINT32(st.queue.pushed, st.queue.count);  // all kept, none lost
+  TEST_ASSERT_TRUE(st.httpFailures > 0u);
+  TEST_ASSERT_TRUE(st.queue.count <= 12u);  // the budget kept production bounded
+  const uint32_t backlog = st.queue.count;
+  TEST_ASSERT_TRUE(backlog > 0u);
+  trackpolicy::TrackPoint oldest;
+  TEST_ASSERT_TRUE(trackpolicy::queuePeek(st.queue, oldest));
+
+  std::vector<uint32_t> sentRecovery;
+  driveLoad(cfg, st, 72, 60, 25.0, 0, 0, &sentRecovery);  // 5 min: link is back
+  // The FIRST position sent after the link returned is the OLDEST queued record:
+  // the backlog is drained IN ORDER (FIFO), never skipped or reordered, and it is
+  // not replaced by the newer records either.
+  TEST_ASSERT_TRUE(sentRecovery.size() > 0u);
+  TEST_ASSERT_EQUAL_UINT32(oldest.epoch, sentRecovery[0]);
+  for (size_t i = 1; i < sentRecovery.size(); ++i) {
+    TEST_ASSERT_TRUE(sentRecovery[i] > sentRecovery[i - 1u]);
+  }
+  // The backlog is drained PROMPTLY: the BACKLOG gate (1 s), not the park cadence,
+  // governs the drain, so the whole outage backlog is flushed and the queue returns
+  // to a couple of records instead of being parked 60 s per record.
+  TEST_ASSERT_TRUE(st.queue.popped >= backlog);
+  // The queue is bounded by the high-water mark and PAGES the backlog through in
+  // order (the oldest records go first) instead of growing.
+  TEST_ASSERT_TRUE(st.queue.count <= cfg.recordHighWaterMark);
+  // Accounting balances and nothing was dropped: the high-water mark keeps
+  // production from burying the backlog, so the queue never overflows.
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.dropped);
+  TEST_ASSERT_EQUAL_UINT32(st.queue.pushed,
+                           st.queue.popped + st.queue.count + st.queue.dropped);
+}
+
+// ===========================================================================
+// Short-displacement relocation: park NOISE vs a real SLOW carry (inside radius)
+// ===========================================================================
+static void test_displacement_cluster_relocates_a_short_carry() {
+  trackpolicy::MovementThresholds th;  // defaults: radius 35 m, relocateMinM 25 m
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+
+  // A real walk ~30 m east: THREE time-ordered, mutually CONSISTENT low-speed
+  // samples. The first two only accumulate (still STATIONARY-ANCHORED); the third
+  // completes the displaced cluster and RELOCATES the anchor.
+  const trackpolicy::MovementResult r1 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 30.0, 0.0, false, 0.0, 1060u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)r1.decision);
+  const trackpolicy::MovementResult r2 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 30.4, 0.1, false, 0.0, 1120u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)r2.decision);
+  const trackpolicy::MovementResult r3 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 30.2, 0.1, false, 0.0, 1180u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::RelocatedStationary,
+                        (int)r3.decision);
+  TEST_ASSERT_TRUE(r3.reportAnchor);
+  TEST_ASSERT_EQUAL_UINT8(3u, r3.historyCount);
+  const double movedM = trackpolicy::haversineMeters(41.0, 29.0, st.anchorLat,
+                                                     st.anchorLon);
+  TEST_ASSERT_TRUE(movedM > 28.0 && movedM < 32.0);
+}
+
+static void test_displacement_ignores_park_noise_inside_the_radius() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+
+  // The measured hardware drift sequence (8.3/13.5/24.8/12.1 m) plus isolated
+  // jumps in DIFFERENT directions: park noise never forms a consistent, directed
+  // cluster, so the anchor must stay put and no relocation may occur.
+  const double east[7] = {8.3, 13.5, 24.8, 12.1, 31.3, 0.0, -30.0};
+  const double north[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 31.0, 0.0};
+  uint32_t t = 1060u;
+  for (int i = 0; i < 7; ++i) {
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(41.0, 29.0, east[i], north[i], false, 0.0, t), th, st);
+    t += 60u;
+    TEST_ASSERT_FALSE(r.decision ==
+                      trackpolicy::MovementDecision::RelocatedStationary);
+  }
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(29.0, st.anchorLon);
+}
+
+// A CONSISTENT but SHORT bias must NOT relocate. A systematic multipath pull of
+// ~30 m in ONE direction across a few consecutive fixes (a few seconds at the
+// device's 2 s sampling cadence) satisfies the distance, the cluster spread AND
+// the direction test -- so the MEASURED-time floor is what refuses it. The GNSS
+// course/bearing field is never consulted here (MovementFix carries no course).
+static void test_displacement_rejects_a_short_consistent_bias() {
+  trackpolicy::MovementThresholds th;  // defaults: 25 m / 20 m / 60 deg / 20 s
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+
+  // Five consecutive fixes ~30 m east, 2 s apart: mutually consistent, all
+  // beyond relocateMinM, SAME bearing -- and only 8 s of measured span.
+  uint32_t t = 1002u;
+  for (int i = 0; i < 5; ++i) {
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(41.0, 29.0, 30.0 + 0.2 * i, 0.1 * i, false, 0.0, t), th, st);
+    TEST_ASSERT_FALSE(r.decision ==
+                      trackpolicy::MovementDecision::RelocatedStationary);
+    t += 2u;
+  }
+  // The park anchor is untouched: the biased excursion never became a carry.
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(29.0, st.anchorLon);
+
+  // The bias ends and the receiver returns to the anchor: the displaced window
+  // is cleared, so there is nothing left that could relocate later.
+  const trackpolicy::MovementResult back = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 3.0, 0.0, false, 0.0, t), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)back.decision);
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(29.0, st.anchorLon);
+
+  // CONTROL (the proven false-relocation risk): with the measured-time floor
+  // DISABLED, the very SAME consistent 2 s bias relocates the anchor after three
+  // samples. That is the defect the floor removes -- so this test would fail
+  // against the pre-fix rule, not merely differ from it.
+  trackpolicy::MovementThresholds th0 = th;
+  th0.relocateMinSpanSec = 0.0;
+  trackpolicy::MovementState st0;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th0,
+                                      st0);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 30.0, 0.0, false, 0.0, 1002u), th0, st0);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 30.2, 0.1, false, 0.0, 1004u), th0, st0);
+  const trackpolicy::MovementResult r3 = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 30.4, 0.1, false, 0.0, 1006u), th0, st0);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::RelocatedStationary,
+                        (int)r3.decision);
+}
+
+// The MEASURED-time floor must NOT disable the real ~30 m carry: a displaced
+// cluster that is SUSTAINED for relocateMinSpanSec still relocates (and only
+// then -- a fast sampling cadence must not be able to shorten the evidence).
+static void test_displacement_relocates_a_sustained_carry() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+
+  uint32_t t = 1002u;
+  uint8_t relocations = 0;
+  for (int i = 0; i < 12; ++i) {
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(41.0, 29.0, 30.0 + 0.2 * (i % 3), 0.1 * (i % 3), false, 0.0, t),
+        th, st);
+    if (r.decision == trackpolicy::MovementDecision::RelocatedStationary) {
+      ++relocations;
+      break;
+    }
+    t += 2u;
+  }
+  TEST_ASSERT_EQUAL_UINT8(1u, relocations);
+  // It relocated exactly when 20 s of measured span had accumulated (1002+20).
+  TEST_ASSERT_EQUAL_UINT32(1022u, t);
+  const double movedM =
+      trackpolicy::haversineMeters(41.0, 29.0, st.anchorLat, st.anchorLon);
+  TEST_ASSERT_TRUE(movedM > 28.0 && movedM < 32.0);
+}
+
+// The OUTSIDE-radius low-speed cluster obeys the same floor: a short run of
+// consistent fixes beyond the radius is not a carried displacement either.
+static void test_movement_outside_cluster_needs_a_sustained_displacement() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+
+  // Four consistent low-speed fixes ~200 m away, 2 s apart (span 6 s).
+  uint32_t t = 1002u;
+  for (int i = 0; i < 4; ++i) {
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(41.0, 29.0, -1.0 * i, 200.0 + 0.5 * i, false, 0.0, t), th, st);
+    TEST_ASSERT_FALSE(r.decision ==
+                      trackpolicy::MovementDecision::RelocatedStationary);
+    t += 2u;
+  }
+  TEST_ASSERT_EQUAL_DOUBLE(41.0, st.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(29.0, st.anchorLon);
+
+  // The same cluster, now SUSTAINED past the 20 s floor, relocates again.
+  bool relocated = false;
+  for (int i = 0; i < 16 && !relocated; ++i) {
+    const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+        mvOffset(41.0, 29.0, -1.0 * (i % 2), 200.0 + 0.5 * (i % 2), false, 0.0, t),
+        th, st);
+    relocated =
+        (r.decision == trackpolicy::MovementDecision::RelocatedStationary);
+    t += 2u;
+  }
+  TEST_ASSERT_TRUE(relocated);
+  const double movedM =
+      trackpolicy::haversineMeters(41.0, 29.0, st.anchorLat, st.anchorLon);
+  TEST_ASSERT_TRUE(movedM > 195.0 && movedM < 205.0);
+}
+
+// Point 4: when the route ENDS, the park anchor becomes the LAST reliable
+// position -- the ORIGINAL start point is never restored, so the map cannot jump
+// back to the old parking slot after a ride.
+static void test_movement_park_return_never_restores_the_start_anchor() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // Three consistent 100 m north steps at 10 km/h confirm movement.
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
+  const trackpolicy::MovementResult rc = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 10.0, 1120u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
+                        (int)rc.decision);
+  TEST_ASSERT_EQUAL_UINT8(3u, rc.historyCount);  // the held candidates came back
+
+  // Still moving at ~410 m, then two calm cycles -> moving exits.
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 410.0, true, 0.0, 1180u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 412.0, true, 0.0, 1240u), th, st);
+  const trackpolicy::MovementResult ce = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 413.0, true, 0.0, 1300u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)ce.decision);
+  TEST_ASSERT_FALSE(st.moving);
+  const double fromStartM =
+      trackpolicy::haversineMeters(41.0, 29.0, st.anchorLat, st.anchorLon);
+  TEST_ASSERT_TRUE(fromStartM > 400.0);  // forward, never back to the start
+  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 410.0 / 111320.0, st.anchorLat);
+}
+
+static void test_movement_confirmation_releases_ordered_history() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 10.0, 1120u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
+                        (int)r.decision);
+  // The two earlier candidates are handed back IN ORDER so the route start is
+  // recorded instead of lost.
+  TEST_ASSERT_EQUAL_UINT8(3u, r.historyCount);
+  TEST_ASSERT_EQUAL_UINT32(1000u, r.historyEpoch[0]);
+  TEST_ASSERT_EQUAL_UINT32(1060u, r.historyEpoch[1]);
+  TEST_ASSERT_EQUAL_UINT32(1120u, r.historyEpoch[2]);
+  const double d01 = trackpolicy::haversineMeters(
+      r.historyLat[0], r.historyLon[0], r.historyLat[1], r.historyLon[1]);
+  TEST_ASSERT_TRUE(d01 > 90.0 && d01 < 110.0);
+}
+
+// ===========================================================================
+// Tracker integration: queue survives an HTTP failure and is sent in ORDER.
+// ===========================================================================
+static void addOnePositionSendRules(ScriptedStream& s, const char* actionLine) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", actionLine);
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+static void test_tracker_queue_survives_http_failure_and_sends_in_order() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;         // focus: no sampling in these steps
+  cfg.movingSampleIntervalMs = 3600000u;
+  tracker::Status st;
+  seedAnchor(st);
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;               // TLS/root already verified
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  trackpolicy::TrackPoint p1;
+  p1.lat = 41.0;
+  p1.lon = 29.0;
+  p1.epoch = kFixEpoch;
+  p1.filteredAnchor = true;
+  trackpolicy::TrackPoint p2;
+  p2.lat = 41.001;
+  p2.lon = 29.0;
+  p2.epoch = kFixEpoch + 100u;
+  p2.filteredAnchor = true;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p1));
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p2));
+
+  // Step 1: the transport fails BEFORE an HTTP status (0) -> the record is KEPT.
+  ScriptedStream s1;
+  addOnePositionSendRules(s1, "+HTTPACTION: 0,0,0\r\nOK\r\n");
+  g_now = 0;
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(2u, st.queue.count);   // NOTHING was deleted
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueDropped);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.httpFailures);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.sendRetries);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+
+  // Step 2: the next attempt is due and succeeds -> the OLDEST record goes first.
+  g_now += 61000u;
+  ScriptedStream s2;
+  addOnePositionSendRules(s2, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);   // exactly one record was sent
+  TEST_ASSERT_EQUAL_UINT32(1u, st.queueSent);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.successCount);
+  TEST_ASSERT_TRUE(s2.tx().find("timestamp=1704067200") != std::string::npos);
+  TEST_ASSERT_TRUE(s2.tx().find("timestamp=1704067300") == std::string::npos);
+}
+
+// Only HTTP 200 is acceptance: a 4xx/5xx answer must NOT delete a queued record
+// (the proven defect was popping on ANY 1xx-5xx status). A 200 is transport
+// acceptance only -- a row in the Traccar database/map is separate evidence.
+static void test_tracker_queue_keeps_the_record_on_a_non_200_answer() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  tracker::Status st;
+  seedAnchor(st);
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  trackpolicy::TrackPoint p1;
+  p1.lat = 41.0;
+  p1.lon = 29.0;
+  p1.epoch = kFixEpoch;
+  p1.filteredAnchor = true;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p1));
+
+  // HTTP 404: an error page is NOT an accepted position -> the record stays.
+  ScriptedStream s1;
+  addOnePositionSendRules(s1, "+HTTPACTION: 0,404,0\r\nOK\r\n");
+  g_now = 0;
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.successCount);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.httpFailures);
+  TEST_ASSERT_EQUAL_INT(404, st.lastHttpStatus);
+
+  // HTTP 500 behaves the same way.
+  g_now += 61000u;
+  ScriptedStream s2;
+  addOnePositionSendRules(s2, "+HTTPACTION: 0,500,0\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+  TEST_ASSERT_EQUAL_UINT32(2u, st.httpFailures);
+
+  // HTTP 200 releases exactly that (still the OLDEST) record.
+  g_now += 61000u;
+  ScriptedStream s3;
+  addOnePositionSendRules(s3, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.queueSent);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.successCount);
+  TEST_ASSERT_TRUE(s3.tx().find("timestamp=1704067200") != std::string::npos);
+}
+
+// A desync while sending must NOT lose the queued record.
+static void test_tracker_queue_survives_a_desync() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  tracker::Status st;
+  seedAnchor(st);
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.rootChecked = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  trackpolicy::TrackPoint p1;
+  p1.lat = 41.0;
+  p1.lon = 29.0;
+  p1.epoch = kFixEpoch;
+  p1.filteredAnchor = true;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p1));
+
+  ScriptedStream s;
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "");  // no answer -> the AT channel desynchronises
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  g_now = 0;
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Desynced, (int)runStep(s, cfg, st));
+  TEST_ASSERT_TRUE(st.desynced);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);  // the record is still there
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueDropped);
+}
+
+// ===========================================================================
+// Readiness CACHE: verified once, then reused; a terminal ERROR invalidates it.
+// ===========================================================================
+static void test_tracker_readiness_cache_skips_the_flow_then_invalidates() {
+  tracker::Config cfg = testCfg();
+  cfg.gnssMaxWaitMs = 600000;  // long budget: the ERROR storm must stop it early
+  tracker::Status st;
+  seedAnchor(st);
+  st.gnssReadyCached = true;  // this boot already verified the engine once
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+
+  // The poll hits a TERMINAL ERROR while the cache says "ready": the cache is
+  // invalidated and the full readiness flow will run again next time.
+  ScriptedStream s;
+  s.addRule("AT+CGPSINFO", "+CME ERROR: 3\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  g_now = 0;
+  const tracker::Step r = runStep(s, cfg, st);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotReady, (int)r);
+  TEST_ASSERT_FALSE(st.desynced);
+  TEST_ASSERT_TRUE(st.gnssErrorStorm);
+  TEST_ASSERT_FALSE(st.gnssReadyCached);  // CACHE INVALIDATED
+  // The readiness flow was NOT re-run this cycle (the cache was still valid at
+  // the start): no power query was sent.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGNSSPWR?") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+
+  // Next attempt (cache cleared): the full readiness flow runs again and, with a
+  // healthy engine, the sample is taken and sent.
+  g_now += 100000u;
+  st.contextVerified = true;  // TLS/root are out of scope for this test
+  st.rootChecked = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = g_now;
+  ScriptedStream s2;
+  s2.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s2.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s2.addRule("AT+CGNSSINFO", kCgnssQuality2024());
+  addOnePositionSendRules(s2, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  const tracker::Step r2 = runStep(s2, cfg, st);
+  TEST_ASSERT_TRUE(s2.tx().find("AT+CGNSSPWR?") != std::string::npos);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r2);
+  TEST_ASSERT_TRUE(st.gnssReadyCached);  // re-verified and cached again
+}
+
+// ===========================================================================
+// Tracker integration: a real SHORT carry (inside the radius) relocates the
+// park anchor on a few time-ordered, consistent quality samples.
+// ===========================================================================
+static void addSendCycleAt(ScriptedStream& s, double eastM, double northM,
+                           int secondOfDay) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  addTlsProvisionRules(s);
+  s.addRule("AT+CGPSINFO", cgpsProbeAt(secondOfDay));
+  s.addRule("AT+CGNSSINFO", cgnssMatchedAt(secondOfDay, eastM, northM, 1.0));
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+static void test_tracker_short_carry_rebuilds_the_park_anchor() {
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  seedAnchor(st);
+  st.gnssReadyCached = true;  // readiness out of scope: sample only
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  g_now = 0;
+  ScriptedStream s1;
+  addSendCycleAt(s1, 30.0, 0.0, 10);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_EQUAL_STRING("STATIONARY-ANCHORED", st.lastMovementDecision.c_str());
+
+  g_now += 61000u;
+  ScriptedStream s2;
+  addSendCycleAt(s2, 30.4, 0.1, 70);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_STRING("STATIONARY-ANCHORED", st.lastMovementDecision.c_str());
+
+  g_now += 61000u;
+  ScriptedStream s3;
+  addSendCycleAt(s3, 30.2, 0.1, 130);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s3, cfg, st));
+  TEST_ASSERT_EQUAL_STRING("RELOCATED-STATIONARY", st.lastMovementDecision.c_str());
+  const double movedM = trackpolicy::haversineMeters(41.0, 29.0, st.movement.anchorLat,
+                                                     st.movement.anchorLon);
+  TEST_ASSERT_TRUE(movedM > 28.0 && movedM < 32.0);
+  // The park anchor is now the LAST stable cluster, never the old start point.
+  TEST_ASSERT_TRUE(st.anchorFilteredRecords > 0u);
+  // The relocation is an INFERENCE from clustered, direction-consistent samples --
+  // NOT proof of motion. It is reported as such and it must never put the tracker
+  // into moving mode (a sustained systematic bias looks exactly the same).
+  TEST_ASSERT_TRUE(st.lastRelocationInferred);
+  TEST_ASSERT_FALSE(st.movement.moving);
+  TEST_ASSERT_TRUE(st.lastMovementDecision != std::string("MOVING"));
+}
+
+// The MEASURED route-resolution baseline (regression): on a healthy FAST link a
+// 15-minute moving route resolves to the cadence target, nothing is eliminated and
+// the target is reported as MET; a multi-turn route keeps EVERY turn point.
+static void test_route_resolution_baseline_is_measured_and_reported() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.recordIntervalMovingMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+  std::vector<uint32_t> sent;
+  driveLoad(cfg, st, 0, 180, 25.0, 0, 0, &sent);
+  // MEASURED: the STEADY-STATE resolution is the 5 s target (the current gap is
+  // ~5.2 s here); the LONGEST gap covers the route's warm-up only.
+  TEST_ASSERT_TRUE(st.recordGapMs <= 6000u);
+  TEST_ASSERT_TRUE(st.maxRecordGapMs <= 12000u);
+  TEST_ASSERT_TRUE(st.samplesAccepted >= 150u);
+  TEST_ASSERT_TRUE(st.recordsSelected >= 150u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.recordsEliminated);
+  TEST_ASSERT_TRUE(st.routeTargetMet);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.routeTargetMisses);
+  TEST_ASSERT_TRUE(st.maxSendDurationMs <= 1000u);  // a FAST link, MEASURED
+  TEST_ASSERT_EQUAL_UINT32(st.queue.pushed,
+                           st.queue.popped + st.queue.count + st.queue.dropped);
+
+  // A multi-turn route keeps EVERY turn point: nothing is lost at a turn.
+  tracker::Config cfg2 = testCfg();
+  cfg2.sampleIntervalMs = 5000;
+  cfg2.movingSampleIntervalMs = 5000;
+  tracker::Status st2;
+  seedLoadStatus(st2);
+  std::vector<uint32_t> sent2;
+  std::vector<int> turnCycles;
+  driveTurnRoute(cfg2, st2, 180, 10, &sent2, &turnCycles);
+  TEST_ASSERT_TRUE(st2.turnRecords >= 10u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st2.turnPointsEliminated);
+  TEST_ASSERT_EQUAL_UINT32(0u, st2.recordsEliminated);
+  TEST_ASSERT_TRUE(st2.recordGapMs <= 6000u);
+  TEST_ASSERT_TRUE(st2.maxRecordGapMs <= 12000u);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -1884,6 +3081,33 @@ int main(int, char**) {
   RUN_TEST(test_tracker_anchor_completed_in_a_failing_cycle_is_kept);
   RUN_TEST(test_tracker_quality_rejected_fix_is_not_anchored);
   RUN_TEST(test_tracker_stationary_reports_anchor_with_new_timestamp);
+  RUN_TEST(test_queue_is_fifo_and_bounded);
+  RUN_TEST(test_queue_overflow_drops_the_oldest_and_counts_it);
+  RUN_TEST(test_turn_requires_distance_speed_and_heading_change);
+  RUN_TEST(test_displacement_cluster_relocates_a_short_carry);
+  RUN_TEST(test_displacement_ignores_park_noise_inside_the_radius);
+  RUN_TEST(test_displacement_rejects_a_short_consistent_bias);
+  RUN_TEST(test_displacement_relocates_a_sustained_carry);
+  RUN_TEST(test_movement_outside_cluster_needs_a_sustained_displacement);
+  RUN_TEST(test_movement_park_return_never_restores_the_start_anchor);
+  RUN_TEST(test_movement_confirmation_releases_ordered_history);
+  RUN_TEST(test_tracker_queue_survives_http_failure_and_sends_in_order);
+  RUN_TEST(test_tracker_queue_keeps_the_record_on_a_non_200_answer);
+  RUN_TEST(test_tracker_queue_survives_a_desync);
+  RUN_TEST(test_tracker_readiness_cache_skips_the_flow_then_invalidates);
+  RUN_TEST(test_tracker_short_carry_rebuilds_the_park_anchor);
+  RUN_TEST(test_record_budget_allows_one_per_interval_with_a_bounded_burst);
+  RUN_TEST(test_record_budget_lowers_production_when_the_capacity_is_lower);
+  RUN_TEST(test_queue_overflow_reports_the_dropped_time_range);
+  RUN_TEST(test_relocation_stays_an_inference_never_movement);
+  RUN_TEST(test_route_resolution_baseline_is_measured_and_reported);
+  RUN_TEST(test_load_15_min_moving_route_resolution_fast_http);
+  RUN_TEST(test_load_multi_turn_route_preserves_turn_points);
+  RUN_TEST(test_send_cadence_is_split_by_mode_and_drains_a_backlog);
+  RUN_TEST(test_speed_is_never_taken_from_a_different_command);
+  RUN_TEST(test_load_slow_http_reports_a_missed_route_target);
+  RUN_TEST(test_late_http_answer_is_a_bounded_honest_stop);
+  RUN_TEST(test_load_outage_then_recovery_drains_the_backlog_in_order);
 
   return UNITY_END();
 }

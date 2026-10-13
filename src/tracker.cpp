@@ -1,6 +1,7 @@
 #include "tracker.h"
 
 #include <cstdio>
+#include <string>
 
 #include "https_test.h"
 #include "position_report.h"
@@ -8,19 +9,53 @@
 
 // ---------------------------------------------------------------------------
 // Implementation notes (see the rules in tracker.h).
-//  * One bounded cycle per step(): handshake -> acquire fix+UTC (GNSS) ->
-//    provision TLS ctx 2 (once) -> ONE startup web-root check -> cadence gate ->
-//    freshness -> send ONE position.
-//  * The 60 s gate is evaluated BEFORE a needless GNSS acquisition once the
-//    tracker is set up, so an idle loop does almost no AT work.
+//  * ONE bounded cycle per step(): handshake -> sample (GNSS fix + UTC, readiness
+//    CACHED after the first verified acquisition) -> movement decision -> turn
+//    detection -> RECORD SELECTION -> drain ONE queued record when the send gate
+//    is open.
+//  * SAMPLING is DECOUPLED from the 60 s SEND gate: the sample cadence and the
+//    movement decision never wait for the send interval, and the send interval
+//    never forces a new GNSS acquisition. (The achieved intervals are MEASURED
+//    and reported; they are never declared as reached.)
+//  * A MEASUREMENT IS NOT A RECORD. Every sample feeds the movement decision, but
+//    a ROUTE RECORD is only SELECTED when it carries new information (first point,
+//    a real turn, a MOVING distance step of >= recordMinDistanceM, or the steady
+//    interval) AND the production budget allows it (trackpolicy::RecordBudget:
+//    one credit per interval, bounded burst). A refused point is COUNTED
+//    (recordsDeferred) and a non-eligible sample is COUNTED (recordsDecimated):
+//    nothing is dropped silently, and in steady state production (1 per interval)
+//    can never exceed the send capacity (1 per interval) -- so the queue does NOT
+//    grow without bound on a healthy link.
+//  * The budget interval itself is raised to the longest send MEASURED so far, so
+//    a slow link lowers the record rate instead of overflowing the queue.
+//  * SAMPLING PRIORITY on the single UART is at SCHEDULING level: a DUE SAMPLE is
+//    always taken before the send in the same cycle, and the send wait keeps the
+//    DOCUMENTED URC timeout (shortening it would leave stale input on the line
+//    and desynchronise the channel -- a worse failure than the gap). A long send
+//    therefore still pauses sampling; that residual gap is MEASURED
+//    (sampleGapMs/maxSampleGapMs), reported, and NEVER called gap-free.
+//  * A failed send NEVER deletes a recorded point: the head is PEEKED, never
+//    popped, until the ingest request is answered with HTTP 200. ONLY 200 counts
+//    (a 4xx/5xx answer KEEPS the record queued for a bounded retry), and even a
+//    200 is TRANSPORT acceptance ONLY -- a row in the Traccar database/map is
+//    SEPARATE evidence and is never inferred from the status code. Records are
+//    FIFO so a route is sent in order. The queue is RAM only and is LOST on a
+//    power cut -- reported.
 //  * Every sub-operation is bounded (AtClient / the reused modules). On a desync
 //    the reused modules latch the channel and send NOTHING further, so step()
 //    finishes at once and run() stops cleanly.
+//  * SINGLE UART OWNER: no AT command is ever in flight at the same time as
+//    another. In particular a GNSS query is NEVER issued while waiting for the
+//    +HTTPACTION URC -- that overlap is not documented and is NOT assumed.
 // ---------------------------------------------------------------------------
 
 namespace tracker {
 
 namespace {
+
+// The ONLY ingest status accepted as "the server took this position". Anything
+// else (4xx/5xx, 0 = no status, an unparsed answer) KEEPS the record queued.
+constexpr int kAcceptedHttpStatus = 200;
 
 void reportStage(StageFn fn, void* ctx, const char* name) {
   if (fn != nullptr) {
@@ -87,6 +122,7 @@ const char* stepText(Step s) {
 
 Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
           Status& st, StageFn onStage, void* ctx) {
+  (void)delay;
   st.active = true;
 
   // --- 0) Desync guard: nothing may be sent on a lost channel --------------
@@ -110,469 +146,787 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.handshakeOk = true;
   }
 
-  const bool needsSetup = !st.contextVerified || !st.haveReference;
-
-  // --- 2) Cadence gate FIRST when already set up (avoid GNSS work) ---------
-  if (!needsSetup) {
-    const uint32_t nowMs = now();
-    if (!trackpolicy::sendAllowed(nowMs, st.lastSendMs, st.hasSent,
-                                  cfg.cadence.sendIntervalSec)) {
-      st.lastReason = "waiting: at most one position per interval";
-      ++st.skipCount;
-      return Step::NotDue;
-    }
-  }
-
-  // --- 3) Acquire a fresh fix + UTC (bounded; GNSS left ON on failure) ------
-  reportStage(onStage, ctx, "acquire GNSS fix + UTC");
-  gnsstime::Plan gp;
-  gp.maxWaitMs = cfg.gnssMaxWaitMs;
-  gp.pollIntervalMs = cfg.gnssPollIntervalMs;
-  gp.readyWaitMs = cfg.gnssReadyWaitMs;
-  gp.probeTimeoutMs = cfg.gnssProbeTimeoutMs;
-  gp.maxProbeRounds = cfg.gnssMaxProbeRounds;
-  // The controlled recovery power-cycle is allowed at most ONCE per tracker
-  // lifetime: the budget lives in Status (it survives across step() calls) and is
-  // consumed the moment a recovery actually runs. This is the ONE difference from
-  // the successful tracktest that previously kept the engine stuck.
-  gp.allowRecovery = cfg.gnssAllowRecovery && st.gnssRecoveryAvailable;
-  gp.commandTimeoutMs = cfg.commandTimeoutMs;
-  gp.powerTimeoutMs = cfg.powerTimeoutMs;
-  gp.retries = cfg.retries;
-  gp.maxResyncs = cfg.gnssMaxResyncs;
-  gp.resyncTimeoutMs = cfg.gnssResyncTimeoutMs;
-  gp.resyncTries = cfg.gnssResyncTries;
-  gp.captureFix = true;  // this module needs the position
-  // Collect the MATCHED quality samples ONE anchor window needs, inside the SAME
-  // bounded acquisition: five distinct GNSS times must not cost five separate
-  // (10-minute) attempts. The array cap is the estimator's own hard bound.
-  // ONE verified sample per bounded call. It is handed to the PERSISTENT
-  // estimator IMMEDIATELY (below), and the NEXT call collects the next distinct
-  // GNSS time. Waiting for all `cfg.anchor.sampleGoal` samples inside ONE call
-  // would hold every already-collected sample until the whole acquisition budget
-  // (10 min) ran out -- exactly in the poor-quality conditions where samples are
-  // scarce. The "5 DISTINCT GNSS times" rule is enforced ACROSS calls by the
-  // estimator, never by one call's budget.
-  gp.qualitySampleGoal = 1;
-  gp.maxQualitySamples = trackpolicy::kMaxAnchorSamples;
-
-  gnsstime::Result gr;
-  gnsstime::run(at, now, delay, gp, gr, onStage, ctx);
-
-  // Surface the (coordinate-free) acquisition diagnostics on every cycle, even
-  // on a desync, so a long wait can be explained from the serial log alone.
-  st.gnssPolls = gr.polls;
-  st.gnssNoFix = gr.wellFormedNoFix;
-  st.gnssMalformed = gr.malformedFixes;
-  st.gnssMissing = gr.missingLines;
-  st.gnssTimeouts = gr.pollTimeouts;
-  st.gnssErrors = gr.pollErrors;
-  st.gnssOverflows = gr.pollOverflows;
-  st.gnssBusy = gr.pollBusy;
-  st.gnssInvalidUtc = gr.invalidUtcFixes;
-  st.gnssResyncs = gr.resyncs;
-  st.gnssLastPollMs = gr.lastPollMs;
-  st.gnssLastOutcome = gr.lastPollOutcome;
-  st.gnssReadiness = gr.readinessText;
-  st.gnssInitialPowerState = gr.initialPowerState;
-  st.gnssPowerOnSent = gr.powerOnSent;
-  st.gnssPowerOnOutcome = gr.powerOnOutcome;
-  st.gnssReadyUrc = gr.readyUrcSeen;
-  st.gnssProbeAnswered = gr.probeAnswered;
-  st.gnssProbeCgps = gr.probeCgpsOutcome;
-  st.gnssProbeCgnss = gr.probeCgnssOutcome;
-  st.gnssErrorStorm = gr.errorStorm;
-  if (gr.recoveryUsed) {
-    // Spend the budget for the WHOLE tracker lifetime: a boot performs at most
-    // one controlled power-cycle, never one per loop.
-    st.gnssRecoveryAvailable = false;
-    st.gnssRecoveryUsed = true;
-  }
-
-  // Anchor-estimation counters are surfaced on EVERY cycle (also when the cycle
-  // ends before the anchor step), so a device that can never pair a position with
-  // its quality -- or that keeps re-reading ONE GNSS time -- says so out loud
-  // instead of looking like a silent "no fix".
-  st.anchorSamplesAccepted += gr.sampleCount;
-  st.anchorDuplicates += gr.duplicateTimeSkipped;
-  st.anchorUnmatched += gr.unmatchedRejected;
-
-  // --- Feed the MATCHED samples into the PERSISTENT estimator IMMEDIATELY -----
-  // This happens BEFORE the desync / "no valid fix" guards and BEFORE TLS
-  // provisioning, the startup web-root check and the cadence / freshness gates.
-  // A matched sample is the most expensive thing this firmware produces (a fresh
-  // GNSS time plus a quality-gated AT+CGNSSINFO answer inside a bounded window):
-  // feeding it only at the anchor step would silently DISCARD every sample of a
-  // cycle that failed LATER for an unrelated, transient reason. The anchor is
-  // therefore final the moment its window completes, whatever happens next in
-  // that same cycle. Feeding stops once the anchor exists (it could not change
-  // it), so the movement policy keeps ownership of the anchor from then on.
-  if (!st.anchor.hasAnchor && gr.sampleCount > 0) {
-    double aLat = 0.0;
-    double aLon = 0.0;
-    trackpolicy::AnchorEstimate est;
-    const uint16_t repeatsBefore = st.anchor.duplicates;
-    for (uint8_t i = 0; i < gr.sampleCount; ++i) {
-      trackpolicy::AnchorSample smp;
-      smp.lat = gr.samples[i].latitude;
-      smp.lon = gr.samples[i].longitude;
-      smp.epoch = gr.samples[i].epoch;
-      smp.hdop = gr.samples[i].hdop;
-      est = trackpolicy::feedAnchorSample(smp, now(), cfg.anchor, st.anchor,
-                                          aLat, aLon);
-      if (est.outcome == trackpolicy::AnchorOutcome::Established) {
-        // Seed the movement policy ONCE, at the moment the anchor becomes final;
-        // it is never overwritten by this estimator again.
-        st.movement.hasAnchor = true;
-        st.movement.anchorLat = aLat;
-        st.movement.anchorLon = aLon;
-        break;
-      }
-    }
-
-    // A repeat refused by the ESTIMATOR (the same GNSS time re-measured in a LATER
-    // call) is surfaced as well: `gr.duplicateTimeSkipped` only covers repeats
-    // inside ONE call, so a device that keeps re-reading one time would otherwise
-    // report "duplicates 0" forever.
-    if (st.anchor.duplicates > repeatsBefore) {
-      st.anchorDuplicates +=
-          static_cast<uint32_t>(st.anchor.duplicates - repeatsBefore);
-    }
-
-    st.lastAnchorKept = est.keptSamples;
-    st.lastAnchorOutliers = est.outlierSamples;
-    st.lastAnchorSpreadM = est.spreadM;
-    st.lastAnchorHdopMin = est.hdopMin;
-    st.lastAnchorHdopMean = est.hdopMean;
-    st.lastAnchorHdopMax = est.hdopMax;
-
-    // Coordinate-free progress or an HONEST failure (never a guessed coordinate).
-    char note[224];
-    switch (est.outcome) {
-      case trackpolicy::AnchorOutcome::Established:
-        st.lastAnchorOutcome = "ESTABLISHED";
-        std::snprintf(
-            note, sizeof(note),
-            "anchor established: HDOP-weighted mean of %u consistent quality "
-            "fixes (outliers %u, spread %.1f m, hdop min/mean/max "
-            "%.1f/%.1f/%.1f)",
-            static_cast<unsigned>(est.keptSamples),
-            static_cast<unsigned>(est.outlierSamples), est.spreadM, est.hdopMin,
-            est.hdopMean, est.hdopMax);
-        reportStage(onStage, ctx, note);
-        break;
-      case trackpolicy::AnchorOutcome::InsufficientSet:
-        st.lastAnchorOutcome = "INSUFFICIENT";
-        ++st.anchorDiscards;
-        std::snprintf(
-            note, sizeof(note),
-            "anchor NOT built: only %u of %u distinct samples were consistent "
-            "(outliers %u, spread %.1f m > %.1f m); window DISCARDED, a fresh "
-            "one starts -- no anchor is guessed",
-            static_cast<unsigned>(est.keptSamples),
-            static_cast<unsigned>(est.acceptedSamples),
-            static_cast<unsigned>(est.outlierSamples), est.spreadM,
-            cfg.anchor.maxSpreadM);
-        reportStage(onStage, ctx, note);
-        break;
-      case trackpolicy::AnchorOutcome::WindowExpired:
-        st.lastAnchorOutcome = "EXPIRED";
-        ++st.anchorDiscards;
-        std::snprintf(
-            note, sizeof(note),
-            "anchor window EXPIRED after %lu min without a consistent set (%u "
-            "distinct samples); window DISCARDED, a fresh one starts",
-            static_cast<unsigned long>(cfg.anchor.windowMs / 60000u),
-            static_cast<unsigned>(est.acceptedSamples));
-        reportStage(onStage, ctx, note);
-        break;
-      case trackpolicy::AnchorOutcome::Collecting:
-      default:
-        st.lastAnchorOutcome = "COLLECTING";
-        std::snprintf(
-            note, sizeof(note),
-            "anchor building: %u/%u distinct quality samples (duplicates %lu, "
-            "unmatched %lu) -- no anchor yet, nothing is sent",
-            static_cast<unsigned>(st.anchor.count),
-            static_cast<unsigned>(cfg.anchor.sampleGoal),
-            static_cast<unsigned long>(st.anchorDuplicates),
-            static_cast<unsigned long>(st.anchorUnmatched));
-        reportStage(onStage, ctx, note);
-        break;
-    }
-  }
-
-  if (at.desynchronized() || gr.desynced) {
-    st.desynced = true;
-    st.lastReason = "AT channel desynchronised during GNSS acquisition";
-    return Step::Desynced;
-  }
-  if (!gr.timeFound || !gr.fix.valid) {
-    // Honest reporting: a readiness that could NOT be verified (or a repeated
-    // terminal ERROR) is NOT the same as "no satellite fix yet". It is retried
-    // with a bounded, increasing backoff instead of a flat retry, and the engine
-    // is prepared again -- never a permanent stop, never a reset loop.
-    if (!gr.engineReady || gr.errorStorm) {
-      st.lastReason = gr.reason.empty()
-                          ? std::string("the GNSS engine is not ready")
-                          : gr.reason;
-      ++st.readyFailures;
-      return Step::NotReady;  // bounded re-prepare + backoff
-    }
-    st.lastReason =
-        "no valid GNSS fix/UTC yet; the GNSS engine stays ON and the bounded "
-        "search is retried";
-    ++st.skipCount;
-    return Step::FixUnavailable;  // NOT a permanent stop
-  }
-
-  // The running UTC reference is refreshed from EVERY valid fix, so later fixes
-  // are judged against the CURRENT time (never the first startup epoch).
-  st.haveReference = true;
-  st.refEpoch = gr.epochUtc;
-  st.refMs = now();
-  st.lastFixEpoch = gr.epochUtc;
-
-  // --- 3b) No anchor yet -> do NOT spend this cycle on the SEND preparation ---
-  // While the anchor is still being assembled there is nothing to send, so TLS
-  // provisioning and the startup web-root check are NOT repeated here: they would
-  // only delay the next sample (each of them is several AT round-trips, the root
-  // check a whole HTTPS GET). The cycle returns at once and the next call takes
-  // the next distinct sample. The two steps still run -- exactly once -- on the
-  // cycle in which the anchor finally exists.
-  if (!st.anchor.hasAnchor) {
-    st.lastMovementDecision = "PENDING-ANCHOR";
-    st.lastReason = "estimating the first anchor from matched quality samples";
-    ++st.skipCount;
-    return Step::FixUnavailable;  // nothing is sent until an anchor exists
-  }
-
-  // --- 4) Provision the TLS context ONCE from the trusted UTC --------------
-  if (!st.contextVerified) {
-    reportStage(onStage, ctx, "provision TLS context 2 (ISRG Root X1)");
-    tlsctx::Plan tp;
-    tp.contextId = cfg.sslCfgId;
-    tp.caFileName = cfg.caFileName;
-    tp.caPem = cfg.caPem;
-    tp.caPemLen = cfg.caPemLen;
-    tp.trustedEpochUtc = st.refEpoch;  // set/verify the modem clock from GNSS UTC
-    tp.commandTimeoutMs = cfg.commandTimeoutMs;
-    tp.handshakeTimeoutMs = cfg.handshakeTimeoutMs;
-    tp.handshakeTries = cfg.handshakeTries;
-    tp.promptTimeoutMs = cfg.promptTimeoutMs;
-    tp.certDownTimeoutMs = cfg.certDownTimeoutMs;
-    tp.retries = cfg.retries;
-
-    tlsctx::Result tr;
-    tlsctx::runProvision(at, tp, tr, onStage, ctx);
-    if (at.desynchronized() || tr.desynced) {
-      st.desynced = true;
-      st.lastReason = "AT channel desynchronised during TLS provisioning";
-      return Step::Desynced;
-    }
-    if (tr.needsTrustedTime || !tr.contextVerified) {
-      st.lastReason = tr.reason.empty()
-                          ? "TLS context 2 was not provisioned and verified"
-                          : tr.reason;
-      ++st.readyFailures;
-      return Step::NotReady;
-    }
-    st.contextVerified = true;
-    st.clockReady = true;
-  }
-
-  // --- 5) ONE startup web-root check (never repeated per send) --------------
-  if (cfg.rootCheckAtStartup && !st.rootChecked) {
-    reportStage(onStage, ctx, "startup web-root check (once)");
-    httpstest::Plan rp;
-    rp.url = cfg.rootUrl;
-    rp.sslCfgId = cfg.sslCfgId;
-    rp.handshakeTimeoutMs = cfg.handshakeTimeoutMs;
-    rp.handshakeTries = cfg.handshakeTries;
-    rp.commandTimeoutMs = cfg.commandTimeoutMs;
-    rp.urcTimeoutMs = cfg.urcTimeoutMs;
-    rp.retries = cfg.retries;
-
-    httpstest::Result rr;
-    httpstest::run(at, rp, rr, onStage, ctx);
-    if (at.desynchronized() || rr.desynced) {
-      st.desynced = true;
-      st.lastReason =
-          "AT channel desynchronised during the startup web-root check";
-      return Step::Desynced;
-    }
-    st.rootChecked = true;
-    st.rootOk = rr.parsed && rr.status == 200;
-    st.lastRootStatus = rr.parsed ? rr.status : -1;
-    if (!st.rootOk) {
-      st.lastReason =
-          "the server web root did not answer HTTP 200 at startup; retrying";
-      ++st.readyFailures;
-      return Step::NotReady;
-    }
-  }
-
-  // --- 6) Final cadence gate (safety) --------------------------------------
+  // --- 2) Scheduling: SAMPLING is DECOUPLED from the SEND gate -------------
+  // The sample cadence and the movement decision run on their OWN clock; the
+  // send gate only decides when a QUEUED record is transmitted. A sample is also
+  // ALWAYS taken while the first anchor is still being assembled.
   const uint32_t nowMs = now();
-  if (!trackpolicy::sendAllowed(nowMs, st.lastSendMs, st.hasSent,
-                                cfg.cadence.sendIntervalSec)) {
-    st.lastReason = "waiting: at most one position per interval";
+  const bool anchorReady = st.anchor.hasAnchor && st.movement.hasAnchor;
+  const uint32_t sampleIntervalMs =
+      st.movement.moving ? cfg.movingSampleIntervalMs : cfg.sampleIntervalMs;
+  const bool sampleDue =
+      !st.hasSampled || sampleIntervalMs == 0 ||
+      trackpolicy::elapsedMs(nowMs, st.lastSampleMs) >= sampleIntervalMs;
+  // SEND cadence, SPLIT BY MODE, with a BACKLOG override: while a backlog is
+  // waiting, the gate uses the SHORT backlog interval, so a fast (or recovered)
+  // link is never throttled by the slow PARK cadence. The UART still carries ONE
+  // exchange at a time and a due sample is still taken BEFORE the send.
+  // A pending MOVE-CANDIDATE counts as moving for the cadence: the route must not
+  // lose its beginning to the park cadence while movement is still unconfirmed.
+  const bool movingNow = st.movement.moving || st.movementPending;
+  const bool backlogWaiting = st.queue.count >= cfg.backlogSendThreshold;
+  const uint32_t sendIntervalSec =
+      backlogWaiting ? cfg.cadence.backlogSendIntervalSec
+                     : (movingNow ? cfg.cadence.movingSendIntervalSec
+                                  : cfg.cadence.sendIntervalSec);
+  st.lastEffectiveSendIntervalSec = sendIntervalSec;
+  const bool sendDue = trackpolicy::sendAllowed(
+      nowMs, st.lastSendMs, st.hasSent, sendIntervalSec);
+  // A sample is ALWAYS taken while the first anchor is being assembled, on its
+  // own cadence, AND when a send is due but the queue is empty (there must be
+  // something to send). Sampling therefore never waits for the send gate.
+  const bool needSample =
+      !anchorReady || sampleDue || (sendDue && st.queue.count == 0);
+
+  if (!needSample && !(sendDue && st.queue.count > 0)) {
+    st.lastReason = "not due: sample/send interval not reached";
     ++st.skipCount;
     return Step::NotDue;
   }
 
-  // --- 7) Freshness against the CURRENT reference --------------------------
-  const uint32_t nowEpoch =
-      trackpolicy::projectEpoch(st.refEpoch, st.refMs, nowMs);
-  const trackpolicy::FixFreshness freshness =
-      trackpolicy::classifyFix(gr.epochUtc, nowEpoch, cfg.cadence);
-  if (!trackpolicy::isFresh(freshness)) {
-    st.lastReason =
-        "the fix is not fresh relative to the current reference; nothing sent";
-    ++st.skipCount;
-    return Step::FixUnavailable;
-  }
+  bool sampledFix = false;
 
-  // --- 7b) Stationary filter: choose WHICH point to report ------------------
-  // A stationary receiver still jitters; pin it to an anchor (advancing only the
-  // timestamp) so no fake line is drawn, and accept a new position only when
-  // movement is proven (speed >= threshold, or two consistent fixes outside the
-  // radius). Altitude/bearing are never used as movement evidence.
-  trackpolicy::MovementFix mf;
-  mf.lat = gr.fix.latitude;
-  mf.lon = gr.fix.longitude;
-  mf.speedValid = gr.fix.speedValid;
-  mf.speedKmh = gr.fix.speedKmh;
-  mf.epoch = gr.epochUtc;
-  trackpolicy::MovementThresholds mth;
-  mth.anchorRadiusM = cfg.anchorRadiusM;
-  mth.gnssMoveSpeedKmh = cfg.gnssMoveSpeedKmh;
-  mth.computedMoveMinKmh = cfg.computedMoveMinKmh;
-  mth.pairMinM = cfg.pairMinM;
-  mth.clusterMaxM = cfg.clusterMaxM;
-  mth.movingExitKmh = cfg.movingExitKmh;
+  // --- 3) Acquire a fresh fix + UTC (bounded; GNSS left ON on failure) ------
+  if (needSample) {
+    reportStage(onStage, ctx, "acquire GNSS fix + UTC");
+    gnsstime::Plan gp;
+    gp.maxWaitMs = cfg.gnssMaxWaitMs;
+    gp.pollIntervalMs = cfg.gnssPollIntervalMs;
+    gp.readyWaitMs = cfg.gnssReadyWaitMs;
+    gp.probeTimeoutMs = cfg.gnssProbeTimeoutMs;
+    gp.maxProbeRounds = cfg.gnssMaxProbeRounds;
+    // The controlled recovery power-cycle is allowed at most ONCE per tracker
+    // lifetime: the budget lives in Status (it survives across step() calls).
+    gp.allowRecovery = cfg.gnssAllowRecovery && st.gnssRecoveryAvailable;
+    gp.commandTimeoutMs = cfg.commandTimeoutMs;
+    gp.powerTimeoutMs = cfg.powerTimeoutMs;
+    gp.retries = cfg.retries;
+    gp.maxResyncs = cfg.gnssMaxResyncs;
+    gp.resyncTimeoutMs = cfg.gnssResyncTimeoutMs;
+    gp.resyncTries = cfg.gnssResyncTries;
+    gp.captureFix = true;  // this module needs the position
+    // ONE verified sample per bounded call; the "5 DISTINCT GNSS times" rule is
+    // enforced ACROSS calls by the persistent estimator.
+    gp.qualitySampleGoal = 1;
+    gp.maxQualitySamples = trackpolicy::kMaxAnchorSamples;
+    // READINESS CACHE: the full (bounded but long) readiness flow runs only on a
+    // cold boot or after a terminal ERROR / power loss / restart, which clears
+    // this flag again (see the Result::readinessInvalid handling below).
+    gp.readinessVerified = st.gnssReadyCached;
 
-  // --- 7a) The anchor exists (checked already in 3b) -------------------------
-  // The samples were fed into the PERSISTENT estimator right after the
-  // acquisition, and the 3b guard above returned early while no anchor existed,
-  // so reaching this point means the anchor is final AND its movement seed is in
-  // place -- even when it became final in an EARLIER cycle that failed later.
+    gnsstime::Result gr;
+    gnsstime::run(at, now, delay, gp, gr, onStage, ctx);
 
-  const trackpolicy::MovementResult mr =
-      trackpolicy::evaluateMovement(mf, mth, st.movement);
-  st.lastMovementDecision = trackpolicy::movementDecisionText(mr.decision);
-  st.lastMovementDistanceM = mr.distanceFromAnchorM;
-  st.lastMovementStepM = mr.stepDistanceM;
-  st.lastMovementGnssKmh = mr.gnssSpeedKmh;
-  st.lastMovementComputedKmh = mr.computedSpeedKmh;
-  if (mr.reportAnchor) {
-    ++st.stationarySends;
-  } else {
-    ++st.movingSends;
-  }
-
-  // Log ONLY the decision, the distances (m) and the speeds (km/h) -- never a
-  // coordinate, URL, IMEI or secret.
-  {
-    char gnss[24];
-    char comp[24];
-    if (st.lastMovementGnssKmh < 0.0) {
-      std::snprintf(gnss, sizeof(gnss), "n/a");
-    } else {
-      std::snprintf(gnss, sizeof(gnss), "%.1f", st.lastMovementGnssKmh);
+    // Surface the (coordinate-free) acquisition diagnostics on every cycle.
+    st.gnssPolls = gr.polls;
+    st.gnssNoFix = gr.wellFormedNoFix;
+    st.gnssMalformed = gr.malformedFixes;
+    st.gnssMissing = gr.missingLines;
+    st.gnssTimeouts = gr.pollTimeouts;
+    st.gnssErrors = gr.pollErrors;
+    st.gnssOverflows = gr.pollOverflows;
+    st.gnssBusy = gr.pollBusy;
+    st.gnssInvalidUtc = gr.invalidUtcFixes;
+    st.gnssResyncs = gr.resyncs;
+    st.gnssLastPollMs = gr.lastPollMs;
+    st.gnssLastOutcome = gr.lastPollOutcome;
+    st.gnssReadiness = gr.readinessText;
+    // The readiness flow was SKIPPED because this boot had already verified the
+    // engine, but the poll then hit a terminal ERROR: report honestly that the
+    // cached readiness is no longer valid (and it will be re-verified next time).
+    if (gp.readinessVerified && gr.readinessInvalid) {
+      st.gnssReadiness =
+          "NOT ready (cached readiness invalidated by a terminal ERROR)";
     }
-    if (st.lastMovementComputedKmh < 0.0) {
-      std::snprintf(comp, sizeof(comp), "n/a");
-    } else {
-      std::snprintf(comp, sizeof(comp), "%.1f", st.lastMovementComputedKmh);
+    st.gnssInitialPowerState = gr.initialPowerState;
+    st.gnssPowerOnSent = gr.powerOnSent;
+    st.gnssPowerOnOutcome = gr.powerOnOutcome;
+    st.gnssReadyUrc = gr.readyUrcSeen;
+    st.gnssProbeAnswered = gr.probeAnswered;
+    st.gnssProbeCgps = gr.probeCgpsOutcome;
+    st.gnssProbeCgnss = gr.probeCgnssOutcome;
+    st.gnssErrorStorm = gr.errorStorm;
+    if (gr.recoveryUsed) {
+      st.gnssRecoveryAvailable = false;
+      st.gnssRecoveryUsed = true;
     }
-    char note[160];
-    std::snprintf(note, sizeof(note),
-                  "movement decision: %s anchor=%.1f m step=%.1f m gnss=%s km/h "
-                  "computed=%s km/h",
-                  st.lastMovementDecision.c_str(), st.lastMovementDistanceM,
-                  st.lastMovementStepM, gnss, comp);
-    reportStage(onStage, ctx, note);
-  }
 
-  // Build the snapshot actually reported: the fixed ANCHOR (timestamp advances,
-  // speed forced to 0, no bearing/altitude) or the real, accepted fix.
-  gnsstime::FixSnapshot outFix;
-  outFix.valid = true;
-  if (mr.reportAnchor) {
-    outFix.latitude = st.movement.anchorLat;
-    outFix.longitude = st.movement.anchorLon;
-    outFix.speedValid = true;      // explicitly not moving
-    outFix.speedKmh = 0.0;
-    outFix.courseValid = false;    // omit a drifting bearing
-    outFix.altitudeValid = false;  // omit a drifting altitude
-  } else {
-    outFix = gr.fix;               // the real accepted fix, validity flags kept
-  }
+    // Readiness-cache lifecycle: a verified flow CACHES readiness; a terminal
+    // ERROR / storm INVALIDATES it so the full flow runs again next time.
+    if (gr.engineReady) {
+      st.gnssReadyCached = true;
+    }
+    if (gr.readinessInvalid) {
+      st.gnssReadyCached = false;
+    }
 
-  // --- 8) Send exactly ONE position (no per-send web-root request) ---------
-  reportStage(onStage, ctx, "send ONE position (https)");
-  const uint32_t sendStartMs = now();
-  posreport::Options po;
-  po.rootUrl = cfg.rootUrl;
-  po.baseUrl = cfg.ingestUrl;
-  po.uniqueId = cfg.uniqueId;
-  po.sslCfgId = cfg.sslCfgId;
-  po.requireRootOk = false;  // the startup check already ran; never per send
-  po.nowEpochUtc = nowEpoch;
-  po.maxFixAgeSec = cfg.cadence.maxFixAgeSec;
-  po.handshakeTimeoutMs = cfg.handshakeTimeoutMs;
-  po.handshakeTries = cfg.handshakeTries;
-  po.commandTimeoutMs = cfg.commandTimeoutMs;
-  po.urcTimeoutMs = cfg.urcTimeoutMs;
-  po.retries = cfg.retries;
+    st.anchorSamplesAccepted += gr.sampleCount;
+    st.anchorDuplicates += gr.duplicateTimeSkipped;
+    st.anchorUnmatched += gr.unmatchedRejected;
 
-  posreport::Result pr;
-  posreport::run(at, po, outFix, gr.epochUtc, pr, onStage, ctx);
-  st.lastSendMs = sendStartMs;  // the 60 s gate measures from the attempt
-  st.hasSent = true;
-  ++st.attemptCount;
+    // MEASURED sampling cadence (coordinate-free): the real gap between samples.
+    if (st.hasSampled) {
+      const uint32_t gap = trackpolicy::elapsedMs(now(), st.lastSampleMs);
+      st.sampleGapMs = gap;
+      if (gap > st.maxSampleGapMs) {
+        st.maxSampleGapMs = gap;
+      }
+    }
+    st.hasSampled = true;
+    st.lastSampleMs = now();
 
-  if (at.desynchronized() || pr.desynced) {
-    st.desynced = true;
-    st.lastReason = "AT channel desynchronised while sending the position";
-    return Step::Desynced;
-  }
+    // --- Feed the MATCHED samples into the PERSISTENT estimator IMMEDIATELY ---
+    if (!st.anchor.hasAnchor && gr.sampleCount > 0) {
+      double aLat = 0.0;
+      double aLon = 0.0;
+      trackpolicy::AnchorEstimate est;
+      const uint16_t repeatsBefore = st.anchor.duplicates;
+      for (uint8_t i = 0; i < gr.sampleCount; ++i) {
+        trackpolicy::AnchorSample smp;
+        smp.lat = gr.samples[i].latitude;
+        smp.lon = gr.samples[i].longitude;
+        smp.epoch = gr.samples[i].epoch;
+        smp.hdop = gr.samples[i].hdop;
+        est = trackpolicy::feedAnchorSample(smp, now(), cfg.anchor, st.anchor,
+                                            aLat, aLon);
+        if (est.outcome == trackpolicy::AnchorOutcome::Established) {
+          st.movement.hasAnchor = true;
+          st.movement.anchorLat = aLat;
+          st.movement.anchorLon = aLon;
+          break;
+        }
+      }
 
-  st.lastHttpStatus = pr.parsed ? pr.status : -1;
-  if (pr.parsed && pr.status >= 100 && pr.status <= 599) {
-    ++st.successCount;
-    st.consecutiveFailures = 0;
-    st.lastReason = "the server accepted the position (HTTP " +
-                    std::to_string(pr.status) + ")";
-    // The HTTP result of THIS send, coordinate-free: never the URL, never a body.
+      if (st.anchor.duplicates > repeatsBefore) {
+        st.anchorDuplicates +=
+            static_cast<uint32_t>(st.anchor.duplicates - repeatsBefore);
+      }
+
+      st.lastAnchorKept = est.keptSamples;
+      st.lastAnchorOutliers = est.outlierSamples;
+      st.lastAnchorSpreadM = est.spreadM;
+      st.lastAnchorHdopMin = est.hdopMin;
+      st.lastAnchorHdopMean = est.hdopMean;
+      st.lastAnchorHdopMax = est.hdopMax;
+
+      char note[224];
+      switch (est.outcome) {
+        case trackpolicy::AnchorOutcome::Established:
+          st.lastAnchorOutcome = "ESTABLISHED";
+          std::snprintf(
+              note, sizeof(note),
+              "anchor established: HDOP-weighted mean of %u consistent quality "
+              "fixes (outliers %u, spread %.1f m, hdop min/mean/max "
+              "%.1f/%.1f/%.1f)",
+              static_cast<unsigned>(est.keptSamples),
+              static_cast<unsigned>(est.outlierSamples), est.spreadM, est.hdopMin,
+              est.hdopMean, est.hdopMax);
+          reportStage(onStage, ctx, note);
+          break;
+        case trackpolicy::AnchorOutcome::InsufficientSet:
+          st.lastAnchorOutcome = "INSUFFICIENT";
+          ++st.anchorDiscards;
+          std::snprintf(
+              note, sizeof(note),
+              "anchor NOT built: only %u of %u distinct samples were consistent "
+              "(outliers %u, spread %.1f m > %.1f m); window DISCARDED, a fresh "
+              "one starts -- no anchor is guessed",
+              static_cast<unsigned>(est.keptSamples),
+              static_cast<unsigned>(est.acceptedSamples),
+              static_cast<unsigned>(est.outlierSamples), est.spreadM,
+              cfg.anchor.maxSpreadM);
+          reportStage(onStage, ctx, note);
+          break;
+        case trackpolicy::AnchorOutcome::WindowExpired:
+          st.lastAnchorOutcome = "EXPIRED";
+          ++st.anchorDiscards;
+          std::snprintf(
+              note, sizeof(note),
+              "anchor window EXPIRED after %lu min without a consistent set (%u "
+              "distinct samples); window DISCARDED, a fresh one starts",
+              static_cast<unsigned long>(cfg.anchor.windowMs / 60000u),
+              static_cast<unsigned>(est.acceptedSamples));
+          reportStage(onStage, ctx, note);
+          break;
+        case trackpolicy::AnchorOutcome::Collecting:
+        default:
+          st.lastAnchorOutcome = "COLLECTING";
+          std::snprintf(
+              note, sizeof(note),
+              "anchor building: %u/%u distinct quality samples (duplicates %lu, "
+              "unmatched %lu) -- no anchor yet, nothing is sent",
+              static_cast<unsigned>(st.anchor.count),
+              static_cast<unsigned>(cfg.anchor.sampleGoal),
+              static_cast<unsigned long>(st.anchorDuplicates),
+              static_cast<unsigned long>(st.anchorUnmatched));
+          reportStage(onStage, ctx, note);
+          break;
+      }
+    }
+
+    if (at.desynchronized() || gr.desynced) {
+      st.desynced = true;
+      st.lastReason = "AT channel desynchronised during GNSS acquisition";
+      return Step::Desynced;
+    }
+    if (!gr.timeFound || !gr.fix.valid) {
+      if (!gr.engineReady || gr.errorStorm) {
+        st.lastReason = gr.reason.empty()
+                            ? std::string("the GNSS engine is not ready")
+                            : gr.reason;
+        ++st.readyFailures;
+        return Step::NotReady;  // bounded re-prepare + backoff
+      }
+      st.lastReason =
+          "no valid GNSS fix/UTC yet; the GNSS engine stays ON and the bounded "
+          "search is retried";
+      ++st.skipCount;
+      return Step::FixUnavailable;  // NOT a permanent stop
+    }
+
+    // The running UTC reference is refreshed from EVERY valid fix.
+    st.haveReference = true;
+    st.refEpoch = gr.epochUtc;
+    st.refMs = now();
+    st.lastFixEpoch = gr.epochUtc;
+
+    // --- 3b) No anchor yet -> do NOT spend this cycle on SEND preparation ----
+    if (!st.anchor.hasAnchor) {
+      st.lastMovementDecision = "PENDING-ANCHOR";
+      st.lastReason = "estimating the first anchor from matched quality samples";
+      ++st.skipCount;
+      return Step::FixUnavailable;  // nothing is sent until an anchor exists
+    }
+
+    // --- 3c) Movement decision on EVERY accepted sample ----------------------
+    trackpolicy::MovementFix mf;
+    mf.lat = gr.fix.latitude;
+    mf.lon = gr.fix.longitude;
+    mf.speedValid = gr.fix.speedValid;
+    mf.speedKmh = gr.fix.speedKmh;
+    mf.epoch = gr.epochUtc;
+    // COORDINATE-DERIVED speed of THIS sample pair, from their own VALID GNSS
+    // times. It is the movement-speed fallback when the answer carried no usable
+    // <speed> field: it is derived from the same measurement chain -- a speed from
+    // a DIFFERENT command is never substituted.
+    if (st.hasPrevSample && st.prevSampleEpoch != 0 &&
+        gr.epochUtc > st.prevSampleEpoch) {
+      const double prevStepM = trackpolicy::haversineMeters(
+          st.prevSampleLat, st.prevSampleLon, gr.fix.latitude, gr.fix.longitude);
+      mf.derivedSpeedKmh =
+          (prevStepM / static_cast<double>(gr.epochUtc - st.prevSampleEpoch)) *
+          3.6;
+    }
+    trackpolicy::MovementThresholds mth;
+    mth.anchorRadiusM = cfg.anchorRadiusM;
+    mth.gnssMoveSpeedKmh = cfg.gnssMoveSpeedKmh;
+    mth.computedMoveMinKmh = cfg.computedMoveMinKmh;
+    mth.pairMinM = cfg.pairMinM;
+    mth.clusterMaxM = cfg.clusterMaxM;
+    mth.movingExitKmh = cfg.movingExitKmh;
+    mth.relocateMinM = cfg.relocateMinM;
+    mth.relocateClusterM = cfg.relocateClusterM;
+    mth.relocateBearingSpreadDeg = cfg.relocateBearingSpreadDeg;
+    mth.relocateMinSpanSec = cfg.relocateMinSpanSec;
+
+    const trackpolicy::MovementResult mr =
+        trackpolicy::evaluateMovement(mf, mth, st.movement);
+    st.lastMovementDecision = trackpolicy::movementDecisionText(mr.decision);
+    st.lastMovementDistanceM = mr.distanceFromAnchorM;
+    st.lastMovementStepM = mr.stepDistanceM;
+    st.lastMovementGnssKmh = mr.gnssSpeedKmh;
+    st.lastMovementComputedKmh = mr.computedSpeedKmh;
+    st.movementPending =
+        (mr.decision == trackpolicy::MovementDecision::MoveCandidate ||
+         mr.decision == trackpolicy::MovementDecision::Moving);
+    // Held candidates the policy threw away are LOST records: counted, never
+    // silent. The previous sample is remembered for the derived-speed fallback.
+    st.candidatesDiscarded += mr.discardedCount;
+    st.hasPrevSample = true;
+    st.prevSampleLat = gr.fix.latitude;
+    st.prevSampleLon = gr.fix.longitude;
+    st.prevSampleEpoch = gr.epochUtc;
+    if (mr.reportAnchor) {
+      ++st.stationarySends;
+    } else {
+      ++st.movingSends;
+    }
+
     {
-      char sr[112];
+      char gnss[24];
+      char comp[24];
+      if (st.lastMovementGnssKmh < 0.0) {
+        std::snprintf(gnss, sizeof(gnss), "n/a");
+      } else {
+        std::snprintf(gnss, sizeof(gnss), "%.1f", st.lastMovementGnssKmh);
+      }
+      if (st.lastMovementComputedKmh < 0.0) {
+        std::snprintf(comp, sizeof(comp), "n/a");
+      } else {
+        std::snprintf(comp, sizeof(comp), "%.1f", st.lastMovementComputedKmh);
+      }
+      // A relocation is an INFERENCE from a clustered, direction-consistent
+      // displacement, NOT proof of motion: a sustained systematic bias looks the
+      // same. It is reported as inferred and never turns into moving mode.
+      st.lastRelocationInferred =
+          (mr.decision == trackpolicy::MovementDecision::RelocatedStationary);
+      char note[192];
+      std::snprintf(note, sizeof(note),
+                    "movement decision: %s anchor=%.1f m step=%.1f m gnss=%s km/h "
+                    "computed=%s km/h%s",
+                    st.lastMovementDecision.c_str(), st.lastMovementDistanceM,
+                    st.lastMovementStepM, gnss, comp,
+                    st.lastRelocationInferred
+                        ? " [INFERRED: clustered displacement, NOT motion PROOF]"
+                        : "");
+      reportStage(onStage, ctx, note);
+    }
+
+    // --- 3d) Turn detection FIRST: a real direction change must be known BEFORE
+    // the record is selected, because a turn selects an extra record. A slow,
+    // noisy bearing is never a turn (see trackpolicy::isTurn).
+    bool turnNow = false;
+    if (!mr.reportAnchor) {
+      if (st.haveLastFixForTurn && gr.epochUtc != 0 &&
+          gr.epochUtc > st.lastFixEpochForTurn) {
+        const double stepM = trackpolicy::haversineMeters(
+            st.lastFixLat, st.lastFixLon, mf.lat, mf.lon);
+        const double legBearing =
+            trackpolicy::bearingDeg(st.lastFixLat, st.lastFixLon, mf.lat, mf.lon);
+        const double secs =
+            static_cast<double>(gr.epochUtc - st.lastFixEpochForTurn);
+        const double derivedKmh = secs > 0.0 ? (stepM / secs) * 3.6 : -1.0;
+        if (st.haveLastLeg &&
+            trackpolicy::isTurn(trackpolicy::bearingDiffDeg(st.lastLegBearing,
+                                                            legBearing),
+                                stepM, derivedKmh, cfg.turnMinStepM,
+                                cfg.turnMinSpeedKmh, cfg.turnMinBearingDeltaDeg)) {
+          turnNow = true;
+          ++st.turnRecords;
+          // Force the NEXT sample to be due at once: a turn gets an extra point.
+          st.lastSampleMs = nowMs - sampleIntervalMs;
+        }
+        st.lastLegBearing = legBearing;
+        st.haveLastLeg = true;
+      }
+      st.lastFixLat = mf.lat;
+      st.lastFixLon = mf.lon;
+      st.lastFixEpochForTurn = gr.epochUtc;
+      st.haveLastFixForTurn = true;
+    }
+
+    // --- 3e) SELECT what to RECORD (a measurement is NOT a record) -----------
+    // Refresh the production budget from MEASURED time. The interval is raised to
+    // the longest send MEASURED so far, so production can never outrun the send
+    // capacity that was actually achieved: on a slow link the record rate falls
+    // automatically instead of filling the queue.
+    if (!st.recordBudget.started) {
+      st.recordBudget.burstCredits = cfg.recordBurstCredits;
+      st.recordBudget.intervalMs = cfg.recordIntervalParkMs;
+      (void)trackpolicy::refillRecordBudget(st.recordBudget, 0u);
+      st.lastBudgetMs = nowMs;
+    } else {
+      const uint32_t budgetElapsed =
+          trackpolicy::elapsedMs(nowMs, st.lastBudgetMs);
+      st.lastBudgetMs = nowMs;
+      st.recordBudget.burstCredits = cfg.recordBurstCredits;
+      // The production interval is the MODE's record target, floored by the
+      // MEASURED send capacity: on a fast link the MOVING target (5 s) is what
+      // limits production, so the budget does NOT throttle the 5 s route target;
+      // if a send MEASURED longer than the target, production drops to what the
+      // transport actually delivered and the miss is REPORTED, never hidden.
+      const uint32_t targetMs =
+          (st.movement.moving || st.movementPending) ? cfg.recordIntervalMovingMs
+                                                     : cfg.recordIntervalParkMs;
+      st.recordBudget.intervalMs =
+          st.maxSendDurationMs > targetMs ? st.maxSendDurationMs : targetMs;
+      (void)trackpolicy::refillRecordBudget(st.recordBudget, budgetElapsed);
+    }
+
+    // The point THIS cycle reports: the fixed park ANCHOR (timestamp/speed
+    // normalised) or the real accepted fix.
+    trackpolicy::TrackPoint rp;
+    if (mr.reportAnchor) {
+      rp.lat = st.movement.anchorLat;
+      rp.lon = st.movement.anchorLon;
+      rp.epoch = gr.epochUtc;
+      rp.speedValid = true;    // explicitly not moving
+      rp.speedKmh = 0.0;
+      rp.courseValid = false;  // omit a drifting bearing
+      rp.altitudeValid = false;
+      rp.filteredAnchor = true;
+    } else {
+      rp.lat = gr.fix.latitude;
+      rp.lon = gr.fix.longitude;
+      rp.epoch = gr.epochUtc;
+      rp.speedValid = gr.fix.speedValid;
+      rp.speedKmh = gr.fix.speedKmh;
+      rp.courseValid = gr.fix.courseValid;
+      rp.courseDeg = gr.fix.courseDeg;
+      rp.altitudeValid = gr.fix.altitudeValid;
+      rp.altitudeM = gr.fix.altitudeM;
+      rp.filteredAnchor = false;
+    }
+
+    const double sinceRecordM =
+        st.hasRecord ? trackpolicy::haversineMeters(
+                           st.lastRecordLat, st.lastRecordLon, rp.lat, rp.lon)
+                     : 0.0;
+    const uint32_t sinceRecordMs =
+        st.hasRecord ? trackpolicy::elapsedMs(nowMs, st.lastRecordMs) : 0u;
+    bool eligible = false;
+    const char* why = "no new information";
+    if (!st.hasRecord) {
+      eligible = true;
+      why = "first";
+    } else if (turnNow && cfg.recordTurnPoints) {
+      eligible = true;
+      why = "turn";
+    } else if (st.movement.moving && sinceRecordM >= cfg.recordMinDistanceM) {
+      eligible = true;  // a MOVING distance step (route fidelity)
+      why = "distance";
+    } else if (sinceRecordMs >= st.recordBudget.intervalMs) {
+      eligible = true;  // the steady interval (parked anchor / slow route)
+      why = "interval";
+    }
+
+    if (!eligible) {
+      // Measured, deliberately NOT recorded (a parked anchor copy carries no new
+      // information). Counted so the decimation is visible.
+      ++st.recordsDecimated;
+    } else if (st.queue.count >= cfg.recordHighWaterMark) {
+      // The queue already holds a backlog: producing MORE now would only overflow
+      // it and overwrite the oldest route points, so production PAUSES. The point
+      // is LOST -- and called by its name -- and a lost TURN point is visible
+      // separately.
+      ++st.recordsEliminated;
+      if (turnNow) {
+        ++st.turnPointsEliminated;
+      }
+      st.lastReason = "record ELIMINATED (queue at the high-water mark)";
+    } else if (!trackpolicy::takeRecordCredit(st.recordBudget)) {
+      // The production budget is spent: the point is NOT stored and is LOST (a
+      // lost record, not a "deferred" one). Counted, with the reason.
+      ++st.recordsEliminated;
+      if (turnNow) {
+        ++st.turnPointsEliminated;
+      }
+      st.lastReason = std::string("record ELIMINATED (production budget spent, ") +
+                      why + "): the route point is LOST";
+    } else {
+      // The ORDERED history a confirmation/relocation releases goes in FIRST (the
+      // held-back candidates), so the beginning of the route is not lost. Every
+      // history record consumes a budget credit as well.
+      for (uint8_t i = 0; i < mr.historyCount && i < 3; ++i) {
+        if (mr.historyEpoch[i] == 0 ||
+            mr.historyEpoch[i] <= st.lastRecordEpoch) {
+          // The SAME measurement time is ONE point: a held candidate may already
+          // have been stored (as the park anchor) before movement was confirmed, and
+          // the confirmation also hands back the CURRENT sample as its last entry.
+          // Storing it twice would duplicate the point and break FIFO monotonicity.
+          continue;
+        }
+        if (st.queue.count >= cfg.recordHighWaterMark) {
+          // The backlog brake also applies INSIDE a batch, so the queue can never
+          // overshoot the high-water mark. The point is LOST and counted.
+          ++st.recordsEliminated;
+          continue;
+        }
+        if (!trackpolicy::takeRecordCredit(st.recordBudget)) {
+          // The held-back history could not be stored: those points are LOST.
+          ++st.recordsEliminated;
+          break;
+        }
+        trackpolicy::TrackPoint hp;
+        hp.lat = mr.historyLat[i];
+        hp.lon = mr.historyLon[i];
+        hp.epoch = mr.historyEpoch[i];
+        hp.speedValid = mr.historySpeedValid[i];
+        hp.speedKmh = mr.historySpeedKmh[i];
+        hp.filteredAnchor = false;  // the held-back candidates are REAL samples
+        (void)trackpolicy::queuePush(st.queue, hp);
+        st.lastRecordEpoch = hp.epoch;  // the stored time advances monotonically
+        ++st.routeRecords;
+        ++st.realGnssRecords;
+      }
+      if (rp.epoch != 0 && rp.epoch <= st.lastRecordEpoch) {
+        // This cycle's point is a measurement time that is ALREADY stored: it
+        // carries no new information, so it is NOT stored again (and is counted as
+        // such rather than being called lost).
+        ++st.recordsDecimated;
+      } else if (st.queue.count >= cfg.recordHighWaterMark) {
+        // No room left in the backlog window: the point is LOST (counted) and the
+        // last-record bookkeeping is NOT advanced, so the gap keeps measuring from
+        // the last point that WAS stored.
+        ++st.recordsEliminated;
+        if (turnNow) {
+          ++st.turnPointsEliminated;
+        }
+      } else {
+        (void)trackpolicy::queuePush(st.queue, rp);
+        ++st.routeRecords;
+        if (rp.filteredAnchor) {
+          ++st.anchorFilteredRecords;
+        } else {
+          ++st.realGnssRecords;
+        }
+        // MEASURED record resolution: the interval between two SELECTED records.
+        st.recordGapMs = sinceRecordMs;
+        if (sinceRecordMs > st.maxRecordGapMs) {
+          st.maxRecordGapMs = sinceRecordMs;
+        }
+        st.lastRecordMs = nowMs;
+        st.hasRecord = true;
+        st.lastRecordLat = rp.lat;
+        st.lastRecordLon = rp.lon;
+        st.lastRecordEpoch = rp.epoch;
+        ++st.recordsSelected;
+        char rec[176];
+        std::snprintf(rec, sizeof(rec),
+                      "record selected (%s): %.1f m / %lu s since the last record, "
+                      "credits left %u, queue %u",
+                      why, sinceRecordM,
+                      static_cast<unsigned long>(sinceRecordMs / 1000u),
+                      static_cast<unsigned>(st.recordBudget.credits),
+                      static_cast<unsigned>(st.queue.count));
+        reportStage(onStage, ctx, rec);
+      }
+    }
+    st.queueDepth = st.queue.count;
+    st.queuePushed = st.queue.pushed;
+    st.queueDropped = st.queue.dropped;
+
+    // Movement-confirmation timing (MEASURED: first candidate -> confirmation).
+    if (mr.decision == trackpolicy::MovementDecision::MoveCandidate) {
+      if (st.movementStartMs == 0) {
+        st.movementStartMs = nowMs;
+      }
+    } else if (mr.decision == trackpolicy::MovementDecision::MovingConfirmed) {
+      if (st.movementStartMs != 0) {
+        st.lastMovementConfirmMs =
+            trackpolicy::elapsedMs(nowMs, st.movementStartMs);
+      }
+      ++st.movementConfirms;
+      st.movementStartMs = 0;
+    }
+
+    sampledFix = true;
+    ++st.samplesAccepted;
+  }
+
+  // --- 4) SEND: drain ONE queued record when the send gate is open ----------
+  if (sendDue && st.queue.count > 0) {
+    // Provision the TLS context ONCE from the trusted UTC (requires a reference).
+    if (!st.contextVerified) {
+      if (!st.haveReference) {
+        st.lastReason = "no trusted UTC reference yet; cannot provision TLS";
+        ++st.readyFailures;
+        return Step::NotReady;
+      }
+      reportStage(onStage, ctx, "provision TLS context 2 (ISRG Root X1)");
+      tlsctx::Plan tp;
+      tp.contextId = cfg.sslCfgId;
+      tp.caFileName = cfg.caFileName;
+      tp.caPem = cfg.caPem;
+      tp.caPemLen = cfg.caPemLen;
+      tp.trustedEpochUtc = st.refEpoch;
+      tp.commandTimeoutMs = cfg.commandTimeoutMs;
+      tp.handshakeTimeoutMs = cfg.handshakeTimeoutMs;
+      tp.handshakeTries = cfg.handshakeTries;
+      tp.promptTimeoutMs = cfg.promptTimeoutMs;
+      tp.certDownTimeoutMs = cfg.certDownTimeoutMs;
+      tp.retries = cfg.retries;
+
+      tlsctx::Result tr;
+      tlsctx::runProvision(at, tp, tr, onStage, ctx);
+      if (at.desynchronized() || tr.desynced) {
+        st.desynced = true;
+        st.lastReason = "AT channel desynchronised during TLS provisioning";
+        return Step::Desynced;
+      }
+      if (tr.needsTrustedTime || !tr.contextVerified) {
+        st.lastReason = tr.reason.empty()
+                            ? "TLS context 2 was not provisioned and verified"
+                            : tr.reason;
+        ++st.readyFailures;
+        return Step::NotReady;
+      }
+      st.contextVerified = true;
+      st.clockReady = true;
+    }
+
+    // ONE startup web-root check (never repeated per send).
+    if (cfg.rootCheckAtStartup && !st.rootChecked) {
+      reportStage(onStage, ctx, "startup web-root check (once)");
+      httpstest::Plan rp;
+      rp.url = cfg.rootUrl;
+      rp.sslCfgId = cfg.sslCfgId;
+      rp.handshakeTimeoutMs = cfg.handshakeTimeoutMs;
+      rp.handshakeTries = cfg.handshakeTries;
+      rp.commandTimeoutMs = cfg.commandTimeoutMs;
+      rp.urcTimeoutMs = cfg.urcTimeoutMs;
+      rp.retries = cfg.retries;
+
+      httpstest::Result rr;
+      httpstest::run(at, rp, rr, onStage, ctx);
+      if (at.desynchronized() || rr.desynced) {
+        st.desynced = true;
+        st.lastReason =
+            "AT channel desynchronised during the startup web-root check";
+        return Step::Desynced;
+      }
+      st.rootChecked = true;
+      st.rootOk = rr.parsed && rr.status == 200;
+      st.lastRootStatus = rr.parsed ? rr.status : -1;
+      if (!st.rootOk) {
+        st.lastReason =
+            "the server web root did not answer HTTP 200 at startup; retrying";
+        ++st.readyFailures;
+        return Step::NotReady;
+      }
+    }
+
+    // PEEK the OLDEST record (FIFO). It is removed ONLY after an accepted send,
+    // so a network failure NEVER deletes a recorded point.
+    trackpolicy::TrackPoint tp;
+    if (!trackpolicy::queuePeek(st.queue, tp)) {
+      st.lastReason = "the recording queue is empty";
+      ++st.skipCount;
+      return Step::NotDue;
+    }
+
+    gnsstime::FixSnapshot fx;
+    fx.valid = true;
+    fx.latitude = tp.lat;
+    fx.longitude = tp.lon;
+    fx.speedValid = tp.speedValid;
+    fx.speedKmh = tp.speedKmh;
+    fx.courseValid = tp.courseValid;
+    fx.courseDeg = tp.courseDeg;
+    fx.altitudeValid = tp.altitudeValid;
+    fx.altitudeM = tp.altitudeM;
+
+    reportStage(onStage, ctx, "send ONE position (https)");
+    const uint32_t sendStartMs = now();
+    posreport::Options po;
+    po.rootUrl = cfg.rootUrl;
+    po.baseUrl = cfg.ingestUrl;
+    po.uniqueId = cfg.uniqueId;
+    po.sslCfgId = cfg.sslCfgId;
+    po.requireRootOk = false;  // the startup check already ran; never per send
+    // Freshness was applied when the record was ACCEPTED; a queued route record
+    // is history, so it is NOT re-aged here (0 = skip the age check).
+    po.nowEpochUtc = 0;
+    po.maxFixAgeSec = cfg.cadence.maxFixAgeSec;
+    po.handshakeTimeoutMs = cfg.handshakeTimeoutMs;
+    po.handshakeTries = cfg.handshakeTries;
+    po.commandTimeoutMs = cfg.commandTimeoutMs;
+    // SINGLE UART / SAMPLING PRIORITY (measured, NOT eliminated): there is no
+    // documented concurrent AT command, so the +HTTPACTION wait blocks sampling.
+    // Sampling priority is therefore applied at SCHEDULING level -- a due sample
+    // is ALWAYS taken before the send in the same cycle -- and the wait uses the
+    // DOCUMENTED URC timeout unchanged. The wait is deliberately NOT shortened:
+    // an answer arriving after a shortened wait would leave stale input on the
+    // line and desynchronise the channel, which is a WORSE failure than the gap.
+    // The residual gap is MEASURED (sampleGapMs/maxSampleGapMs) and reported; it
+    // is never declared absent.
+    po.urcTimeoutMs = cfg.urcTimeoutMs;
+    po.retries = cfg.retries;
+
+    posreport::Result pr;
+    posreport::run(at, po, fx, tp.epoch, pr, onStage, ctx);
+    st.lastSendMs = sendStartMs;  // the send gate measures from the attempt
+    st.hasSent = true;
+    // MEASURED send duration: the capacity the record budget must respect.
+    st.lastSendDurationMs = trackpolicy::elapsedMs(now(), sendStartMs);
+    if (st.lastSendDurationMs > st.maxSendDurationMs) {
+      st.maxSendDurationMs = st.lastSendDurationMs;
+    }
+    ++st.attemptCount;
+    st.lastSentWasFilteredAnchor = tp.filteredAnchor;
+
+    if (at.desynchronized() || pr.desynced) {
+      st.desynced = true;
+      st.lastReason = "AT channel desynchronised while sending the position";
+      return Step::Desynced;
+    }
+
+    st.lastHttpStatus = pr.parsed ? pr.status : -1;
+    if (pr.parsed && pr.status == kAcceptedHttpStatus) {
+      // ACCEPTED: only NOW is the record removed from the queue. ONLY an HTTP
+      // 200 releases it -- a 4xx/5xx answer (an error page, a proxy failure, a
+      // wrong path) must NOT delete a recorded point. This 200 is TRANSPORT
+      // acceptance: the row in the server's database/map is verified SEPARATELY
+      // and is never claimed here.
+      (void)trackpolicy::queuePop(st.queue, tp);
+      st.queueDepth = st.queue.count;
+      // MEASURED send cadence + the ROUTE TARGET verdict (while MOVING). A gap
+      // longer than the target plus the slack is counted as a MISS: the route
+      // target is reported as met / not met, never silently assumed.
+      if (st.hasAcceptedSend) {
+        st.sendGapMs = trackpolicy::elapsedMs(now(), st.lastAcceptedSendMs);
+        if (st.sendGapMs > st.maxSendGapMs) {
+          st.maxSendGapMs = st.sendGapMs;
+        }
+        if (st.movement.moving &&
+            st.sendGapMs > (cfg.cadence.movingSendIntervalSec * 1000u +
+                            cfg.routeTargetSlackMs)) {
+          ++st.routeTargetMisses;
+        }
+      }
+      st.hasAcceptedSend = true;
+      st.lastAcceptedSendMs = now();
+      st.routeTargetMet = st.movement.moving && st.routeTargetMisses == 0 &&
+                          st.successCount > 0;
+      ++st.queueSent;
+      ++st.successCount;
+      st.consecutiveFailures = 0;
+      st.lastReason =
+          "the server accepted the position (HTTP 200; the DB/map record is "
+          "verified separately)";
+      char sr[128];
       std::snprintf(sr, sizeof(sr),
-                    "send result: HTTP %d accepted (attempt %lu, accepted %lu)",
+                    "send result: HTTP %d accepted (attempt %lu, accepted %lu, "
+                    "queue %u)",
                     st.lastHttpStatus,
                     static_cast<unsigned long>(st.attemptCount),
-                    static_cast<unsigned long>(st.successCount));
+                    static_cast<unsigned long>(st.successCount),
+                    static_cast<unsigned>(st.queue.count));
       reportStage(onStage, ctx, sr);
+      return Step::Sent;
     }
-    return Step::Sent;
-  }
 
-  if (st.consecutiveFailures < 255) {
-    ++st.consecutiveFailures;
-  }
-  st.lastReason =
-      pr.reason.empty() ? "the position request failed" : pr.reason;
-  {
-    char sr[112];
+    // NOT ACCEPTED (including ANY non-200 status): the record STAYS at the head
+    // and is retried with a bounded backoff. A status code alone never proves the
+    // point reached the map/database, so it can never justify deleting it.
+    if (st.consecutiveFailures < 255) {
+      ++st.consecutiveFailures;
+    }
+    ++st.sendRetries;
+    ++st.httpFailures;
+    st.queueDepth = st.queue.count;
+    st.lastReason =
+        pr.reason.empty() ? "the position request failed" : pr.reason;
+    char sr[128];
     std::snprintf(sr, sizeof(sr),
-                  "send result: HTTP %d NOT accepted (attempt %lu, failures %u)",
+                  "send result: HTTP %d NOT accepted (attempt %lu, failures %u, "
+                  "kept in queue %u)",
                   st.lastHttpStatus,
                   static_cast<unsigned long>(st.attemptCount),
-                  static_cast<unsigned>(st.consecutiveFailures));
+                  static_cast<unsigned>(st.consecutiveFailures),
+                  static_cast<unsigned>(st.queue.count));
     reportStage(onStage, ctx, sr);
+    return Step::BackoffWait;
   }
-  return Step::BackoffWait;
+
+  // A sample was taken but nothing was sent this cycle.
+  if (sampledFix) {
+    st.lastReason = "sampled; waiting for the send interval";
+  } else if (sendDue) {
+    st.lastReason = "nothing queued to send";
+  }
+  ++st.skipCount;
+  return Step::NotDue;
 }
 
 void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
@@ -583,14 +937,36 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     uint32_t waitMs = 0;
     switch (r) {
       case Step::Sent:
-      case Step::NotDue:
-        waitMs = trackpolicy::timeUntilNextSendMs(
-            now(), st.lastSendMs, st.hasSent, cfg.cadence.sendIntervalSec,
-            cfg.maxSleepMs);
+      case Step::NotDue: {
+        // Sleep until EITHER the next sample OR the next send is due (whichever
+        // comes first), so sampling is never held back by the send interval.
+        const uint32_t nowMs = now();
+        // The wait uses the SAME effective interval the gate used, so a backlog is
+        // drained promptly instead of being parked for the full park interval.
+        const bool backlogWaiting2 = st.queue.count >= cfg.backlogSendThreshold;
+        const bool movingNow2 = st.movement.moving || st.movementPending;
+        const uint32_t gateSec =
+            backlogWaiting2 ? cfg.cadence.backlogSendIntervalSec
+                            : (movingNow2 ? cfg.cadence.movingSendIntervalSec
+                                          : cfg.cadence.sendIntervalSec);
+        const uint32_t toSend = trackpolicy::timeUntilNextSendMs(
+            nowMs, st.lastSendMs, st.hasSent, gateSec, cfg.maxSleepMs);
+        const uint32_t si =
+            st.movement.moving ? cfg.movingSampleIntervalMs : cfg.sampleIntervalMs;
+        uint32_t toSample = 0;
+        if (!st.hasSampled || si == 0) {
+          toSample = 0;
+        } else {
+          const uint32_t el = trackpolicy::elapsedMs(nowMs, st.lastSampleMs);
+          toSample = el >= si ? 0u : (si - el);
+        }
+        toSample = trackpolicy::clipWait(toSample, cfg.maxSleepMs);
+        waitMs = toSend < toSample ? toSend : toSample;
         if (waitMs == 0) {
           waitMs = cfg.fixRetryIntervalMs;  // never spin
         }
         break;
+      }
       case Step::FixUnavailable:
         waitMs = cfg.fixRetryIntervalMs;
         break;

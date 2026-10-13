@@ -35,7 +35,15 @@ enum class FixFreshness {
 };
 
 struct Cadence {
-  uint32_t sendIntervalSec = 60;  // at most one send per this many seconds
+  // The SEND cadence is SPLIT BY MODE. A parked device only needs a heartbeat (its
+  // position is the park anchor), while a MOVING device is judged by its ROUTE
+  // RESOLUTION: the interval at which a real route point reaches the server.
+  uint32_t sendIntervalSec = 60;       // PARKED: at most one send per interval
+  uint32_t movingSendIntervalSec = 5;  // MOVING: the ROUTE TARGET (initial 5 s)
+  // A BACKLOG (more than one record waiting) is drained WITHOUT the park interval:
+  // the gap is bounded only by this short value, so a fast link is never throttled
+  // by the slow parked cadence. The UART is still owned by one exchange at a time.
+  uint32_t backlogSendIntervalSec = 1;
   uint32_t maxFixAgeSec = 900;    // a fix older than this (vs NOW) is rejected
   uint32_t futureTolSec = 30;     // a small forward skew is tolerated
 };
@@ -122,6 +130,32 @@ struct MovementThresholds {
   double pairMinM = 15.0;           // min step between two confirming samples
   double clusterMaxM = 20.0;        // relocation cluster radius
   double movingExitKmh = 1.5;       // derived speed below this (calm) ...
+
+  // --- Short-displacement relocation (INSIDE the anchor radius) --------------
+  // A real SLOW carry (for example the motorcycle being walked ~30 m to an
+  // office) can sit entirely INSIDE the 35 m stationary radius, so the radius
+  // test alone would suppress it forever. A short carry is instead recognised
+  // from SEVERAL time-ordered, mutually CONSISTENT quality samples that form a
+  // tight cluster displaced from the current anchor by at least `relocateMinM`
+  // and in a CONSISTENT direction (bearing). Park NOISE is jitter AROUND the
+  // anchor: it does not form a stable, consistently-directed cluster away from
+  // it, so it never relocates. The radius is NOT reduced for this.
+  // The direction test uses the COORDINATE-DERIVED bearing (anchor -> sample),
+  // NEVER the GNSS course/bearing field: while (nearly) stationary the reported
+  // heading is meaningless, so it is not accepted as movement evidence.
+  // A cluster that is merely CONSISTENT is also NOT enough on its own: a
+  // systematic multipath bias can pull several CONSECUTIVE fixes ~25 m in ONE
+  // direction and would then look exactly like a carry. The displacement must
+  // therefore also be SUSTAINED in the samples' own MEASURED GNSS time
+  // (`relocateMinSpanSec`), which a short biased excursion is not.
+  double relocateMinM = 25.0;       // displaced-cluster distance from the anchor
+  double relocateClusterM = 20.0;   // max mutual spread of the displaced cluster
+  double relocateBearingSpreadDeg = 60.0;  // max pairwise bearing disagreement
+  // Minimum MEASURED GNSS-time span of a displaced cluster before it may
+  // relocate the anchor. A real carried displacement is held for far longer than
+  // a biased few-second excursion; 0 disables the requirement (three samples
+  // then relocate immediately, i.e. the older behaviour).
+  double relocateMinSpanSec = 20.0;  // sustained displacement (0 = no time floor)
 };
 
 enum class MovementDecision {
@@ -146,12 +180,23 @@ struct MovementState {
   double moveLat[3] = {0.0, 0.0, 0.0};
   double moveLon[3] = {0.0, 0.0, 0.0};
   uint32_t moveEpoch[3] = {0u, 0u, 0u};
+  bool moveSpeedValid[3] = {false, false, false};
+  double moveSpeedKmh[3] = {0.0, 0.0, 0.0};
 
-  // Relocation cluster (up to three close low-speed outside fixes).
+  // Relocation cluster (up to three close low-speed fixes OUTSIDE the radius).
   uint8_t relocCount = 0;
   double relocLat[3] = {0.0, 0.0, 0.0};
   double relocLon[3] = {0.0, 0.0, 0.0};
   uint32_t relocEpoch[3] = {0u, 0u, 0u};
+  bool relocSpeedValid[3] = {false, false, false};
+  double relocSpeedKmh[3] = {0.0, 0.0, 0.0};
+
+  // Short-displacement cluster (up to three INSIDE-radius samples that are
+  // mutually consistent, time-ordered and displaced from the anchor).
+  uint8_t dispCount = 0;
+  double dispLat[3] = {0.0, 0.0, 0.0};
+  double dispLon[3] = {0.0, 0.0, 0.0};
+  uint32_t dispEpoch[3] = {0u, 0u, 0u};
 
   // Moving mode.
   bool moving = false;
@@ -168,6 +213,12 @@ struct MovementFix {
   bool speedValid = false;
   double speedKmh = 0.0;
   uint32_t epoch = 0;     // GNSS UTC epoch (0 = no valid time)
+  // Coordinate-DERIVED speed (km/h) between the PREVIOUS accepted sample and this
+  // one, from their own VALID GNSS times (<= 0 = not computable). It is used as
+  // the movement-speed evidence when the answer carried no usable <speed> field:
+  // it is derived from the same measurement chain, never taken from another
+  // command.
+  double derivedSpeedKmh = 0.0;
 };
 
 // ---------------------------------------------------------------------------
@@ -286,12 +337,144 @@ struct MovementResult {
   double stepDistanceM = 0.0;        // step from the candidate/last accepted (m)
   double gnssSpeedKmh = -1.0;        // reported GNSS speed (-1 = invalid/absent)
   double computedSpeedKmh = -1.0;    // derived speed (-1 = not computable)
+
+  // ORDERED path of the samples behind a movement decision (route fidelity).
+  // Filled ONLY for MovingConfirmed / RelocatedStationary: the earlier samples
+  // that were held back while the decision was pending are handed out in
+  // chronologically increasing epoch order, so a caller can record them instead
+  // of losing the beginning of the route.
+  uint8_t historyCount = 0;
+  double historyLat[3] = {0.0, 0.0, 0.0};
+  double historyLon[3] = {0.0, 0.0, 0.0};
+  uint32_t historyEpoch[3] = {0u, 0u, 0u};
+  bool historySpeedValid[3] = {false, false, false};
+  double historySpeedKmh[3] = {0.0, 0.0, 0.0};
+
+  // How many HELD samples this decision THREW AWAY: a candidate run restarted by
+  // an inconsistent sample, a cluster that failed its consistency rule, or a
+  // displaced window that was rejected. Those points are NOT recorded, so the
+  // caller must count them as ELIMINATED records (never as "deferred"): the loss
+  // is real and is reported.
+  uint8_t discardedCount = 0;
 };
+
+// Great-circle bearing from point 1 to point 2, degrees in [0, 360).
+double bearingDeg(double lat1Deg, double lon1Deg, double lat2Deg, double lon2Deg);
+
+// Smallest absolute angular difference between two bearings, degrees in [0, 180].
+double bearingDiffDeg(double aDeg, double bDeg);
 
 // Pure state machine. Updates `state` (anchor / candidate / cluster / moving) and
 // returns which point the caller must report plus the decision diagnostics.
 MovementResult evaluateMovement(const MovementFix& fix,
                                 const MovementThresholds& th,
                                 MovementState& state);
+
+// ---------------------------------------------------------------------------
+// Bounded, fixed-capacity recording QUEUE (pure, allocation-free).
+//
+// A record keeps the MEASUREMENT TIME, the POSITION and the QUALITY of ONE
+// accepted sample, plus whether it is the park-filtered ANCHOR or a REAL GNSS
+// fix (so the two can be told apart in the counters/log without a coordinate).
+// The queue is a fixed-size ring in RAM:
+//   * it NEVER grows (no heap, no unbounded buffer);
+//   * when it is FULL the OLDEST record is overwritten and `dropped` is
+//     incremented -- the loss policy is explicit and countable, and the newest
+//     measurements (the live route) are the ones kept;
+//   * records are handed out in FIFO order (oldest first), so a route is sent
+//     in the order it was driven.
+// RAM ONLY: the whole queue is lost on a power cut. That limitation is REPORTED,
+// never hidden behind a claim of durability.
+//
+// ACCOUNTING IDENTITY (holds at all times): pushed == popped + count + dropped.
+// A dropped record is therefore never silent: it is counted AND its MEASUREMENT
+// time is retained as a RANGE (firstDroppedEpoch..lastDroppedEpoch), so a route
+// gap can be reported with the interval it covers, not just with a number.
+// ---------------------------------------------------------------------------
+constexpr uint8_t kTrackQueueCapacity = 48;
+
+struct TrackPoint {
+  double lat = 0.0;
+  double lon = 0.0;
+  uint32_t epoch = 0;            // the MEASUREMENT time (GNSS UTC, seconds)
+  bool speedValid = false;
+  double speedKmh = 0.0;
+  bool courseValid = false;
+  double courseDeg = 0.0;
+  bool altitudeValid = false;
+  double altitudeM = 0.0;
+  bool filteredAnchor = false;   // true = park-filtered anchor, false = real fix
+};
+
+struct TrackQueue {
+  TrackPoint items[kTrackQueueCapacity];
+  uint8_t head = 0;              // index of the oldest record
+  uint8_t count = 0;
+  uint32_t pushed = 0;           // records ever pushed
+  uint32_t dropped = 0;          // records lost to an overflow (oldest overwritten)
+  uint32_t popped = 0;           // records ever removed by the sender
+  // Time RANGE covered by the DROPPED records, taken from the overwritten points'
+  // own GNSS times (0 = the dropped point carried no measurement time).
+  uint32_t firstDroppedEpoch = 0;
+  uint32_t lastDroppedEpoch = 0;
+};
+
+// Push one record. When the queue is full the OLDEST record is overwritten and
+// `dropped` is incremented (the newest measurement is the one kept). Returns
+// true when nothing was dropped, false when an overflow dropped the oldest.
+bool queuePush(TrackQueue& q, const TrackPoint& p);
+
+// Copy (without removing) the OLDEST record. False when the queue is empty.
+bool queuePeek(const TrackQueue& q, TrackPoint& out);
+
+// Remove and return the OLDEST record. False when the queue is empty.
+bool queuePop(TrackQueue& q, TrackPoint& out);
+
+// ---------------------------------------------------------------------------
+// RECORDING BUDGET (production control).
+//
+// Sampling is NOT recording. A MEASUREMENT is taken at the sampling cadence (2 s
+// parked / 5 s moving), but a ROUTE RECORD is only produced when it carries new
+// information (the first point, a real turn, a MOVING distance step, or the
+// steady interval) AND the send path can still catch up with it.
+//
+// The send gate emits at most ONE record per send interval (60 s), so the
+// long-run record PRODUCTION must never exceed that: otherwise the fixed-size
+// queue would fill silently and the OLDEST route points -- the ones that would
+// have been sent first -- would be dropped continuously.
+//
+// This is a token bucket: one credit per `intervalMs` of MEASURED elapsed time, a
+// bounded initial/burst allowance, and one credit consumed per recorded point.
+// The caller chooses the interval as max(send interval, MEASURED longest send
+// duration), so a slow link automatically lowers production to the capacity that
+// was actually achieved. No heap, no clock: the caller supplies elapsed
+// milliseconds (wraparound-safe), so this stays pure and host-testable.
+// ---------------------------------------------------------------------------
+struct RecordBudget {
+  uint32_t intervalMs = 60000;  // one record per this interval (steady state)
+  uint8_t  burstCredits = 4;    // bounded allowance above the steady rate
+  uint8_t  credits = 0;         // credits currently available
+  uint32_t carryMs = 0;         // refill remainder (never silently discarded)
+  bool     started = false;     // the first call initialises the allowance
+};
+
+// Refill from elapsed MEASURED milliseconds: one credit per intervalMs, capped at
+// burstCredits. `budgetElapsedMs` is the time since the previous refill call.
+uint8_t refillRecordBudget(RecordBudget& budget, uint32_t budgetElapsedMs);
+
+// Consume one credit for ONE record. False when the bucket is empty: the record
+// must NOT be produced then (the caller counts and reports the deferral).
+bool takeRecordCredit(RecordBudget& budget);
+
+// ---------------------------------------------------------------------------
+// Turn detection (a direction change is a route feature worth an extra point).
+// A turn is ONLY recognised when the change is LONG enough and FAST enough to be
+// a real direction change: a slow, noisy bearing while (nearly) parked is NEVER
+// a turn. `bearingDeltaDeg` is the heading change between the two legs (see
+// bearingDiffDeg), `stepM` the distance of the current leg and `speedKmh` its
+// derived speed; a turn needs ALL THREE to clear their thresholds.
+// ---------------------------------------------------------------------------
+bool isTurn(double bearingDeltaDeg, double stepM, double speedKmh,
+            double minStepM, double minSpeedKmh, double minBearingDeltaDeg);
 
 }  // namespace trackpolicy

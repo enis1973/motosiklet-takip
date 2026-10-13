@@ -1113,6 +1113,33 @@ CgnssInfo parseCgnssInfo(const std::string& response, bool keepFix) {
           out.utcDate = dateField;
           out.utcTime = timeField;
         }
+        // The OPTIONAL METRIC fields of THIS SAME answer, so a caller can pair the
+        // position, the time, the quality, the speed and the course of ONE
+        // measurement -- and never with the metrics of a different command. The
+        // layout puts them at q+6 (<alt>), q+7 (<speed>) and q+8 (<course>); the
+        // layout check above already guarantees those fields exist. <speed> uses
+        // the SAME documented unit (KNOTS) and the SAME bounded conversion as the
+        // +CGPSINFO <speed> field. An absent, empty or malformed field leaves its
+        // flag FALSE: nothing is fabricated and nothing is substituted.
+        double metric = 0.0;
+        if (!fields[q + 6].empty() &&
+            parseBoundedDouble(fields[q + 6], metric)) {
+          out.altitudeM = metric;  // MSL metres (may be negative)
+          out.altitudeValid = true;
+        }
+        if (!fields[q + 7].empty() &&
+            parseBoundedDouble(fields[q + 7], metric) && metric >= 0.0) {
+          const double kmh = metric * kKnotsToKmh;
+          if (std::isfinite(kmh)) {
+            out.speedKmh = kmh;
+            out.speedValid = true;
+          }
+        }
+        if (!fields[q + 8].empty() &&
+            parseBoundedDouble(fields[q + 8], metric) && std::isfinite(metric)) {
+          out.courseDeg = metric;
+          out.courseValid = true;
+        }
       }
       return out;
     }

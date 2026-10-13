@@ -260,6 +260,21 @@ struct CgnssInfo {
   bool timePresent = false;      // <date> and <utc> were both reported
   std::string utcDate;           // ddmmyy, exactly as reported (NOT a position)
   std::string utcTime;           // hhmmss[.sss], exactly as reported
+
+  // --- OPTIONAL METRIC fields of THIS SAME answer ---------------------------
+  // Parsed alongside the position so a caller can pair the POSITION, the TIME,
+  // the QUALITY, the SPEED and the COURSE of ONE measurement. A metric reported
+  // by a DIFFERENT command is never substituted: an absent/empty/invalid field
+  // leaves its flag FALSE and its value at 0 (nothing is fabricated).
+  // <speed> is documented in the SAME unit as the +CGPSINFO <speed> field
+  // (KNOTS: A76XX GNSS Application Note V1.03 section 5.2 / A76XX AT Command
+  // Manual V1.09 section 24.2.11) and is converted to km/h identically.
+  bool altitudeValid = false;    // <alt> (MSL metres; may be negative)
+  double altitudeM = 0.0;
+  bool speedValid = false;       // <speed> (documented KNOTS -> km/h)
+  double speedKmh = 0.0;
+  bool courseValid = false;      // <course> (degrees)
+  double courseDeg = 0.0;
 };
 
 // `keepFix` (default false) asks the parser to also copy THIS answer's validated

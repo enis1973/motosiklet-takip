@@ -259,6 +259,15 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
   }
 
   // --- 2) The project's verified GNSS readiness flow -----------------------
+  if (plan.readinessVerified) {
+    // The caller already VERIFIED the engine ready earlier in this boot, so the
+    // bounded readiness sequence below is SKIPPED: re-running it for every sample
+    // would only add AT round-trips and READY waits. On a cold boot, a terminal
+    // ERROR, a power loss or a restart the caller CLEARS this flag and the full
+    // flow runs again with the same bounds. Recovery/desync are unchanged.
+    out.engineReady = true;
+    out.readinessText = "ready (cached: verified earlier in this boot)";
+  } else {
   reportStage(onStage, ctx, "GNSS readiness (verified flow)");
   parsers::GnssReadyPlan rp;
   rp.readyWaitMs = plan.readyWaitMs;
@@ -447,6 +456,7 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
         "prepared again on the next attempt";
     return;
   }
+  }
 
   // --- 3) Bounded poll of AT+CGPSINFO for a VALID UTC date/time ------------
   reportStage(onStage, ctx, "poll AT+CGPSINFO for UTC time");
@@ -533,6 +543,9 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
       // rejects AT+CGPSINFO every time. Stop early instead of hammering the same
       // command for the whole budget. A terminal ERROR alone is NEVER a desync.
       if (at.lastStatus() == at::Status::ModemError) {
+        // A terminal ERROR means the cached readiness can no longer be trusted:
+        // the caller must re-run the full readiness flow on the next attempt.
+        out.readinessInvalid = true;
         ++errStreak;
         if (errStreak > out.maxErrorStreak) {
           out.maxErrorStreak = errStreak;
@@ -749,18 +762,34 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
               out.epochUtc = sampleEpoch;
               out.lastPollOutcome = "fix";
               if (plan.captureFix) {
-                // OPT-IN: copy the MATCHED position (and the optional
-                // measurements of the same cycle) out ONLY when the caller
-                // explicitly asked for it. Never logged here.
+                // OPT-IN: copy the MATCHED position AND its own optional metric
+                // fields out ONLY when the caller explicitly asked for it. Every
+                // field comes from THIS ONE answer (the +CGNSSINFO measurement the
+                // position itself came from): the speed/course/altitude of a
+                // DIFFERENT command are NEVER substituted, because that would pair
+                // two different measurements. A field the answer did not carry
+                // stays INVALID, so the caller can fall back to a
+                // coordinate-derived speed instead of a foreign one. Never logged.
                 out.fix.valid = true;
                 out.fix.latitude = useLat;
                 out.fix.longitude = useLon;
-                out.fix.speedValid = fix.speedValid;
-                out.fix.speedKmh = fix.speedKmh;
-                out.fix.courseValid = fix.courseValid;
-                out.fix.courseDeg = fix.courseDeg;
-                out.fix.altitudeValid = fix.altitudeValid;
-                out.fix.altitudeM = fix.altitude;
+                if (timeFromCgnss) {
+                  out.fix.speedValid = qi.speedValid;
+                  out.fix.speedKmh = qi.speedKmh;
+                  out.fix.courseValid = qi.courseValid;
+                  out.fix.courseDeg = qi.courseDeg;
+                  out.fix.altitudeValid = qi.altitudeValid;
+                  out.fix.altitudeM = qi.altitudeM;
+                } else {
+                  // LEGACY path only (quality gate disabled: no matched answer
+                  // exists, so the +CGPSINFO measurement IS the measurement).
+                  out.fix.speedValid = fix.speedValid;
+                  out.fix.speedKmh = fix.speedKmh;
+                  out.fix.courseValid = fix.courseValid;
+                  out.fix.courseDeg = fix.courseDeg;
+                  out.fix.altitudeValid = fix.altitudeValid;
+                  out.fix.altitudeM = fix.altitude;
+                }
               }
               // Coordinate-free progress: how many DISTINCT quality samples the
               // caller has, and what quality they carried.

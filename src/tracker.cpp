@@ -110,6 +110,8 @@ const char* stepText(Step s) {
       return "NOT_DUE";
     case Step::FixUnavailable:
       return "FIX_UNAVAILABLE";
+    case Step::FixSearch:
+      return "FIX_SEARCH";
     case Step::BackoffWait:
       return "BACKOFF";
     case Step::NotReady:
@@ -186,11 +188,39 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
 
   bool sampledFix = false;
 
-  // --- 3) Acquire a fresh fix + UTC (bounded; GNSS left ON on failure) ------
+  // --- 3) Acquire a fresh fix + UTC (bounded SLICES; GNSS left ON) ----------
+  // SCHEDULER-LEVEL SLICING (fix for the proven starvation defect): the bounded
+  // acquisition attempt (cfg.gnssMaxWaitMs, the documented <= 10 min cap) is
+  // executed as a series of SHORT slices. Each step() spends at most
+  // cfg.gnssSliceMs inside the GNSS search and then RETURNS, so the send gate is
+  // re-evaluated between two slices and a due queue record can never be blocked
+  // for the whole attempt window. The attempt accounting lives in Status, so the
+  // TOTAL search stays bounded by the documented cap (the next cycle starts a
+  // FRESH attempt once it is spent) and the GNSS engine is still left ON.
   if (needSample) {
-    reportStage(onStage, ctx, "acquire GNSS fix + UTC");
+    if (!st.gnssAttemptActive ||
+        trackpolicy::elapsedMs(nowMs, st.gnssAttemptStartMs) >=
+            cfg.gnssMaxWaitMs) {
+      st.gnssAttemptActive = true;
+      st.gnssAttemptStartMs = nowMs;
+      ++st.gnssAttempts;
+    }
+    const uint32_t attemptUsedMs =
+        trackpolicy::elapsedMs(nowMs, st.gnssAttemptStartMs);
+    const uint32_t attemptLeftMs = cfg.gnssMaxWaitMs - attemptUsedMs;
+    uint32_t sliceMs = cfg.gnssSliceMs;
+    if (sliceMs > attemptLeftMs) {
+      sliceMs = attemptLeftMs;
+    }
+    // This slice ends the attempt when it consumes the remaining budget.
+    const bool sliceEndsAttempt = (sliceMs >= attemptLeftMs);
+    st.gnssSlices++;
+
+    reportStage(onStage, ctx, "acquire GNSS fix + UTC (bounded slice)");
     gnsstime::Plan gp;
-    gp.maxWaitMs = cfg.gnssMaxWaitMs;
+    gp.maxWaitMs = sliceMs;  // <= ONE short slice, never the whole attempt
+    // ONE status line per slice: the wait stays visible without flooding the log.
+    gp.statusIntervalMs = sliceMs > 0 ? sliceMs : 1;
     gp.pollIntervalMs = cfg.gnssPollIntervalMs;
     gp.readyWaitMs = cfg.gnssReadyWaitMs;
     gp.probeTimeoutMs = cfg.gnssProbeTimeoutMs;
@@ -371,24 +401,47 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     }
     if (!gr.timeFound || !gr.fix.valid) {
       if (!gr.engineReady || gr.errorStorm) {
+        st.lastErrorClass = "GNSS";
         st.lastReason = gr.reason.empty()
                             ? std::string("the GNSS engine is not ready")
                             : gr.reason;
         ++st.readyFailures;
         return Step::NotReady;  // bounded re-prepare + backoff
       }
+      st.lastErrorClass = "GNSS";
       st.lastReason =
           "no valid GNSS fix/UTC yet; the GNSS engine stays ON and the bounded "
           "search is retried";
       ++st.skipCount;
-      return Step::FixUnavailable;  // NOT a permanent stop
-    }
+      // A due QUEUED record is NOT blocked by a fix-less search: the record
+      // carries its OWN measurement time (never a fabricated "fresh" fix).
+      //
+      // The prerequisites are enforced (and REPORTED) by the SEND section itself:
+      // a trusted UTC reference is required before the TLS context is provisioned
+      // or verified, and only an HTTP 200 releases a record. `contextVerified` is
+      // deliberately NOT required HERE: the bounded desync recovery invalidates
+      // that verdict on purpose, and a fresh fix must not be needed to re-verify
+      // TLS with the trusted reference that is still held. When there is nothing
+      // to send, the cycle still ends here.
+      const bool sendableBacklog = (sendDue && st.queue.count > 0);
+      if (!sendableBacklog) {
+        if (sliceEndsAttempt) {
+          // The bounded attempt is spent: end it (the NEXT cycle starts a fresh
+          // one) and let run() wait the documented retry interval.
+          st.gnssAttemptActive = false;
+          return Step::FixUnavailable;  // NOT a permanent stop
+        }
+        return Step::FixSearch;  // the attempt continues: next slice shortly
+      }
+      // Fall through to the SEND section with NO fresh fix.
+    } else {
 
     // The running UTC reference is refreshed from EVERY valid fix.
     st.haveReference = true;
     st.refEpoch = gr.epochUtc;
     st.refMs = now();
     st.lastFixEpoch = gr.epochUtc;
+    st.lastGnssEpoch = gr.epochUtc;  // diagnostic: the last SUCCESSFUL GNSS UTC
 
     // --- 3b) No anchor yet -> do NOT spend this cycle on SEND preparation ----
     if (!st.anchor.hasAnchor) {
@@ -712,10 +765,89 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
 
     sampledFix = true;
     ++st.samplesAccepted;
+    }  // end: a VALID fix was acquired this cycle
   }
 
   // --- 4) SEND: drain ONE queued record when the send gate is open ----------
   if (sendDue && st.queue.count > 0) {
+    // --- 4a) Queue hygiene: refuse records that are no longer meaningful -----
+    // A queued record is HISTORY and keeps its OWN GNSS time (never re-stamped as
+    // a fresh measurement), but "history" must not become "unlimited": a record
+    // older than cfg.maxQueuedAgeSec (measured against the CURRENT trusted UTC) is
+    // refused and counted, so an outage can never stream arbitrarily stale points.
+    if (cfg.maxQueuedAgeSec > 0 && st.haveReference) {
+      const uint32_t nowUtc =
+          trackpolicy::projectEpoch(st.refEpoch, st.refMs, now());
+      if (nowUtc != 0) {
+        const uint32_t refused = trackpolicy::queueDropAged(
+            st.queue, nowUtc, cfg.maxQueuedAgeSec);
+        st.queueAged += refused;
+        if (refused > 0) {
+          st.queueDepth = st.queue.count;
+          char aged[176];
+          std::snprintf(aged, sizeof(aged),
+                        "queue hygiene: %lu stale record(s) REFUSED (older than "
+                        "%lu s); the oldest kept point is never sent as if it "
+                        "were current",
+                        static_cast<unsigned long>(refused),
+                        static_cast<unsigned long>(cfg.maxQueuedAgeSec));
+          reportStage(onStage, ctx, aged);
+        }
+        if (st.queue.count == 0) {
+          st.lastReason = "every queued record was stale; nothing to send";
+          ++st.skipCount;
+          return Step::NotDue;
+        }
+      }
+    }
+
+    // --- 4b) Bounded NETWORK recovery (SIM/registration/attach/PDP) ----------
+    // The data link is verified BEFORE the TLS context is (re)provisioned, and a
+    // failure is reported and RETRIED with a bounded backoff -- the modem is
+    // NEVER reset and the APN is NEVER rewritten here.
+    if (cfg.netRecoveryEnabled && !st.netReady) {
+      reportStage(onStage, ctx, "verify the packet data link");
+      netrecovery::Plan np = cfg.netPlan;
+      np.commandTimeoutMs = cfg.commandTimeoutMs;
+      np.retries = cfg.retries;
+      const netrecovery::Result nr =
+          netrecovery::run(at, now, delay, np, onStage, ctx);
+      ++st.netRounds;
+      st.lastNetOutcome = netrecovery::outcomeText(nr.outcome);
+      st.lastNetStage = netrecovery::stageText(nr.failedStage);
+      st.lastNetReason = nr.reason;
+      if (at.desynchronized() || nr.desynced) {
+        st.desynced = true;
+        st.lastErrorClass = "AT_DESYNC";
+        st.lastReason = "AT channel desynchronised during the network recovery";
+        return Step::Desynced;
+      }
+      if (nr.ready) {
+        st.netReady = true;
+        char nl[176];
+        std::snprintf(nl, sizeof(nl),
+                      "data link ready (attached + PDP active): cid %d, "
+                      "attach tries %u, activate tries %u, APN writes %u, "
+                      "round %lu ms",
+                      nr.cid, static_cast<unsigned>(nr.attachTries),
+                      static_cast<unsigned>(nr.activateTries),
+                      static_cast<unsigned>(nr.apnWrites),
+                      static_cast<unsigned long>(nr.elapsedMs));
+        reportStage(onStage, ctx, nl);
+      } else {
+        st.lastErrorClass = "NETWORK";
+        st.lastReason =
+            std::string("network NOT ready (") +
+            netrecovery::outcomeText(nr.outcome) + " at " +
+            netrecovery::stageText(nr.failedStage) + "): " + nr.reason;
+        // The blocker is stated on the log as well: a silent retry would hide
+        // WHICH layer (SIM / registration / attach / PDP) is missing.
+        reportStage(onStage, ctx, st.lastReason.c_str());
+        ++st.readyFailures;
+        return Step::NotReady;  // bounded backoff; NO modem reset
+      }
+    }
+
     // Provision the TLS context ONCE from the trusted UTC (requires a reference).
     if (!st.contextVerified) {
       if (!st.haveReference) {
@@ -853,6 +985,11 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
 
     st.lastHttpStatus = pr.parsed ? pr.status : -1;
     if (pr.parsed && pr.status == kAcceptedHttpStatus) {
+      st.lastErrorClass.clear();
+      st.lastHttpEpoch = st.haveReference
+                             ? trackpolicy::projectEpoch(st.refEpoch, st.refMs,
+                                                         now())
+                             : 0u;
       // ACCEPTED: only NOW is the record removed from the queue. ONLY an HTTP
       // 200 releases it -- a 4xx/5xx answer (an error page, a proxy failure, a
       // wrong path) must NOT delete a recorded point. This 200 is TRANSPORT
@@ -899,6 +1036,16 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     // NOT ACCEPTED (including ANY non-200 status): the record STAYS at the head
     // and is retried with a bounded backoff. A status code alone never proves the
     // point reached the map/database, so it can never justify deleting it.
+    if (!pr.parsed || pr.status == 0) {
+      // TRANSPORT/CONNECTION class failure: either no status at all, or the
+      // documented "failed before any HTTP response" status 0. The data link must
+      // be RE-VERIFIED before the next attempt, so the cached "ready" verdict is
+      // DROPPED -- it is never assumed to hold after a link-level failure.
+      st.netReady = false;
+      st.lastErrorClass = "NETWORK";
+    } else {
+      st.lastErrorClass = "HTTP";
+    }
     if (st.consecutiveFailures < 255) {
       ++st.consecutiveFailures;
     }
@@ -970,6 +1117,11 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       case Step::FixUnavailable:
         waitMs = cfg.fixRetryIntervalMs;
         break;
+      case Step::FixSearch:
+        // The bounded GNSS attempt continues: pause briefly so the scheduler can
+        // service a due queue send between two slices.
+        waitMs = cfg.gnssSlicePauseMs;
+        break;
       case Step::NotReady:
         waitMs =
             trackpolicy::backoffMs(cfg.backoffBaseMs, cfg.backoffCapMs,
@@ -980,7 +1132,56 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
             trackpolicy::backoffMs(cfg.backoffBaseMs, cfg.backoffCapMs,
                                    st.consecutiveFailures);
         break;
-      case Step::Desynced:
+      case Step::Desynced: {
+        // UNATTENDED TRACKING: a latched channel must not become a SILENT death.
+        // Only BOUNDED, SAFE recovery is attempted: the stale input is DRAINED and
+        // the link is re-proven with the fixed "AT" handshake (AtClient::tryResync)
+        // -- no command is ever sent blindly on a latched channel, and NO GPIO or
+        // modem power-cycle is available or performed. If every bounded round
+        // fails, the tracker STOPS and reports the blocker explicitly.
+        if (st.desyncRecoveryExhausted) {
+          return;
+        }
+        if (st.desyncRecoveries >= cfg.desyncRecoveryRounds) {
+          st.desyncRecoveryExhausted = true;
+          st.lastErrorClass = "AT_DESYNC";
+          st.lastReason =
+              "AT channel could not be re-verified by the bounded desync recovery "
+              "(drain + verified handshake); tracking STOPPED -- this is an "
+              "explicit blocker, not a silent stop";
+          reportStage(onStage, ctx, st.lastReason.c_str());
+          return;  // no reboot loop, no blind retries
+        }
+        ++st.desyncRecoveries;
+        reportStage(onStage, ctx,
+                    "desync: bounded drain + verified AT handshake (tryResync)");
+        if (at.tryResync(cfg.gnssResyncTimeoutMs, cfg.gnssResyncTries)) {
+          st.desynced = false;
+          // RE-VERIFY everything that was proven earlier: after a channel fault a
+          // cached readiness/TLS/link verdict is NOT trusted again.
+          st.handshakeOk = false;
+          st.gnssReadyCached = false;
+          st.contextVerified = false;
+          st.netReady = false;
+          st.rootChecked = false;  // the ONE startup web-root check is redone
+          st.gnssAttemptActive = false;
+          st.lastReason =
+              "AT channel re-verified after a desync; the readiness/TLS/data-link "
+              "caches are invalidated and will be re-checked";
+          reportStage(onStage, ctx, st.lastReason.c_str());
+        } else {
+          st.lastReason =
+              "desync: the bounded drain/handshake could not re-verify the AT "
+              "channel";
+          reportStage(onStage, ctx, st.lastReason.c_str());
+        }
+        waitMs = trackpolicy::backoffMs(cfg.desyncRecoveryBackoffMs,
+                                        cfg.backoffCapMs,
+                                        static_cast<uint8_t>(
+                                            st.desyncRecoveries - 1));
+        delay(waitMs > 0 ? waitMs : 1);
+        continue;  // next round: a re-verified link resumes, otherwise it stops
+      }
       default:
         return;  // stop cleanly and report; NO automatic reboot loop
     }

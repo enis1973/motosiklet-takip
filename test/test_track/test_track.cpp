@@ -26,6 +26,8 @@
 #include "at_client.h"
 #include "at_stream.h"
 #include "isrg_root_x1_pem.h"
+#include "net_recovery.h"
+#include "run_state.h"
 #include "track_policy.h"
 #include "tracker.h"
 #include "tls_context.h"
@@ -195,6 +197,23 @@ tracker::Config testCfg() {
   cfg.gnssReadyWaitMs = 50;
   cfg.gnssProbeTimeoutMs = 100;
   cfg.gnssAllowRecovery = false;
+  // SCHEDULER-LEVEL GNSS SLICING: the slice is clipped to gnssMaxWaitMs, so these
+  // defaults preserve the ORIGINAL one-attempt-per-step behaviour of the existing
+  // tests; the slicing tests below set explicit values.
+  cfg.gnssSliceMs = 4000;      // == gnssMaxWaitMs: ONE slice per attempt
+  cfg.gnssSlicePauseMs = 100;
+  // The bounded NETWORK round is exercised by its own tests (and by the tracker
+  // tests that opt in): the pre-existing fixtures script only the commands the
+  // SEND path used before, so it stays OFF here and each test enables it
+  // explicitly. The device enables it in main.cpp.
+  cfg.netRecoveryEnabled = false;
+  cfg.netPlan.commandTimeoutMs = 100;
+  cfg.netPlan.retries = 0;
+  cfg.netPlan.pauseMs = 10;
+  cfg.netPlan.maxRoundMs = 100000u;
+  cfg.desyncRecoveryRounds = 2;
+  cfg.desyncRecoveryBackoffMs = 100u;
+  cfg.maxQueuedAgeSec = 0;  // queue hygiene is covered by its own test
   cfg.fixRetryIntervalMs = 100;
   cfg.backoffBaseMs = 100;
   cfg.backoffCapMs = 1000;
@@ -3027,6 +3046,581 @@ static void test_route_resolution_baseline_is_measured_and_reported() {
   TEST_ASSERT_TRUE(st2.maxRecordGapMs <= 12000u);
 }
 
+// ===========================================================================
+// UNATTENDED-TRACKING FIXES (proven defects from the 2026-10-13 outage):
+//   * GNSS acquisition is SLICED so a fix-less search cannot starve a due send;
+//   * queued records keep their OWN GNSS time and are refused when STALE;
+//   * the data link (SIM/registration/attach/PDP) is recovered in bounded rounds
+//     without a modem reset and without ever writing an APN;
+//   * a desync is recovered with a bounded drain + VERIFIED handshake only, and
+//     the readiness/TLS caches are re-verified instead of trusted;
+//   * the persistent run record round-trips and is write-rate limited.
+// ===========================================================================
+
+// The data-link preconditions the bounded network round MEASURES. The APN value
+// is a SYNTHETIC test string (no real APN is embedded in this project).
+void addDataLinkReadyRules(ScriptedStream& s) {
+  s.addRule("AT+CPIN?", "+CPIN: READY\r\nOK\r\n");
+  s.addRule("AT+CREG?", "+CREG: 0,1\r\nOK\r\n");
+  s.addRule("AT+CEREG?", "+CEREG: 0,1\r\nOK\r\n");
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGDCONT?",
+            "+CGDCONT: 1,\"IP\",\"test.apn\",\"0.0.0.0\",0,0,0,0\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+}
+
+// A GNSS engine that is READY but reports NO FIX, plus the whole send path.
+void addNoFixSendRules(ScriptedStream& s, const char* actionLine) {
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n");
+  s.addRule("AT+CGNSSINFO", "OK\r\n");
+  addOnePositionSendRules(s, actionLine);
+}
+
+// Anchor + trusted reference + verified TLS/root (the state a running tracker is
+// in) with ONE queued record carrying its OWN measurement time.
+void seedOneQueuedRecord(tracker::Status& st, uint32_t epoch = kFixEpoch) {
+  seedLoadStatus(st);
+  trackpolicy::TrackPoint p;
+  p.lat = 41.0;
+  p.lon = 29.0;
+  p.epoch = epoch;
+  p.filteredAnchor = true;
+  (void)trackpolicy::queuePush(st.queue, p);
+}
+
+// MEASURED DEFECT: with the whole acquisition inside ONE step(), a fix-less
+// search (<= 600 s) also blocked every DUE queued record. The record must now be
+// sent -- with its OWN GNSS time -- between two bounded slices.
+static void test_due_record_is_sent_while_the_gnss_has_no_fix() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 2000u;        // a sample IS due this cycle
+  cfg.movingSampleIntervalMs = 2000u;
+  cfg.gnssMaxWaitMs = 600000u;   // the bounded attempt cap stays OPEN
+  cfg.gnssSliceMs = 1000u;       // but only ONE short slice may run
+  cfg.gnssSlicePauseMs = 5000u;
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+
+  g_now = 100000u;
+  ScriptedStream s;
+  addNoFixSendRules(s, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  const uint32_t before = g_now;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);   // the record really was sent
+  TEST_ASSERT_EQUAL_UINT32(1u, st.queueSent);
+  TEST_ASSERT_TRUE(st.gnssNoFix >= 1u);           // the GNSS search DID run
+  TEST_ASSERT_TRUE(st.gnssAttemptActive);         // and is still open
+  TEST_ASSERT_EQUAL_UINT32(1u, st.gnssAttempts);  // no fresh attempt was needed
+  // It was sent with its OWN measurement time, never re-stamped as a fresh fix.
+  TEST_ASSERT_TRUE(s.tx().find("timestamp=1704067200") != std::string::npos);
+  // And it was NOT delayed by the whole 600 s attempt.
+  TEST_ASSERT_TRUE((g_now - before) < 10000u);
+}
+
+// The bounded attempt must still end HONESTLY: after the budget is spent the
+// cycle reports FIX_UNAVAILABLE and the next cycle starts a FRESH attempt, while
+// the slices in between stay short (never one 600 s block).
+static void test_fixless_slices_are_bounded_and_close_the_attempt() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 1u;
+  cfg.movingSampleIntervalMs = 1u;
+  cfg.gnssMaxWaitMs = 600u;         // the attempt cap: a few short slices
+  cfg.gnssSliceMs = 200u;
+  cfg.gnssSlicePauseMs = 50u;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  bool sawSearch = false;
+  bool sawUnavailable = false;
+  for (int i = 0; i < 6 && !sawUnavailable; ++i) {
+    ScriptedStream s;
+    s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+    s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n");
+    s.addRule("AT+CGNSSINFO", "OK\r\n");
+    s.addRule("ATE0", "OK\r\n");
+    s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+    const uint32_t before = g_now;
+    const tracker::Step r = runStep(s, cfg, st);
+    // No cycle may ever consume the whole 600 s budget in one slice.
+    TEST_ASSERT_TRUE((g_now - before) < 5000u);
+    if (r == tracker::Step::FixSearch) {
+      sawSearch = true;
+      TEST_ASSERT_TRUE(st.gnssAttemptActive);  // the attempt is still open
+    }
+    if (r == tracker::Step::FixUnavailable) {
+      sawUnavailable = true;
+      TEST_ASSERT_FALSE(st.gnssAttemptActive);  // and it was closed honestly
+      TEST_ASSERT_FALSE(st.desynced);
+    }
+  }
+  TEST_ASSERT_TRUE(sawSearch);
+  TEST_ASSERT_TRUE(sawUnavailable);
+  // A handful of SHORT slices (never one long block), and exactly ONE bounded
+  // attempt: the attempt is closed when its cap is spent.
+  TEST_ASSERT_TRUE(st.gnssSlices >= 3u && st.gnssSlices <= 6u);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.gnssAttempts);
+}
+
+// Queue hygiene: a record that is no longer MEANINGFUL is refused (counted, with
+// its measurement time) instead of being sent as if it were current.
+static void test_stale_queued_record_is_refused_instead_of_sent() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;  // focus: no sampling in this step
+  cfg.movingSampleIntervalMs = 3600000u;
+  cfg.maxQueuedAgeSec = 60u;        // only the last minute is still meaningful
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  trackpolicy::TrackPoint oldPoint;
+  oldPoint.lat = 40.0;
+  oldPoint.lon = 29.0;
+  oldPoint.epoch = kFixEpoch - 1000u;   // ~17 minutes old -> STALE
+  oldPoint.filteredAnchor = true;
+  trackpolicy::TrackPoint freshPoint;
+  freshPoint.lat = 41.0;
+  freshPoint.lon = 29.0;
+  freshPoint.epoch = kFixEpoch - 10u;   // 10 s old -> still meaningful
+  freshPoint.filteredAnchor = true;
+  (void)trackpolicy::queuePush(st.queue, oldPoint);
+  (void)trackpolicy::queuePush(st.queue, freshPoint);
+
+  g_now = 0;  // the projected UTC is exactly the reference epoch
+  ScriptedStream s;
+  addOnePositionSendRules(s, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.queueAged);     // the stale point was refused
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(oldPoint.epoch, st.queue.firstAgedEpoch);
+  // The refused measurement time NEVER reached the server...
+  TEST_ASSERT_TRUE(s.tx().find("timestamp=1704066200") == std::string::npos);
+  // ...while the still-meaningful one did.
+  TEST_ASSERT_TRUE(s.tx().find("timestamp=1704067190") != std::string::npos);
+}
+
+// The network round separates SIM / registration / attach / PDP and RECOVERS the
+// link with standard 3GPP commands: re-attach (AT+CGATT=1) and activation of the
+// EXISTING context (AT+CGACT=1,<cid>). It never resets the modem and never writes
+// an APN.
+static void test_net_recovery_distinguishes_and_recovers_the_data_link() {
+  ScriptedStream s;
+  s.addRule("AT+CPIN?", "+CPIN: READY\r\nOK\r\n");
+  s.addRule("AT+CREG?", "+CREG: 0,2\r\nOK\r\n");     // searching on the CS network
+  s.addRule("AT+CEREG?", "+CEREG: 0,1\r\nOK\r\n");   // registered on EPS
+  s.addRule("AT+CGATT?", "+CGATT: 0\r\nOK\r\n", 0, std::string(), false,
+            /*once=*/true);
+  s.addRule("AT+CGATT=1", "OK\r\n");
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");     // the confirming query
+  s.addRule("AT+CGDCONT?",
+            "+CGDCONT: 1,\"IP\",\"test.apn\",\"0.0.0.0\",0,0,0,0\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,0\r\nOK\r\n", 0, std::string(), false,
+            /*once=*/true);
+  s.addRule("AT+CGACT=1,1", "OK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");   // the confirming query
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  netrecovery::Plan p;
+  p.commandTimeoutMs = 100;
+  p.retries = 0;
+  p.pauseMs = 10;
+  p.maxRoundMs = 100000u;
+  g_now = 0;
+  const netrecovery::Result r = netrecovery::run(client, mockNow, mockDelay, p);
+
+  TEST_ASSERT_TRUE(r.ready);
+  TEST_ASSERT_EQUAL_INT((int)netrecovery::Outcome::Ready, (int)r.outcome);
+  TEST_ASSERT_TRUE(r.simReady);
+  TEST_ASSERT_TRUE(r.registered);
+  TEST_ASSERT_TRUE(r.attached);
+  TEST_ASSERT_TRUE(r.pdpActive);
+  TEST_ASSERT_EQUAL_INT(1, r.cid);              // the EXISTING context was used
+  TEST_ASSERT_EQUAL_UINT8(1, r.attachTries);
+  TEST_ASSERT_EQUAL_UINT8(1, r.activateTries);
+  TEST_ASSERT_EQUAL_UINT8(0, r.apnWrites);      // the APN was NEVER written
+  TEST_ASSERT_FALSE(r.desynced);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGDCONT=1") == std::string::npos);
+  // No modem reset / power command was ever transmitted by the recovery.
+  TEST_ASSERT_TRUE(s.tx().find("+CGNSSPWR") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("+CFUN") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("+CRESET") == std::string::npos);
+}
+
+// With NO context defined the round reports the blocker and writes NOTHING: an
+// APN value must never be invented by the firmware.
+static void test_net_recovery_reports_a_missing_context_without_writing_an_apn() {
+  ScriptedStream s;
+  s.addRule("AT+CPIN?", "+CPIN: READY\r\nOK\r\n");
+  s.addRule("AT+CREG?", "+CREG: 0,1\r\nOK\r\n");
+  s.addRule("AT+CEREG?", "+CEREG: 0,1\r\nOK\r\n");
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGDCONT?", "OK\r\n");   // no context at all
+  s.addRule("AT+CGACT?", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  netrecovery::Plan p;
+  p.commandTimeoutMs = 100;
+  p.retries = 0;
+  p.pauseMs = 10;
+  p.maxRoundMs = 100000u;
+  g_now = 0;
+  const netrecovery::Result r = netrecovery::run(client, mockNow, mockDelay, p);
+
+  TEST_ASSERT_FALSE(r.ready);
+  TEST_ASSERT_EQUAL_INT((int)netrecovery::Outcome::NoPdpDefined, (int)r.outcome);
+  TEST_ASSERT_EQUAL_INT((int)netrecovery::Stage::Pdp, (int)r.failedStage);
+  TEST_ASSERT_EQUAL_UINT8(0, r.apnWrites);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGDCONT=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGACT=") == std::string::npos);
+  TEST_ASSERT_TRUE(r.reason.find("no PDP context") != std::string::npos);
+}
+
+// SIM and REGISTRATION are reported SEPARATELY and stop the round at that layer.
+static void test_net_recovery_separates_sim_and_registration() {
+  {
+    // The SIM is present but NOT ready: the round stops at the SIM layer.
+    ScriptedStream s;
+    s.addRule("AT+CPIN?", "+CPIN: SIM PIN\r\nOK\r\n");
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    netrecovery::Plan p;
+    p.commandTimeoutMs = 100;
+    p.retries = 0;
+    g_now = 0;
+    const netrecovery::Result r = netrecovery::run(client, mockNow, mockDelay, p);
+    TEST_ASSERT_FALSE(r.ready);
+    TEST_ASSERT_EQUAL_INT((int)netrecovery::Outcome::SimNotReady, (int)r.outcome);
+    TEST_ASSERT_EQUAL_INT((int)netrecovery::Stage::Sim, (int)r.failedStage);
+    TEST_ASSERT_FALSE(r.simReady);
+    // Nothing beyond the SIM was queried: a later layer is not blamed.
+    TEST_ASSERT_TRUE(s.tx().find("AT+CREG?") == std::string::npos);
+    TEST_ASSERT_TRUE(s.tx().find("AT+CGATT") == std::string::npos);
+  }
+  {
+    // Clear evidence of "not registered": reported as such, attach untouched.
+    ScriptedStream s;
+    s.addRule("AT+CPIN?", "+CPIN: READY\r\nOK\r\n");
+    s.addRule("AT+CREG?", "+CREG: 0,0\r\nOK\r\n");
+    s.addRule("AT+CEREG?", "+CEREG: 0,0\r\nOK\r\n");
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    netrecovery::Plan p;
+    p.commandTimeoutMs = 100;
+    p.retries = 0;
+    g_now = 0;
+    const netrecovery::Result r = netrecovery::run(client, mockNow, mockDelay, p);
+    TEST_ASSERT_FALSE(r.ready);
+    TEST_ASSERT_EQUAL_INT((int)netrecovery::Outcome::NotRegistered,
+                          (int)r.outcome);
+    TEST_ASSERT_EQUAL_INT((int)netrecovery::Stage::Registration,
+                          (int)r.failedStage);
+    TEST_ASSERT_TRUE(r.registrationKnown);
+    TEST_ASSERT_FALSE(r.registered);
+    TEST_ASSERT_TRUE(s.tx().find("AT+CGATT") == std::string::npos);
+  }
+}
+
+// A desync must NOT be a silent death: the channel is drained and re-proven with
+// the fixed "AT" handshake, and the readiness/TLS caches are INVALIDATED so they
+// are re-verified (the proof: the FULL readiness flow is queried again). No GPIO
+// or power-cycle exists or is attempted.
+static void test_desync_recovery_reverifies_caches_and_never_powers_off() {
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 1;
+  cfg.desyncRecoveryBackoffMs = 100u;
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.handshakeOk = true;
+  st.contextVerified = true;
+  st.gnssReadyCached = true;   // proven earlier in this "boot"
+
+  ScriptedStream s;
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  client.begin();
+  std::string resp;
+  (void)client.send("AT+CGPSINFO", resp, 50, 0);   // no answer -> latch
+  TEST_ASSERT_TRUE(client.desynchronized());
+  g_now += 1000u;
+
+  tracker::run(client, mockNow, mockDelay, cfg, st);
+
+  TEST_ASSERT_EQUAL_UINT8(1u, st.desyncRecoveries);
+  TEST_ASSERT_TRUE(st.desyncRecoveryExhausted);   // the blocker is REPORTED
+  TEST_ASSERT_FALSE(st.contextVerified);          // the TLS cache was invalidated
+  TEST_ASSERT_FALSE(st.netReady);
+  // Proof that the READINESS cache was invalidated, not trusted: the full
+  // readiness flow is queried again after the recovery.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGNSSPWR?") != std::string::npos);
+  // No power-cycle / reset command was ever transmitted.
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGNSSPWR=0") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CFUN=") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CRESET") == std::string::npos);
+}
+
+// If the link cannot be re-verified, EVERY bounded round is spent and then the
+// tracker stops with the blocker stated -- never a blind retry, never a reset.
+static void test_desync_recovery_is_bounded_and_reports_the_blocker() {
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 2;
+  cfg.desyncRecoveryBackoffMs = 100u;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  ScriptedStream s;  // NOTHING is answered: the channel never comes back
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  client.begin();
+  std::string resp;
+  (void)client.send("AT+CGPSINFO", resp, 50, 0);
+  TEST_ASSERT_TRUE(client.desynchronized());
+  g_now += 1000u;
+
+  tracker::run(client, mockNow, mockDelay, cfg, st);
+
+  TEST_ASSERT_EQUAL_UINT8(2u, st.desyncRecoveries);  // both bounded rounds
+  TEST_ASSERT_TRUE(st.desyncRecoveryExhausted);
+  TEST_ASSERT_TRUE(st.desynced);                    // the state is reported honestly
+  TEST_ASSERT_TRUE(st.lastErrorClass == "AT_DESYNC");
+  TEST_ASSERT_TRUE(st.lastReason.find("could not be re-verified") !=
+                   std::string::npos);
+  // Only the fixed "AT" probe was ever written to the latched channel.
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("+CGNSSPWR") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("+CFUN") == std::string::npos);
+}
+
+// A transport failure keeps the record AND drops the "link ready" verdict, so the
+// next attempt verifies the data link again and the queued point finally lands.
+static void test_http_failure_keeps_the_record_and_reverifies_the_link() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  cfg.netRecoveryEnabled = true;   // the link IS verified as part of a send
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+  TEST_ASSERT_TRUE(st.contextVerified);
+
+  // Cycle 1: the link verifies, the transport fails with NO HTTP status at all.
+  g_now = 0;
+  ScriptedStream s1;
+  addDataLinkReadyRules(s1);
+  addOnePositionSendRules(s1, "+HTTPACTION: 0,0,0\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);   // the record is KEPT
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.httpFailures);
+  TEST_ASSERT_FALSE(st.netReady);                // the verdict was DROPPED
+  TEST_ASSERT_TRUE(st.lastErrorClass == "NETWORK");
+  TEST_ASSERT_TRUE(s1.tx().find("AT+CPIN?") != std::string::npos);
+
+  // Cycle 2: the link is verified AGAIN and the queued point is accepted.
+  g_now += 61000u;
+  ScriptedStream s2;
+  addDataLinkReadyRules(s2);
+  addOnePositionSendRules(s2, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.successCount);
+  TEST_ASSERT_TRUE(s2.tx().find("AT+CPIN?") != std::string::npos);  // re-verified
+  TEST_ASSERT_TRUE(st.netReady);
+  TEST_ASSERT_TRUE(st.lastErrorClass.empty());
+  // The accepted send is stamped with the CURRENT projected UTC (61 s later).
+  TEST_ASSERT_TRUE(st.lastHttpEpoch > kFixEpoch);
+}
+
+// The persistent record: a single short line, tolerant decode, and a write rate
+// that only persists TRANSITIONS.
+static void test_run_state_record_round_trips_and_is_write_limited() {
+  runstate::Record r;
+  r.bootCount = 7;
+  r.lastResetReason = 4;
+  r.lastGnssEpoch = 1704067200u;
+  r.lastHttpEpoch = 1704067300u;
+  r.lastHttpStatus = 200;
+  r.lastError = runstate::ErrorClass::Network;
+  std::snprintf(r.firmware, sizeof(r.firmware), "Oct 14 2026 13:20:11");
+
+  const std::string enc = runstate::encode(r);
+  TEST_ASSERT_TRUE(enc.size() <= runstate::kMaxEncodedLen);
+  TEST_ASSERT_TRUE(enc.find('\n') == std::string::npos);
+  TEST_ASSERT_TRUE(enc.find("err=NETWORK") != std::string::npos);
+
+  runstate::Record back;
+  TEST_ASSERT_TRUE(runstate::decode(enc, back));
+  TEST_ASSERT_EQUAL_UINT32(7u, back.bootCount);
+  TEST_ASSERT_EQUAL_INT(4, back.lastResetReason);
+  TEST_ASSERT_EQUAL_UINT32(1704067200u, back.lastGnssEpoch);
+  TEST_ASSERT_EQUAL_UINT32(1704067300u, back.lastHttpEpoch);
+  TEST_ASSERT_EQUAL_INT(200, back.lastHttpStatus);
+  TEST_ASSERT_EQUAL_INT((int)runstate::ErrorClass::Network, (int)back.lastError);
+  TEST_ASSERT_TRUE(std::string(back.firmware) == "Oct 14 2026 13:20:11");
+
+  // A corrupt/truncated record must never crash and never invent values.
+  runstate::Record d;
+  d.bootCount = 3;
+  TEST_ASSERT_FALSE(runstate::decode("garbage;;err=;=5;", d));
+  TEST_ASSERT_EQUAL_UINT32(3u, d.bootCount);
+  TEST_ASSERT_EQUAL_INT((int)runstate::ErrorClass::None, (int)d.lastError);
+  // ';' and '=' inside a value are sanitised, so the line stays parseable.
+  TEST_ASSERT_TRUE(runstate::sanitizeField("a;b=c\n") == "a_b_c_");
+
+  // ONLY a transition is written, and never faster than the minimum gap.
+  TEST_ASSERT_FALSE(runstate::shouldWrite(1000u, 0u, false, 60000u));
+  TEST_ASSERT_TRUE(runstate::shouldWrite(1000u, 0u, true, 60000u));
+  TEST_ASSERT_FALSE(runstate::shouldWrite(2000u, 1000u, true, 60000u));
+  TEST_ASSERT_TRUE(runstate::shouldWrite(61000u, 1000u, true, 60000u));
+}
+
+// The AGE clock must advance with the MONOTONIC time even when NO new fix arrives
+// (the reference is only refreshed by a valid fix): otherwise the 6 h age limit
+// would freeze and stale positions would be streamed forever. The records keep
+// their OWN measurement time -- the projected clock is used ONLY for the age and
+// the TLS/trusted-UTC checks.
+static void test_queue_age_clock_advances_without_a_new_fix() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 2000u;
+  cfg.movingSampleIntervalMs = 2000u;
+  cfg.gnssMaxWaitMs = 400u;
+  cfg.gnssSliceMs = 400u;
+  cfg.maxQueuedAgeSec = 3600u;  // one hour
+  tracker::Status st;
+  seedOneQueuedRecord(st, kFixEpoch - 100u);  // 100 s old AT THE REFERENCE
+  TEST_ASSERT_TRUE(st.haveReference);
+  TEST_ASSERT_EQUAL_UINT32(kFixEpoch, st.refEpoch);
+
+  // TWO HOURS pass with NO fix: only the monotonic clock advanced.
+  g_now = 2u * 3600u * 1000u;
+  ScriptedStream s1;
+  addNoFixSendRules(s1, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  const tracker::Step r1 = runStep(s1, cfg, st);
+  // The projected age (2 h + 100 s) exceeded the 1 h limit -> the record is REFUSED.
+  // A FROZEN reference would have sent it instead.
+  TEST_ASSERT_EQUAL_UINT32(1u, st.queueAged);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+  TEST_ASSERT_TRUE(s1.tx().find("AT+HTTPACTION") == std::string::npos);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotDue, (int)r1);
+  // The fix-less cycle did NOT touch the reference itself.
+  TEST_ASSERT_EQUAL_UINT32(kFixEpoch, st.refEpoch);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.refMs);
+
+  // A record that is NEW ENOUGH at the projected "now" is sent -- with its OWN
+  // measurement time, never re-stamped by the projected clock.
+  trackpolicy::TrackPoint fresh;
+  fresh.lat = 41.0;
+  fresh.lon = 29.0;
+  fresh.epoch = kFixEpoch + 2u * 3600u - 50u;  // 50 s old at the projected now
+  fresh.filteredAnchor = true;
+  (void)trackpolicy::queuePush(st.queue, fresh);
+  ScriptedStream s2;
+  addNoFixSendRules(s2, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_TRUE(s2.tx().find("timestamp=1704074350") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT32(kFixEpoch, st.refEpoch);  // still not refreshed
+}
+
+// After the bounded desync recovery the cached verdicts are INVALIDATED on
+// purpose, but the TRUSTED UTC reference survives. TLS must therefore be
+// re-verified -- and a due queued record sent -- with that reference, WITHOUT
+// waiting for a new fix (the fix must not lock the queue again).
+static void test_tls_is_reverified_after_a_desync_without_a_new_fix() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 2000u;
+  cfg.movingSampleIntervalMs = 2000u;
+  cfg.gnssMaxWaitMs = 400u;
+  cfg.gnssSliceMs = 400u;
+  cfg.maxQueuedAgeSec = 0u;
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+  // EXACTLY the state the desync recovery leaves behind: the channel is re-proven
+  // (handshake ok) but every cached VERDICT was thrown away.
+  st.contextVerified = false;
+  st.rootChecked = false;
+  st.gnssReadyCached = false;
+  TEST_ASSERT_TRUE(st.haveReference);
+  TEST_ASSERT_EQUAL_UINT32(kFixEpoch, st.refEpoch);
+
+  g_now = 100000u;  // the reference is projected forward; NO fix is available
+  ScriptedStream s;
+  addNoFixSendRules(s, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  addTlsProvisionRules(s);
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);  // NOT locked by the fix
+  TEST_ASSERT_TRUE(st.contextVerified);                    // TLS was RE-verified
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG=\"sslversion\",2,3") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  // The record kept its OWN measurement time: the projected clock never rewrites it.
+  TEST_ASSERT_TRUE(s.tx().find("timestamp=1704067200") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT32(kFixEpoch, st.refEpoch);
+}
+
+// WITHOUT a trusted UTC reference the send path must NOT be relaxed: nothing is
+// transmitted for the position and the blocker is named explicitly.
+static void test_send_is_blocked_and_reported_without_a_trusted_utc() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 2000u;
+  cfg.movingSampleIntervalMs = 2000u;
+  cfg.gnssMaxWaitMs = 400u;
+  cfg.gnssSliceMs = 400u;
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+  // A cold boot with NO fix yet: there is no trusted UTC at all.
+  st.contextVerified = false;
+  st.haveReference = false;
+  st.refEpoch = 0;
+  st.refMs = 0;
+  st.lastFixEpoch = 0;
+
+  g_now = 5000u;
+  ScriptedStream s;
+  addNoFixSendRules(s, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotReady, (int)r);
+  TEST_ASSERT_FALSE(st.contextVerified);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);  // the record is KEPT
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+  // No position request was attempted at all without a trusted clock.
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPACTION") == std::string::npos);
+  TEST_ASSERT_TRUE(st.lastReason.find("trusted UTC") != std::string::npos);
+}
+
+// The route must NOT regress: with slicing enabled the MOVING cadence and every
+// turn point are still delivered (the same fixture the route tests use).
+static void test_slicing_keeps_the_moving_cadence_and_turn_points() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.gnssMaxWaitMs = 600000u;
+  cfg.gnssSliceMs = 1000u;  // slicing is ON for the whole route
+  cfg.gnssSlicePauseMs = 5000u;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  std::vector<uint32_t> sent;
+  std::vector<int> turnCycles;
+  g_now = 0;
+  driveTurnRoute(cfg, st, 180, 10, &sent, &turnCycles);
+
+  TEST_ASSERT_TRUE(st.movement.moving);
+  TEST_ASSERT_TRUE(st.turnRecords >= 10u);          // turns are still recorded
+  TEST_ASSERT_EQUAL_UINT32(0u, st.turnPointsEliminated);
+  TEST_ASSERT_TRUE(sent.size() >= 100u);            // the route still flows
+  TEST_ASSERT_TRUE(st.gnssSlices >= 150u);          // ONE bounded slice per cycle
+  TEST_ASSERT_TRUE(st.gnssAttempts >= 1u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queue.dropped);
+  // FIFO order is preserved.
+  for (size_t i = 1; i < sent.size(); ++i) {
+    TEST_ASSERT_TRUE(sent[i] > sent[i - 1u]);
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -3108,6 +3702,20 @@ int main(int, char**) {
   RUN_TEST(test_load_slow_http_reports_a_missed_route_target);
   RUN_TEST(test_late_http_answer_is_a_bounded_honest_stop);
   RUN_TEST(test_load_outage_then_recovery_drains_the_backlog_in_order);
+  RUN_TEST(test_due_record_is_sent_while_the_gnss_has_no_fix);
+  RUN_TEST(test_fixless_slices_are_bounded_and_close_the_attempt);
+  RUN_TEST(test_stale_queued_record_is_refused_instead_of_sent);
+  RUN_TEST(test_net_recovery_distinguishes_and_recovers_the_data_link);
+  RUN_TEST(test_net_recovery_reports_a_missing_context_without_writing_an_apn);
+  RUN_TEST(test_net_recovery_separates_sim_and_registration);
+  RUN_TEST(test_desync_recovery_reverifies_caches_and_never_powers_off);
+  RUN_TEST(test_desync_recovery_is_bounded_and_reports_the_blocker);
+  RUN_TEST(test_http_failure_keeps_the_record_and_reverifies_the_link);
+  RUN_TEST(test_run_state_record_round_trips_and_is_write_limited);
+  RUN_TEST(test_slicing_keeps_the_moving_cadence_and_turn_points);
+  RUN_TEST(test_queue_age_clock_advances_without_a_new_fix);
+  RUN_TEST(test_tls_is_reverified_after_a_desync_without_a_new_fix);
+  RUN_TEST(test_send_is_blocked_and_reported_without_a_trusted_utc);
 
   return UNITY_END();
 }

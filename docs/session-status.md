@@ -3,6 +3,154 @@
 Bu dosya, çalışmanın geçici durum kaydıdır. Amaç, mevcut teşhis iyileştirmelerinin
 son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işaretlenmesidir.
 
+## SAHA DURUMU (2026-10-14) — yükleme, kullanıcı gözlemi ve AÇIK maddeler
+
+> Kanıt türleri ayrı tutulur: **YÜKLENDİ** (cihaz), **KULLANICI GÖZLEMİ** (sunucu),
+> **ÖLÇÜM** (cihaz/seri), **DOĞRULANMADI**. Bu belgeye gerçek koordinat, KML veya
+> ham seri kaydı YAZILMAZ.
+
+- **YÜKLENDİ:** süreklilik paketi cihaza yüklendi (2026-10-14 13:49, `-track`,
+  `--upload-port COM3`); dört flash bölgesinin dördünde `Hash of data verified.`
+  (bootloader 15104 B, partition 3072 B, boot_app0 8192 B, uygulama 400608 B).
+  Yükleme sonrası 300 s izleme sonucu: aşağıdaki G bölümü.
+- **KULLANICI GÖZLEMİ (sunucu): 15:00'ten itibaren PİLDE yeni Traccar kayıtları
+  görüldü.** Yani cihaz batarya ile (USB/laptop olmadan) çalışırken de sunucuya
+  kayıt göndermiş görünüyor. Bu bir SUNUCU gözlemidir; kayıtların içeriği,
+  zaman aralıkları ve konum doğruluğu bu oturumda İNCELENMEDİ.
+- **ÖLÇÜM (sabit cihaz): yaklaşık 47 m'lik bir SIÇRAMA bulundu.** Bu sıçramanın
+  hareket kararına (anchor/hareket filtresi/relokasyon) nasıl yansıdığı ve o
+  pencerede bir **reset/reboot** olup olmadığı **henüz BİLİNMİYOR**: kalıcı kayıt
+  (NVS) ile sunucu tarafı aynı pencerede okunmadan söylenemez.
+- **DOĞRULANMADI:** (1) gerçek sürüş (hareket kadansı + dönüş noktaları),
+  (2) şebeke kurtarma yolu (SIM/kayıt/attached/PDP) ve (3) sensör donanım testi
+  (ADXL345/HW-614). Bu üçü henüz sahada/laboratuvarda çalıştırılmadı; hiçbiri
+  "doğrulandı" sayılmaz.
+- Gizlilik: koordinat, KML, ham GNSS yanıtı veya sır bu belgeye eklenmez.
+
+## TAKİP SÜREKLİLİĞİ DÜZELTME PAKETİ (2026-10-14, dal/HEAD `c66fd98`, YENİ COMMIT YOK)
+
+> **Durum: YALNIZ KOD + HOST TESTLERİ + DERLEME.** Upload, seri izleme tekrarı,
+> sunucu değişikliği, commit/push/merge YAPILMADI; cihazdaki imaj DEĞİŞTİRİLMEDİ.
+
+### A) Bugünkü ölçüm (tek 300 s pencere, 13:21:25-13:26:25 +03, COM3, TX yok)
+`AT+CGPSINFO wait: elapsed=64s polls=10 nofix=10 ... samples=0/1 lastPollMs=306 last=no-fix`
+→ `elapsed=319s polls=58 nofix=58`; **malformed/missing/timeout/error/overflow/busy/
+invalidUtc/resyncs = 0**, **0 HTTP**, **0 kuyruk hareketi**, **0 panic/reset**.
+Cihaz kimliği: `VID:PID=1A86:55D3 SER=5B90154829` (bugün **COM3**; dün COM5 idi ->
+port adı oturumlar arası değişiyor). Yükleme yapılmadığı için **çalışan imaj revizyonu
+kanıtlanmadı** (pencerede boot başlığı yok).
+
+### B) Kanıtlanan kusurlar (koddan, 300 s ölçümüyle tutarlı)
+1. **Fix yokluğu kuyruğu bloke ediyordu.** `step()` içinde tek bir GNSS edinimi
+   (<= 600 s) bitmeden gönderim bloğuna gelinebiliyordu; fix gelmezse
+   `return Step::FixUnavailable` ile **gönderim tamamen atlanıyordu**. Park örnekleme
+   hedefi 2 s olduğu için bu sürekli tekrarlıyordu -> saatler boyunca hiçbir kayıt
+   sunucuya gitmez (dünkü 4 saatlik boşlukla aynı aşama).
+2. **Kuyruk yaşı sınırsızdı** (sınırsız eski kayıt gönderimine açık).
+3. **Desync kalıcı sessiz duruştu** (gözetimsiz takip için tek hata = kalıcı durma).
+4. **Kalıcı kayıt yoktu** -> uzun kesintinin nedeni sonradan kanıtlanamıyordu.
+5. Şebeke katmanları (SIM / kayıt / attached / PDP) **ayrıştırılmıyordu**; kurtarma yolu yoktu.
+
+### C) Yapılan düzeltmeler (dosya:satır)
+- **GNSS dilimleme** ([`src/tracker.cpp`](src/tracker.cpp:189), [`src/tracker.h`](src/tracker.h:160)):
+  edinim artık `gnssSliceMs` (20 s) uzunluğunda **kısa dilimler**; dilim biter, scheduler
+  gönderim kapısını yeniden değerlendirir; toplam arama hâlâ `gnssMaxWaitMs` (<= 600 s)
+  ile sınırlı ve dilimler arası `gnssSlicePauseMs` (5 s). GNSS motoru AÇIK kalır.
+- **Fix yokluğu gönderimi engellemiyor**: fix yoksa ve gönderim vadesi gelmiş + kuyruk
+  doluysa (TLS bağlamı + güvenilir UTC hazırsa) gönderim bloğuna **düşülür**; kayıt
+  **kendi GNSS zamanıyla** gönderilir, yeni ölçüm gibi üretilmez
+  ([`src/tracker.cpp`](src/tracker.cpp:372)).
+- **Kuyruk yaşı** ([`src/track_policy.cpp`](src/track_policy.cpp:193) `queueDropAged`,
+  `maxQueuedAgeSec` = 6 h): süresi geçen kayıt **reddedilir**, sayılır ve zaman aralığı
+  saklanır; ölçüm zamanı olmayan kayıt yaşlandırılmaz (kanıt yoksa silinmez).
+- **Şebeke kurtarma** ([`src/net_recovery.cpp`](src/net_recovery.cpp:60)): `AT+CPIN?` ->
+  `AT+CREG?`/`AT+CEREG?` -> `AT+CGATT?` (+sınırlı `AT+CGATT=1`) -> `AT+CGDCONT?` ->
+  `AT+CGACT?` (+sınırlı `AT+CGACT=1,<cid>`); ölçülemeyen durum UNKNOWN kalır,
+  **APN asla yazılmaz** (boş `TRACK_APN`), **modem resetlenmez**, tur süresi sınırlı
+  (`TRACK_NET_ROUND_TIMEOUT_MS` 30 s), deneme sayıları sabit.
+- **Desync kurtarma** ([`src/tracker.cpp`](src/tracker.cpp:1085)): latched kanalda
+  **körlemesine komut yok**; sınırlı drain + doğrulanmış `AT` handshake (`tryResync`);
+  başarıda `handshakeOk/gnssReadyCached/contextVerified/netReady/rootChecked`
+  **geçersiz kılınır** ve yeniden doğrulanır; turlar tükenirse **engel açıkça raporlanır**
+  ve durulur. GPIO/power-cycle **yok** (kart revizyonu/güç kontrolü doğrulanmadı).
+- **Teşhis** ([`src/run_state.cpp`](src/run_state.cpp:1), [`src/main.cpp`](src/main.cpp:726)):
+  firmware damgası (`__DATE__ __TIME__`), **reset nedeni** (`esp_reset_reason()` + metin),
+  son başarılı GNSS UTC / son kabul edilen gönderi UTC+HTTP durumu, **hata sınıfı**
+  (GNSS/NETWORK/HTTP/AT_DESYNC/STORAGE) - hepsi koordinatsız. Kalıcı kayıt (NVS)
+  **yalnız önemli geçişlerde** ve en çok dakikada bir (`shouldWrite`), poll/aşama başına değil.
+- **Pil ölçümü EKLENMEDİ**: kart şeması/ölçüm devresi doğrulanmadığı için voltajdan
+  tahmini yüzde üretilmez.
+
+### D) Doğrulama (bu oturumda)
+- **Native testler: 342/342 PASSED** (`pio test -e native`; dilimleme, fix-yokken gönderim,
+  bayat kayıt reddi, şebeke ayrıştırma+kurtarma, APN yazmama, desync kurtarma + önbellek
+  geçersizleştirme, kurtarma turlarının tükenmesi, HTTP hatasında kaydın korunması,
+  NVS kayıt round-trip + yazma sınırı, **hareket kadansı ve dönüş noktalarının korunması**).
+- **Dört firmware derlemesi SUCCESS** (`-4g`, `-httpstest`, `-tracktest`, `-track`).
+  `-track`: RAM **%7.3** (24056 B, değişmedi), Flash **%12.0** (400253 B; +25 KB).
+- **`git diff --check` temiz**; dal/HEAD değişmedi (`c66fd98`).
+
+### E) KALAN DONANIM/SUNUCU BELİRSİZLİKLERİ (kanıtlanmadı)
+- **GNSS fix yokluğunun nedeni**: iç mekân/park koşulu mu, **anten/besleme arızası** mı?
+  Açık havada ölçüm olmadan ayrılamaz; bu oturumda kalıcı log yoktu, tek pencere var.
+- **Dünkü 17:00-23:59 penceresi**: cihaz tarafı kanıt üretilemez (kalıcı kayıt yoktu);
+  **sunucu tarafı da bu makineden okunamadı** (SSH anahtarı/agent yok; `ab_login_*.ps1`
+  sırları saklamıyor). Yalnız dış HTTPS: zincir geçerli (RSA-2048, ISRG Root X1) ve web
+  kökü HTTP 200 - **bu ingest/DB kanıtı DEĞİLDİR**.
+- **Çalışan imajın revizyonu** ve **kart revizyonu/güç kontrolü** doğrulanmadı.
+- Pil sağlığı/akım tüketimi ölçülmedi (fix-yok döngüsünün motoru açık tutması bir
+  hipotezdir, ölçüm değil).
+
+### F) TEK KONTROLLÜ SAHA TESTİ PLANI (sonraki adım)
+1. Tek yükleme (`-track`) + **açık havada** 20-30 dk **hareket** testi.
+2. Beklenen kanıt: `quality sample n/1 accepted` (ilk fix), ardından **5 s** hareket
+   kadansıyla `send result: HTTP 200 ...`; fix kaybı olsa bile **kuyruk kayıtlarının
+   gönderilmeye devam etmesi** (düzeltmenin asıl kabul ölçütü).
+3. Sunucu tarafında karşılık gelen kayıtlar (varsa yetkili oturumla) - 200 ile DB/map
+   kaydı AYRI kanıttır.
+4. Başarısızlıkta tek pencere: salt-okunur oturum kontrolü + cihazın kalıcı kaydı
+   (`boot`, `rst`, `gnss`, `http`, `err`) okunarak neden sınıflandırılır.
+
+### G) Yükleme + tek 300 s izleme sonucu (2026-10-14 13:49-13:54, COM3)
+- **Yükleme öncesi iki yol kontrol edildi.** (1) Yaş saatı: `refEpoch/refMs` YALNIZ
+  geçerli bir fix'te birlikte tazelenir ve yaş `projectEpoch(refEpoch, refMs, now())`
+  ile **monoton zamanla ilerler** -> 6 saatlik sınır donmaz; kayıtların ölçüm zamanı
+  değişmez (`po.nowEpochUtc = 0`). **Kusur yok.**
+  (2) Desync kurtarması `contextVerified`'ı geçersiz kıldıktan sonra fix-yok dalındaki
+  geri düşme koşulu da `contextVerified` istiyordu -> **KUSUR**: kurtarma sonrası fix
+  gelmezse kuyruk gönderilemiyor ve TLS hiç yeniden doğrulanamıyordu (yeni fix kilidi).
+  **Düzeltme**: koşul yalnız "gönderim vadeli + kuyruk dolu" ([`src/tracker.cpp`](src/tracker.cpp:416));
+  önkoşullar (güvenilir UTC -> TLS -> 200) gönderim bölümünde zorlanır ve RAPORLANIR
+  (güvenilir saat yoksa gönderim yine engellenir ve engel adıyla bildirilir).
+- **Regresyon testleri (3 yeni)**: yaş saatı fix'siz ilerler + kayıt kendi zamanıyla
+  gider; desync sonrası TLS güvenilir referansla yeniden doğrulanır ve kuyruk gider;
+  güvenilir UTC yokken gönderim engellenir ve engel raporlanır. **Toplam 345/345 PASSED**;
+  **dört derleme SUCCESS**; `git diff --check` temiz.
+- **Tek yükleme** (`-track`, `--upload-port COM3`): **dört flash bölgesinin dördünde
+  `Hash of data verified.`** (0x0 bootloader 15104 B, 0x8000 partition 3072 B,
+  0xe000 boot_app0 8192 B, 0x10000 uygulama 400608 B); chip ESP32-S3 rev v0.2.
+- **Boot/reset (NVS)**: `boot=1;rst=1;gnss=0;http=0;status=4294967295;err=NONE;fw=Oct 14 2026 13:40:20;`
+  -> **kalıcı kayıt bu boot ile İLK kez oluştu**: NVS'te önceki oturuma ait kayıt YOK
+  (özellik o zaman yoktu) -> "eski boot kaydı" yok; gösterilen değerler MEVCUT oturumun
+  boot geçişidir. Reset nedeni `1 = power-on / battery connect` (panic/watchdog DEĞİL).
+- **Firmware damgası**: `Oct 14 2026 13:40:20` (yüklenen imajın derleme damgası).
+- **GNSS/anchor**: pencerede **fix yok**; `quality sample`/anchor satırı **hiç yok** ->
+  anchor 0/5, kayıt üretilmedi. İç mekân/park koşuluyla tutarlı; **anten/besleme arızası
+  bu pencereyle DIŞLANAMAZ**.
+- **Şebeke kurtarma**: devreye **girmedi** (gönderim vadesi hiç gelmedi: kuyruk boş +
+  anchor yok) -> bu pencerede test EDİLMEDİ.
+- **HTTP / kuyruk**: hiç HTTP denemesi yok, kuyruk hareketi yok (gönderilecek kayıt yok).
+- **Panic/desync**: **0 panic, 0 reset, 0 desync**; döngü 300 s canlı kaldı ve
+  `acquire -> (gnsstime link check) -> poll AT+CGPSINFO` kadansı ~20 s'de bir tekrarladı
+  (20 s dilim + 5 s ara) -> süreklilik düzeltmesi sahada da çalışıyor (kalıcı duruş yok).
+- **BİLİNEN TEŞHİS BOŞLUĞU (yalnız görünürlük, davranış değil)**: dilimleme sonrası
+  `gp.statusIntervalMs = sliceMs` olduğundan `AT+CGPSINFO wait: still waiting` satırı
+  **hiç yazılmadı** (durum kontrolü dilim bitişine denk geliyor). En küçük düzeltme:
+  `statusIntervalMs = max(5000, sliceMs / 2)`. Kullanıcı talimatı gereği **tekrar
+  yükleme yapılmadı**; saha testi yüklemesiyle birlikte alınacak.
+- **Park penceresinden sürüş başarısı ÇIKARILMADI**: bu pencere yalnız "fix yok ->
+  gönderim yok" durumunu ve lopin canlı kaldığını gösterir.
+
 ## SAHA OLAYI + YIĞIN DÜZELTMESİ (2026-10-13) — yükleme sonrası reboot döngüsünün kanıtlı nedeni
 
 > **Gerçek donanım oturumu.** Cihaz: `VID_1A86&PID_55D3\5B90154829` → **COM5** (cihaz

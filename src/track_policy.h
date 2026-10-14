@@ -413,6 +413,13 @@ struct TrackQueue {
   uint32_t pushed = 0;           // records ever pushed
   uint32_t dropped = 0;          // records lost to an overflow (oldest overwritten)
   uint32_t popped = 0;           // records ever removed by the sender
+  // Records REFUSED for being too old (see queueDropAged). They are REMOVED from
+  // the queue (so the accounting identity pushed == popped + count + dropped still
+  // holds) and counted here, with the measurement-time RANGE they covered: a hole
+  // in a route is reported with the interval it spans, never as a bare number.
+  uint32_t aged = 0;             // records refused as STALE
+  uint32_t firstAgedEpoch = 0;   // measurement time of the first aged record
+  uint32_t lastAgedEpoch = 0;    // ... and of the last one
   // Time RANGE covered by the DROPPED records, taken from the overwritten points'
   // own GNSS times (0 = the dropped point carried no measurement time).
   uint32_t firstDroppedEpoch = 0;
@@ -429,6 +436,23 @@ bool queuePeek(const TrackQueue& q, TrackPoint& out);
 
 // Remove and return the OLDEST record. False when the queue is empty.
 bool queuePop(TrackQueue& q, TrackPoint& out);
+
+// Refuse every record at the HEAD whose OWN measurement time is older than
+// `maxAgeSec` relative to `nowEpoch` (a caller-provided CURRENT UTC projected
+// from its trusted reference -- this function never reads a clock).
+//
+// WHY: a queue exists to survive an outage, but "survive" must not mean "send an
+// arbitrarily old position as if it were current". The records are FIFO and their
+// measurement times are monotonically increasing, so every stale record sits at
+// the head; each one is POPPED (never silently overwritten), counted in `aged`
+// and its time range recorded.
+//
+// The caller decides WHAT may be sent; a record with NO measurement time
+// (epoch == 0) is NOT aged out here -- without a time there is no evidence that
+// it is stale, so it keeps its place.
+//
+// Returns the number of records refused.
+uint32_t queueDropAged(TrackQueue& q, uint32_t nowEpoch, uint32_t maxAgeSec);
 
 // ---------------------------------------------------------------------------
 // RECORDING BUDGET (production control).

@@ -190,6 +190,44 @@ bool queuePop(TrackQueue& q, TrackPoint& out) {
   return true;
 }
 
+uint32_t queueDropAged(TrackQueue& q, uint32_t nowEpoch, uint32_t maxAgeSec) {
+  uint32_t refused = 0;
+  // Without a CURRENT trusted time nothing can be judged stale: refusing records
+  // on a guess would silently delete a route.
+  if (nowEpoch == 0) {
+    return 0;
+  }
+  for (;;) {
+    if (q.count == 0) {
+      break;
+    }
+    const TrackPoint& headPoint = q.items[q.head];
+    // A record with NO measurement time carries no evidence of being stale.
+    if (headPoint.epoch == 0) {
+      break;
+    }
+    // A record with a FUTURE time (a modem clock jump) is never aged out here:
+    // "too old" must be measured, not assumed.
+    if (headPoint.epoch > nowEpoch) {
+      break;
+    }
+    if ((nowEpoch - headPoint.epoch) <= maxAgeSec) {
+      break;  // FIFO + monotonic times: everything behind is younger as well
+    }
+    TrackPoint droppedPoint;
+    if (!queuePop(q, droppedPoint)) {
+      break;
+    }
+    ++q.aged;
+    if (q.firstAgedEpoch == 0) {
+      q.firstAgedEpoch = droppedPoint.epoch;
+    }
+    q.lastAgedEpoch = droppedPoint.epoch;
+    ++refused;
+  }
+  return refused;
+}
+
 uint8_t refillRecordBudget(RecordBudget& budget, uint32_t budgetElapsedMs) {
   if (!budget.started) {
     budget.started = true;

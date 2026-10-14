@@ -6,6 +6,7 @@
 
 #include "at_client.h"
 #include "gnss_time.h"
+#include "net_recovery.h"
 #include "track_policy.h"
 
 // ---------------------------------------------------------------------------
@@ -156,6 +157,38 @@ struct Config {
   uint8_t  gnssMaxResyncs = 3;
   uint32_t gnssResyncTimeoutMs = 2000;
   uint8_t  gnssResyncTries = 3;
+
+  // --- Bounded GNSS SLICING (scheduler level) -------------------------------
+  // ONE acquisition attempt keeps its documented cap (gnssMaxWaitMs, <= 10 min),
+  // but the attempt is now executed as a series of SHORT slices: each step()
+  // spends at most gnssSliceMs inside the GNSS search and then RETURNS to the
+  // scheduler. A fix-less search therefore can never block the send gate for the
+  // whole attempt: a due queue record is sent between two slices while the
+  // attempt itself continues across cycles (and restarts once its cap is spent).
+  uint32_t gnssSliceMs = 20000;      // <= this much GNSS inside ONE step() call
+  uint32_t gnssSlicePauseMs = 5000;  // pause between two slices of ONE attempt
+
+  // A queued record is only sent while it is still MEANINGFUL: a position older
+  // than this (measured against the CURRENT trusted UTC) is REFUSED and counted
+  // (TrackQueue::aged), so an outage can never become an unlimited stream of
+  // stale positions. 0 = no age limit (NOT recommended).
+  uint32_t maxQueuedAgeSec = 21600;    // 6 h
+
+  // --- Bounded NETWORK recovery (SIM / registration / attach / PDP) ---------
+  // Enabled by default. It NEVER resets the modem and NEVER writes an APN value
+  // (netPlan.apn stays empty unless a caller explicitly opts in), so the device
+  // keeps the APN it was provisioned with and a failure is REPORTED instead.
+  bool netRecoveryEnabled = true;
+  netrecovery::Plan netPlan;
+
+  // --- Bounded DESYNC recovery (for UNATTENDED tracking) --------------------
+  // A latched AT channel is first DRAINED and re-proven with the fixed "AT"
+  // handshake (AtClient::tryResync); at most desyncRecoveryRounds bounded rounds
+  // are attempted, backoff apart. Blind commands are never sent on a latched
+  // channel, and NO GPIO/power-cycle is available or attempted: if the link
+  // cannot be re-verified the tracker STOPS and reports the blocker explicitly.
+  uint8_t  desyncRecoveryRounds = 3;
+  uint32_t desyncRecoveryBackoffMs = 5000;
 
   // Bounded waits between cycles.
   uint32_t fixRetryIntervalMs = 30000;  // pause after "no fix" before retrying
@@ -343,6 +376,30 @@ struct Status {
   bool     haveLastLeg = false;
   double   lastLegBearing = 0.0;
 
+  // --- Bounded GNSS slicing / unattended-tracking accounting ----------------
+  bool     gnssAttemptActive = false;  // ONE bounded attempt is in progress
+  uint32_t gnssAttemptStartMs = 0;     // monotonic start of THAT attempt
+  uint32_t gnssAttempts = 0;           // attempts started
+  uint32_t gnssSlices = 0;             // slices executed (returned to scheduler)
+  uint32_t lastGnssEpoch = 0;          // last ACCEPTED GNSS UTC (0 = never)
+  // Queue hygiene: stale records REFUSED (see TrackQueue::aged).
+  uint32_t queueAged = 0;
+
+  // --- Bounded NETWORK recovery (coordinate-free result of the last round) --
+  bool     netReady = false;           // the data link was verified ready
+  uint32_t netRounds = 0;              // bounded rounds executed
+  std::string lastNetOutcome;          // "READY" / "NO_PDP_DEFINED" / ...
+  std::string lastNetReason;           // short; NEVER an APN value
+  std::string lastNetStage;            // SIM / registration / attach / PDP
+
+  // --- Bounded DESYNC recovery (unattended tracking) -----------------------
+  uint8_t  desyncRecoveries = 0;       // bounded rounds already attempted
+  bool     desyncRecoveryExhausted = false;  // all rounds failed: reported stop
+
+  // --- Diagnostics that make an outage explainable (all coordinate-free) ----
+  uint32_t lastHttpEpoch = 0;          // UTC of the last ACCEPTED send (0 = none)
+  std::string lastErrorClass;          // "GNSS"/"NETWORK"/"HTTP"/"AT_DESYNC"/""
+
   std::string lastReason;
 };
 
@@ -350,10 +407,12 @@ enum class Step {
   Sent,            // one position was sent and the server answered HTTP 200
                    // (transport acceptance ONLY; the map/DB record is separate)
   NotDue,          // the 60 s cadence gate is not satisfied yet
-  FixUnavailable,  // no valid/fresh fix this cycle (nothing sent)
+  FixUnavailable,  // no fix this cycle AND the bounded attempt was exhausted
+  FixSearch,       // no fix in THIS SLICE; the attempt continues shortly (the
+                   // scheduler keeps the send gate reachable in between)
   BackoffWait,     // a network failure occurred; back off before retrying
-  NotReady,        // handshake/TLS/clock/root not ready; retry later
-  Desynced,        // AT channel lost sync -> run() stops cleanly
+  NotReady,        // handshake/TLS/clock/root/network not ready; retry later
+  Desynced,        // AT channel lost sync -> bounded recovery, else run() stops
 };
 
 using StageFn = void (*)(void* ctx, const char* stage);

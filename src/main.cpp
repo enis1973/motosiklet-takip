@@ -42,8 +42,12 @@
 // ---------------------------------------------------------------------------
 
 #include <Arduino.h>
+#include <Preferences.h>
+#include <esp_system.h>
 
+#include <cstdio>
 #include <ctime>
+#include <string>
 
 #include "arduino_at_stream.h"
 #include "at_client.h"
@@ -53,8 +57,11 @@
 #include "isrg_root_x1_pem.h"
 #include "isrg_root_x2_pem.h"
 #include "logger.h"
+#include "net_recovery.h"
 #include "parsers.h"
 #include "position_report.h"
+#include "run_state.h"
+#include "sensor_test.h"
 #include "time_feed.h"
 #include "tls_context.h"
 #include "tracker.h"
@@ -721,9 +728,119 @@ static void runTrackTest() {
 // --- Continuous, computer-independent tracker (opt-in track-loop env) --------
 // CPU-free status view: no coordinate URL, no raw GNSS answer, no IMEI, no
 // secret is ever printed. Hostname verification is NEVER declared proven here.
+
+// ---------------------------------------------------------------------------
+// PERSISTENT RUN STATE (see run_state.h)
+//
+// The device has NO flash log, so a silent outage could never be explained after
+// a power cut. This record fixes exactly that -- but ONLY for SIGNIFICANT
+// TRANSITIONS (boot, first quality fix, accepted send, error-class change,
+// bounded-recovery outcome, queue hygiene), and never more often than
+// runstate::kDefaultMinWriteGapMs: writing on every poll or stage would wear the
+// flash AND distort the very timing it is meant to explain.
+//
+// The record is coordinate-free: no URL, no IMEI, no APN value, no secret.
+// ---------------------------------------------------------------------------
+static Preferences g_prefs;
+static bool g_prefsOk = false;
+static runstate::Record g_record;
+static uint32_t g_lastStateWriteMs = 0;        // 0 = nothing written this boot
+static const tracker::Status* g_status = nullptr;  // live state while run() runs
+
+// Compile-time build stamp: a SHORT identity for the RUNNING image. Offline there
+// is no git hash to read at runtime, so the compiler-provided date/time is used
+// and printed AS-IS (never presented as a source revision).
+static const char* kBuildStamp = __DATE__ " " __TIME__;
+
+static const char* resetReasonText(int reason) {
+  switch (reason) {
+    case ESP_RST_POWERON:
+      return "power-on / battery connect";
+    case ESP_RST_EXT:
+      return "external pin reset";
+    case ESP_RST_SW:
+      return "software restart (esp_restart)";
+    case ESP_RST_PANIC:
+      return "PANIC (exception / abort) -- see the panic log lines";
+    case ESP_RST_INT_WDT:
+      return "interrupt watchdog";
+    case ESP_RST_TASK_WDT:
+      return "TASK watchdog";
+    case ESP_RST_WDT:
+      return "other watchdog";
+    case ESP_RST_DEEPSLEEP:
+      return "deep-sleep wake";
+    case ESP_RST_BROWNOUT:
+      return "BROWNOUT (supply dropped)";
+    case ESP_RST_SDIO:
+      return "SDIO reset";
+    default:
+      return "unknown";
+  }
+}
+
+static void refreshRecordFromStatus() {
+  if (g_status == nullptr) {
+    return;
+  }
+  if (g_status->lastGnssEpoch != 0) {
+    g_record.lastGnssEpoch = g_status->lastGnssEpoch;
+  }
+  if (g_status->lastHttpEpoch != 0) {
+    g_record.lastHttpEpoch = g_status->lastHttpEpoch;
+    g_record.lastHttpStatus = g_status->lastHttpStatus;
+  }
+  runstate::ErrorClass cls = runstate::ErrorClass::None;
+  if (g_status->lastErrorClass.empty()) {
+    g_record.lastError = runstate::ErrorClass::None;
+  } else if (runstate::errorClassFromText(g_status->lastErrorClass, cls)) {
+    g_record.lastError = cls;
+  }
+}
+
+static void persistRunState(const char* why) {
+  if (!g_prefsOk) {
+    return;
+  }
+  const uint32_t nowMs = static_cast<uint32_t>(millis());
+  if (!runstate::shouldWrite(nowMs, g_lastStateWriteMs, true,
+                            runstate::kDefaultMinWriteGapMs)) {
+    return;  // bounded write rate: a transition is never written more often
+  }
+  refreshRecordFromStatus();
+  const std::string encoded = runstate::encode(g_record);
+  const size_t written = g_prefs.putString("state", encoded.c_str());
+  if (written == 0) {
+    Serial.println(F("  [state] persistent write FAILED (record unchanged)"));
+    return;
+  }
+  g_lastStateWriteMs = nowMs;
+  Serial.print(F("  [state] persisted ("));
+  Serial.print(why);
+  Serial.print(F("): "));
+  Serial.println(encoded.c_str());
+}
+
 static void trackStage(void* /*ctx*/, const char* stage) {
   Serial.print(F("  [stage] "));
   Serial.println(stage);
+  // TRANSITIONS ONLY: a stage line is NOT a persistent event.
+  const std::string s(stage);
+  if (s.find("quality sample") != std::string::npos) {
+    persistRunState("first quality fix / anchor feed");
+  } else if (s.find("send result: HTTP 200") != std::string::npos) {
+    persistRunState("accepted send");
+  } else if (s.find("AT channel re-verified after a desync") != std::string::npos) {
+    persistRunState("desync recovered");
+  } else if (s.find("could not be re-verified") != std::string::npos) {
+    persistRunState("desync recovery failed (blocker reported)");
+  } else if (s.find("queue hygiene") != std::string::npos) {
+    persistRunState("stale queued records refused");
+  } else if (s.find("network NOT ready") != std::string::npos) {
+    persistRunState("network class failure");
+  } else if (s.find("data link ready") != std::string::npos) {
+    persistRunState("data link recovered/verified");
+  }
 }
 
 static void printTrackStatus(const tracker::Status& st, tracker::Step last) {
@@ -966,6 +1083,49 @@ static void printTrackStatus(const tracker::Status& st, tracker::Step last) {
   Serial.print(static_cast<unsigned long>(st.sendRetries));
   Serial.print(F(" / "));
   Serial.println(static_cast<unsigned long>(st.httpFailures));
+  Serial.println(F("  -- unattended tracking: slicing / recovery / hygiene --"));
+  Serial.print(F("  GNSS slices       : "));
+  Serial.print(static_cast<unsigned long>(st.gnssSlices));
+  Serial.print(F("  (bounded attempts "));
+  Serial.print(static_cast<unsigned long>(st.gnssAttempts));
+  Serial.print(F(", attempt active: "));
+  Serial.print(st.gnssAttemptActive ? F("yes") : F("no"));
+  Serial.println(F(")"));
+  Serial.print(F("  last GNSS UTC (s) : "));
+  if (st.lastGnssEpoch == 0) {
+    Serial.println(F("never observed"));
+  } else {
+    Serial.println(static_cast<unsigned long>(st.lastGnssEpoch));
+  }
+  Serial.print(F("  last send UTC (s) : "));
+  if (st.lastHttpEpoch == 0) {
+    Serial.println(F("never accepted"));
+  } else {
+    Serial.println(static_cast<unsigned long>(st.lastHttpEpoch));
+  }
+  Serial.print(F("  stale records out : "));
+  Serial.println(static_cast<unsigned long>(st.queueAged));
+  Serial.print(F("  data link         : "));
+  Serial.print(st.netReady ? F("verified ready") : F("not verified"));
+  Serial.print(F("  (rounds "));
+  Serial.print(static_cast<unsigned long>(st.netRounds));
+  Serial.print(F(", last "));
+  Serial.print(st.lastNetOutcome.empty() ? "n/a" : st.lastNetOutcome.c_str());
+  Serial.print(F(" at "));
+  Serial.print(st.lastNetStage.empty() ? "n/a" : st.lastNetStage.c_str());
+  Serial.println(F(")"));
+  if (!st.lastNetReason.empty()) {
+    Serial.print(F("  link reason       : "));
+    Serial.println(st.lastNetReason.c_str());
+  }
+  Serial.print(F("  desync recoveries : "));
+  Serial.print(static_cast<unsigned>(st.desyncRecoveries));
+  Serial.print(F("  (exhausted: "));
+  Serial.print(st.desyncRecoveryExhausted ? F("YES -- the blocker is reported")
+                                          : F("no"));
+  Serial.println(F(")"));
+  Serial.print(F("  error class       : "));
+  Serial.println(st.lastErrorClass.empty() ? "none" : st.lastErrorClass.c_str());
   Serial.println(F("  -- record selection / send capacity (coordinate-free) --"));
   Serial.print(F("  records selected  : "));
   Serial.print(static_cast<unsigned long>(st.recordsSelected));
@@ -1104,6 +1264,28 @@ static void runTrackLoop() {
   cfg.gnssMaxResyncs = appcfg::TRACK_LOOP_GNSS_MAX_RESYNCS;
   cfg.gnssResyncTimeoutMs = appcfg::TRACK_LOOP_GNSS_RESYNC_TIMEOUT_MS;
   cfg.gnssResyncTries = appcfg::TRACK_LOOP_GNSS_RESYNC_TRIES;
+  // SCHEDULER-LEVEL GNSS SLICING: the <= 10 min attempt cap is
+  // TRACK_LOOP_GNSS_MAX_WAIT_MS (set above); slicing only shortens ONE step so a
+  // fix-less slice can never hold the send gate for the whole attempt.
+  cfg.gnssSliceMs = appcfg::TRACK_LOOP_GNSS_SLICE_MS;
+  cfg.gnssSlicePauseMs = appcfg::TRACK_LOOP_GNSS_SLICE_PAUSE_MS;
+  // A queued record is history, not an unlimited claim of freshness.
+  cfg.maxQueuedAgeSec = appcfg::TRACK_MAX_QUEUED_AGE_SEC;
+  // Bounded NETWORK recovery: standard 3GPP commands on the EXISTING context; NO
+  // modem reset and NO APN write (TRACK_APN is empty by default).
+  cfg.netRecoveryEnabled = true;
+  cfg.netPlan.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  cfg.netPlan.retries = 1;
+  cfg.netPlan.maxAttachTries = appcfg::TRACK_NET_MAX_ATTACH_TRIES;
+  cfg.netPlan.maxActivateTries = appcfg::TRACK_NET_MAX_ACTIVATE_TRIES;
+  cfg.netPlan.pauseMs = appcfg::TRACK_NET_ACTION_PAUSE_MS;
+  cfg.netPlan.maxRoundMs = appcfg::TRACK_NET_ROUND_TIMEOUT_MS;
+  cfg.netPlan.apn = appcfg::TRACK_APN;
+  cfg.netPlan.allowPdpDefine = (appcfg::TRACK_APN[0] != '\0');
+  // Bounded DESYNC recovery for unattended tracking (never a blind command and no
+  // GPIO/power-cycle). If every round fails the loop stops and REPORTS the blocker.
+  cfg.desyncRecoveryRounds = appcfg::TRACK_DESYNC_RECOVERY_ROUNDS;
+  cfg.desyncRecoveryBackoffMs = appcfg::TRACK_DESYNC_RECOVERY_BACKOFF_MS;
   cfg.fixRetryIntervalMs = appcfg::TRACK_LOOP_FIX_RETRY_INTERVAL_MS;
   cfg.backoffBaseMs = appcfg::TRACK_LOOP_BACKOFF_BASE_MS;
   cfg.backoffCapMs = appcfg::TRACK_LOOP_BACKOFF_CAP_MS;
@@ -1148,11 +1330,67 @@ static void runTrackLoop() {
   cfg.certDownTimeoutMs = appcfg::HTTPS_TEST_CCERTDOWN_TIMEOUT_MS;
   cfg.retries = 1;
 
-  // run() loops FOREVER and returns ONLY on an AT-channel desync (no reboot loop).
+  // --- PERSISTENT run state: the BOOT transition ----------------------------
+  // Loaded BEFORE the first cycle and refreshed on SIGNIFICANT TRANSITIONS only
+  // (bounded write rate). The boot count, the reset reason and the short build
+  // stamp are exactly what makes the NEXT silent outage explainable -- the missing
+  // persistent log is why yesterday's four-hour gap could not be attributed.
+  g_prefsOk = g_prefs.begin("tracker", /*readOnly=*/false);
+  if (g_prefsOk) {
+    const String stored = g_prefs.getString("state", String());
+    (void)runstate::decode(std::string(stored.c_str()), g_record);
+  } else {
+    g_record.lastError = runstate::ErrorClass::Storage;
+    Serial.println(F("  [state] NVS unavailable: the run record cannot be persisted"));
+  }
+  ++g_record.bootCount;
+  g_record.lastResetReason = static_cast<int>(esp_reset_reason());
+  std::snprintf(g_record.firmware, sizeof(g_record.firmware), "%s", kBuildStamp);
+  Serial.println(F("  -- PERSISTENT run state (loaded before this boot) --"));
+  Serial.print(F("  boot count        : "));
+  Serial.println(static_cast<unsigned long>(g_record.bootCount));
+  Serial.print(F("  last reset reason : "));
+  Serial.print(g_record.lastResetReason);
+  Serial.print(F(" ("));
+  Serial.print(resetReasonText(g_record.lastResetReason));
+  Serial.println(F(")"));
+  Serial.print(F("  firmware stamp    : "));
+  Serial.println(kBuildStamp);
+  Serial.print(F("  last GNSS UTC     : "));
+  if (g_record.lastGnssEpoch == 0) {
+    Serial.println(F("never observed"));
+  } else {
+    Serial.println(static_cast<unsigned long>(g_record.lastGnssEpoch));
+  }
+  Serial.print(F("  last accepted send: "));
+  if (g_record.lastHttpEpoch == 0) {
+    Serial.println(F("never accepted"));
+  } else {
+    Serial.print(static_cast<unsigned long>(g_record.lastHttpEpoch));
+    Serial.print(F(" (HTTP status "));
+    Serial.print(g_record.lastHttpStatus);
+    Serial.println(F(")"));
+  }
+  Serial.print(F("  last error class  : "));
+  Serial.println(runstate::errorClassText(g_record.lastError));
+  Serial.println(F("  NOTE: written ONLY on significant transitions, at most once"));
+  Serial.println(F("  per minute -- never per poll and never per stage (no NVS wear)."));
+  persistRunState("boot");
+
+  // run() loops FOREVER and returns ONLY when the bounded desync recovery is
+  // exhausted (no reboot loop).
   // `st` is the STATIC tracker state declared at the top of this function.
+  g_status = &st;  // the stage callback reads the LIVE state for the record
   tracker::run(atModem, nowMs, delayMs, cfg, st, trackStage, nullptr);
+  g_status = nullptr;
+  persistRunState("tracking stopped (waiting for a restart)");
   printTrackStatus(st, tracker::Step::Desynced);
-  logger::note("Tracking stopped: the AT channel is desynchronised. Restart the device.");
+  if (st.desyncRecoveryExhausted) {
+    logger::note("Tracking stopped: the AT channel could NOT be re-verified by the "
+                 "bounded desync recovery. Restart the device.");
+  } else {
+    logger::note("Tracking stopped: the AT channel is desynchronised. Restart the device.");
+  }
 }
 #endif  // DIAG_TRACK_LOOP
 
@@ -1160,6 +1398,12 @@ void setup() {
   Serial.begin(appcfg::CONSOLE_BAUD);
   delay(1500);  // let the USB-UART bridge and the serial monitor settle
 
+#if defined(DIAG_SENSOR_ADXL345) && DIAG_SENSOR_ADXL345
+  // INDEPENDENT sensor test: it has its OWN banner and its OWN report, and it
+  // deliberately does NOT print the modem environment or start any modem/AT/
+  // HTTP/tracker path -- a sensor fault must stay separable from those.
+  sensortest::run();
+#else
   printEnvironment();
 
 #if defined(DIAG_TRACK_LOOP) && DIAG_TRACK_LOOP
@@ -1177,6 +1421,7 @@ void setup() {
   Serial.println(F("Diagnostics finished. This sketch runs once per boot and does not loop."));
   Serial.println(F("Next step: follow docs/device-test-checklist.md to record the results."));
 #endif
+#endif  // DIAG_SENSOR_ADXL345
 }
 
 void loop() {

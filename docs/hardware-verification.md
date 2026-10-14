@@ -368,7 +368,90 @@ Coverage of the review findings:
 
 ---
 
-## 9. Official source index
+## 9. ADXL345 (HW-614) sensor-test pins — PARTIALLY VERIFIED (2026-10-14)
+
+The independent sensor test (`esp32-s3-a7670e-4g-adxl345`) needs an I2C bus and
+one interrupt input. The prepared mapping is:
+
+| Signal | Pin | Evidence status |
+|---|---|---|
+| I2C SDA | **GPIO1** | not listed as used by any table available offline; **its role in the camera-connector table is NOT verified** |
+| I2C SCL | **GPIO7** | **camera-connector DATA line** per the official Arduino-page camera table (user-supplied table). Usable here ONLY because no camera module is fitted |
+| INT1 input | **GPIO8** | **camera-connector DATA line** likewise |
+
+**CORRECTION (2026-10-14).** An earlier revision of this section stated that
+GPIO7 and GPIO8 were "not listed as used". **That was wrong**: they are camera
+data lines. The claim is withdrawn here. The pins remain usable in the CURRENT
+setup only because the camera is not used **and no camera module is fitted**.
+
+**Suitability for the current setup (camera and TF card unused):**
+* the sensor test never touches the camera connector, the TF card or their
+  drivers, and it puts only its own SDA/SCL/INT1 functions on these pins
+  (open-drain I2C + an input) -- so nothing else drives them;
+* a FITTED camera module would drive GPIO7/GPIO8 -> this mapping must move
+  before a camera is ever attached;
+* the board revision cannot be read in software: the camera pin table differs
+  between V1 and V2 and is not reproduced offline, so the revision of THIS unit
+  (the "V2.0" silkscreen on the back) must be confirmed by hand. **That is the
+  missing evidence** for GPIO1 in particular.
+
+Rejected candidates (evidence, not preference):
+
+| Candidate | Verdict | Evidence |
+|---|---|---|
+| GPIO2 | **REJECTED** | §6: the on-board MAX17048 battery gauge uses `Wire.begin(3, 2)` on **V1** — GPIO2 is the gauge's SCL there |
+| GPIO21 | **REJECTED** | §3.2: official sources disagree about the modem power pin and the V2 Arduino example drives **pin 21**; using it could fight the modem power net |
+| GPIO3 / GPIO15 / GPIO16 | excluded | the same gauge uses GPIO3 (V1 SDA) and GPIO15/16 (V2) |
+
+Other pins excluded before the choice (all documented in this file):
+GPIO17/18 = modem UART (§2); GPIO19/20 = ESP32 native USB routed to the modem
+mux (§4); GPIO4/5/6/46 = TF card SDMMC (§6); GPIO22/33 = the other unverified
+modem-power candidates (§3.2); GPIO38 = on-board WS2812B RGB LED (§6);
+GPIO43/44 = UART0 to the on-board CH343 console (§4). GPIO26..32 (SPI flash) and
+GPIO33..37 (octal PSRAM, if fitted) are reserved by the CHIP and GPIO0/GPIO45
+are the ESP32-S3 strapping pins, so they are excluded as well.
+
+**OPEN ITEMS (explicitly NOT resolved):**
+1. the camera-connector pin table (V1 vs V2) is not available offline: GPIO7/8 are
+   camera data lines and **GPIO1's role in that table is unknown**;
+2. the HW-614 module's supply arrangement and its I2C pull-ups are unverified;
+3. whether the HW-614 module breaks out **CS** and **SDO** is unverified (below).
+
+### 9.1 HW-614 connection list — CHIP datasheet vs. MODULE documentation
+
+These are two different documents and must not be mixed:
+
+* the **ADXL345 CHIP datasheet** (Analog Devices) describes the CHIP pins:
+  I2C mode requires **CS tied HIGH** (the SPI interface is selected when CS is
+  low), and the 7-bit I2C address is **0x53 when SDO is low** and **0x1D when
+  SDO is high**;
+* the **HW-614 MODULE documentation** is a DIFFERENT vendor's breakout board: it
+  decides which of those pins are exposed, and whether CS/SDO and the pull-ups
+  are already wired on the module. **That documentation has NOT been checked
+  here**, so the module's internal wiring is unknown to this project.
+
+Consequence for the wiring list (this CORRECTS the earlier "exactly five wires"
+claim, which silently assumed the module's internals):
+
+| Item | Needed? |
+|---|---|
+| VCC + GND + SDA + SCL | **yes** -- the minimum for a read-only I2C test (4 wires) |
+| INT1 | **yes for the interrupt test** (5 wires total) |
+| **CS** | required for I2C **on the CHIP** (must be HIGH). If the module already ties it high, no wire is needed; if it is broken out, it must be tied high -> **+1 wire** |
+| **SDO** | decides the address (0x53 = low / 0x1D = high). If the module already ties it, no wire is needed; if it is broken out and left floating the address is **undefined** -> tie it (**+1 wire**). The firmware probes BOTH addresses, so either choice works -- but it must be deliberate |
+
+So the honest statement is: **at least 4 wires, 5 with INT1, and up to 7** if the
+module breaks CS and SDO out without tying them. Which of these applies to the
+HW-614 **must be read from that module's own documentation**, and the jumpers
+(or the lack of them) verified on the part in hand.
+
+**Supply (VS / 3V3 / 5V) and the I2C pull-ups are NOT determined here.** This
+firmware makes no assumption about them: it only drives the open-drain I2C pins
+and reads INT1 as an input. The rail choice and the pull-up arrangement must come
+from the HW-614 module documentation and a measurement on the actual part --
+they are deliberately NOT specified in this document.
+
+## 10. Official source index
 
 **Documentation pages**
 - Overview: <https://docs.waveshare.com/ESP32-S3-A7670E-4G>

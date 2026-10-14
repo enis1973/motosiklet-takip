@@ -34,6 +34,54 @@ constexpr uint32_t MODEM_UART_BAUD   = 115200;
 // On-board CH343 USB-to-UART bridge (ESP32-S3 UART0). 115200 8N1.
 constexpr uint32_t CONSOLE_BAUD = 115200;
 
+// --- ADXL345 (HW-614) SENSOR TEST: I2C + interrupt pins ---------------------
+// These pins belong to the OPT-IN sensor-test environment ONLY; no other
+// environment uses them, and the tracker environment is untouched.
+//
+// Selection was made from the OFFICIAL pin tables in docs/hardware-verification.md
+// (they cover BOTH board revisions) -- nothing here is assumed:
+//   * GPIO17 / GPIO18  modem UART RX/TX (the tracker's only UART)   -> excluded
+//   * GPIO19 / GPIO20  ESP32 native USB routed to the modem mux     -> excluded
+//   * GPIO2  / GPIO3   o-board MAX17048 gauge I2C on V1 (Wire 3,2)  -> excluded
+//   * GPIO15 / GPIO16  the same gauge on V2 (Wire 15,16)            -> excluded
+//   * GPIO4 / 5 / 6 / 46  TF-card SDMMC (CLK/CMD/DATA/CD)           -> excluded
+//   * GPIO21 / 22 / 33    UNVERIFIED modem-POWER-control candidates
+//                         (official sources disagree; V1 ties 33 to BAT_SET)
+//                                                                    -> excluded
+//   * GPIO38           on-board WS2812B RGB LED                     -> excluded
+//   * GPIO43 / GPIO44  UART0 to the on-board CH343 console          -> excluded
+//   * GPIO26..32 (SPI flash) and GPIO33..37 (octal PSRAM, if fitted) are
+//     reserved by the CHIP; GPIO0 / GPIO45 are the ESP32-S3 strapping pins
+//                                                                    -> excluded
+//
+// Outcome for the candidates the task named (checked, NOT assumed):
+//   GPIO1  -- not listed as used by the tables available offline, BUT its role
+//             in the CAMERA-connector table is NOT verified (open item below)
+//   GPIO2  -- DOCUMENTED as the V1 battery-gauge SCL   -> REJECTED
+//   GPIO21 -- DOCUMENTED as a modem-power candidate    -> REJECTED
+//
+// CORRECTION (2026-10-14): an earlier revision of this comment claimed that no
+// official table lists GPIO7/GPIO8 as used. That was WRONG -- in the official
+// Arduino-page camera table they are CAMERA-CONNECTOR DATA lines. They are used
+// here ONLY because this setup has NO camera module fitted: nothing else drives
+// them, and the sensor test puts nothing but its own open-drain I2C / input
+// function on them. A fitted camera WOULD drive them, so this mapping must move
+// before a camera is ever attached.
+//
+// OPEN ITEMS (not resolvable offline): the camera-connector pin table differs
+// between V1 and V2, so the revision of THIS unit (the "V2.0" silkscreen on the
+// back) and GPIO1's role in that table must both be checked by hand BEFORE
+// wiring.
+//
+// The HW-614 SUPPLY (VS/3V3/5V) and its I2C PULL-UPS are NOT verified here: this
+// firmware makes NO assumption about them. It only drives the open-drain I2C
+// pins and reads INT1 as an input.
+constexpr int      SENSOR_I2C_SDA_PIN    = 1;
+constexpr int      SENSOR_I2C_SCL_PIN    = 7;
+constexpr int      SENSOR_INT1_PIN       = 8;
+constexpr uint32_t SENSOR_I2C_HZ         = 100000;  // conservative bus speed
+constexpr uint32_t SENSOR_I2C_TIMEOUT_MS = 50;      // bounded Wire timeout
+
 // --- Timeouts and retries (bounded: the firmware never waits forever) ------
 constexpr uint32_t AT_TIMEOUT_SHORT_MS   = 2000;   // "AT", "ATE0"
 constexpr uint32_t AT_TIMEOUT_CMD_MS     = 5000;   // ordinary AT queries
@@ -285,6 +333,50 @@ constexpr bool     TRACK_LOOP_GNSS_ALLOW_RECOVERY   = true;    // ONE recovery p
 constexpr uint8_t  TRACK_LOOP_GNSS_MAX_RESYNCS      = 3;
 constexpr uint32_t TRACK_LOOP_GNSS_RESYNC_TIMEOUT_MS = 2000;
 constexpr uint8_t  TRACK_LOOP_GNSS_RESYNC_TRIES     = 3;
+
+// --- Scheduler-level GNSS SLICING (fix for the proven starvation defect) -----
+// MEASURED DEFECT: with the whole acquisition run inside ONE step(), a fix-less
+// search (up to TRACK_LOOP_GNSS_MAX_WAIT_MS = 600 s) also blocked every DUE
+// queued record for the same 600 s: the send section was reached only after a
+// SUCCESSFUL fix, so a parked/indoor device sent nothing at all for hours.
+// FIX: the same bounded attempt is executed as SHORT slices. Each step() stays
+// inside the GNSS search for at most TRACK_LOOP_GNSS_SLICE_MS and then RETURNS to
+// the scheduler, which can drain ONE due queue record (the record keeps its OWN
+// GNSS time and is never re-stamped); between two slices of the SAME attempt the
+// loop pauses TRACK_LOOP_GNSS_SLICE_PAUSE_MS. The TOTAL search stays bounded by
+// the documented TRACK_LOOP_GNSS_MAX_WAIT_MS (the attempt cap is unchanged) and
+// the GNSS engine is still left ON.
+constexpr uint32_t TRACK_LOOP_GNSS_SLICE_MS       = 20000;  // per step()
+constexpr uint32_t TRACK_LOOP_GNSS_SLICE_PAUSE_MS = 5000;   // between slices
+
+// A queued record is only sent while it is still MEANINGFUL: older than this
+// (measured against the CURRENT trusted UTC projected from the running reference)
+// it is REFUSED, counted and its time range recorded. An outage therefore cannot
+// become an unlimited stream of stale positions.
+constexpr uint32_t TRACK_MAX_QUEUED_AGE_SEC = 21600;  // 6 h
+
+// --- Bounded NETWORK recovery (SIM / registration / attach / PDP) -----------
+// The four conditions are separated because each has a different remedy. Only
+// STANDARD 3GPP commands are used (AT+CGATT=1 re-attach; AT+CGACT=1,<cid> on the
+// EXISTING context/APN). The modem is NEVER reset on failure and the APN is NEVER
+// written unless TRACK_APN is explicitly set below.
+constexpr uint32_t TRACK_NET_ROUND_TIMEOUT_MS  = 30000;  // hard cap for ONE round
+constexpr uint8_t  TRACK_NET_MAX_ATTACH_TRIES  = 2;      // AT+CGATT=1 attempts
+constexpr uint8_t  TRACK_NET_MAX_ACTIVATE_TRIES = 2;     // AT+CGACT=1,<cid>
+constexpr uint32_t TRACK_NET_ACTION_PAUSE_MS   = 3000;   // between action tries
+// OPTIONAL APN, used ONLY to DEFINE a context when the modem has none AND this
+// string is non-empty. Leave EMPTY (the default) so the firmware can never write
+// an APN value: the device keeps the APN that was provisioned and verified on it,
+// and a missing context is reported instead of being invented.
+constexpr const char* TRACK_APN = "";
+
+// --- Bounded DESYNC recovery for UNATTENDED tracking ------------------------
+// A latched AT channel is drained and re-proven with the fixed "AT" handshake
+// (never a blind command); at most this many bounded rounds are attempted,
+// backoff apart. NO GPIO/power-cycle exists or is attempted: if the link cannot
+// be re-verified the loop stops AND reports the blocker explicitly.
+constexpr uint8_t  TRACK_DESYNC_RECOVERY_ROUNDS     = 3;
+constexpr uint32_t TRACK_DESYNC_RECOVERY_BACKOFF_MS = 5000;
 
 // --- Movement / stationary filtering (suppress GNSS drift) -------------------
 // A stationary receiver jitters AND reports a noisy speed: measured on device, a

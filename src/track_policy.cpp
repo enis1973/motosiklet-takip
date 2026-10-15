@@ -994,4 +994,33 @@ AnchorEstimate feedAnchorSample(const AnchorSample& sample, uint32_t nowMs,
   return est;
 }
 
+QualityClass classifyQuality(int fixMode, int sats, double hdop, double pdop,
+                             const QualityThresholds& th) {
+  // A non-3D mode or too few satellites can never be Good or Fair.
+  if (fixMode < th.minFixMode || sats < th.minSats) {
+    return QualityClass::Rejected;
+  }
+  // A missing/zero DOP is not a quality; NaN also fails this test (NaN>0 == false).
+  if (!(hdop > 0.0) || !(pdop > 0.0)) {
+    return QualityClass::Rejected;
+  }
+  if (hdop <= th.goodMaxHdop && pdop <= th.goodMaxPdop) {
+    return QualityClass::Good;
+  }
+  if (hdop <= th.fairMaxHdop && pdop <= th.fairMaxPdop) {
+    return QualityClass::Fair;
+  }
+  return QualityClass::Rejected;
+}
+
+bool qualityAccept(QualityClass cls, const QualityThresholds& th) {
+  if (cls == QualityClass::Good) {
+    return true;
+  }
+  if (cls == QualityClass::Fair) {
+    return th.allowFair;  // experimental policy; strict default = false
+  }
+  return false;
+}
+
 }  // namespace trackpolicy

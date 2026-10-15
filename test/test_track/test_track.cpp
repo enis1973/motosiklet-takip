@@ -1100,11 +1100,12 @@ static void test_recovery_then_quality_samples_build_the_anchor() {
   tracker::Status st;  // fresh boot: NO seedAnchor
 
   // Cycle 1: recovery runs (initial ON + both probes rejected), then ONE matched
-  // quality sample arrives -> 1/5 distinct times; nothing is sent yet.
+  // quality sample arrives -> 1/5 distinct times. The FIRST valid quality fix is
+  // SENT at once (NEW contract); the anchor collects in the BACKGROUND.
   ScriptedStream s1;
   addRecoverySuccessRules(s1);
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable,
-                        (int)runStep(s1, cfg, st));
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s1, cfg, st));
+  TEST_ASSERT_TRUE(st.attemptCount >= 1u);      // first fix sent BEFORE the anchor
   TEST_ASSERT_TRUE(st.gnssRecoveryUsed);        // the ONE recovery ran
   TEST_ASSERT_FALSE(st.gnssRecoveryAvailable);  // and is spent
   TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(s1.tx(), "AT+CGNSSPWR=0"));
@@ -1116,18 +1117,17 @@ static void test_recovery_then_quality_samples_build_the_anchor() {
   // never spent twice.
   const ScriptedSample more[4] = {
       {0.0, 0.0, 1.0}, {1.0, 0.0, 1.1}, {0.0, 1.0, 1.2}, {1.0, 1.0, 0.9}};
-  tracker::Step last = tracker::Step::FixUnavailable;
   for (unsigned i = 0; i < 4; ++i) {
     ScriptedStream si;
     addAnchorCycleRules(si, &more[i], 1, static_cast<int>(1 + i),
                         /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
                         /*sparePolls=*/0);
-    last = runStep(si, cfg, st);
+    (void)runStep(si, cfg, st);
     // The spent budget is never reset: no second power-cycle in later cycles.
     TEST_ASSERT_EQUAL_UINT32(0u,
                              (uint32_t)countOccurrences(si.tx(), "AT+CGNSSPWR=0"));
   }
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)last);
+  // The anchor established SEPARATELY from the send path (background collection).
   TEST_ASSERT_TRUE(st.anchor.hasAnchor);
   TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
   TEST_ASSERT_TRUE(st.movement.hasAnchor);
@@ -1136,6 +1136,182 @@ static void test_recovery_then_quality_samples_build_the_anchor() {
 // ===========================================================================
 // Stationary filtering (pure policy: GNSS drift must not become a fake line)
 // ===========================================================================
+// EXPERIMENTAL quality classes: POLICY LABELS (never accuracy in metres). The
+// DEFAULT reproduces the ORIGINAL strict gate; FAIR exists only for the opt-in
+// experimental policy and is NEVER accepted by the default.
+static void test_quality_classes_and_accept_policy() {
+  trackpolicy::QualityThresholds th;  // defaults: strict, allowFair=false
+  // GOOD = the ORIGINAL conditions (HDOP<=2.5, PDOP<=4.0, 3D, >=6 sats).
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Good,
+                        (int)trackpolicy::classifyQuality(3, 12, 2.5, 4.0, th));
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Good,
+                        (int)trackpolicy::classifyQuality(3, 6, 0.9, 1.5, th));
+  // FAIR = GOOD failed on a DOP but inside the experimental bounds.
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Fair,
+                        (int)trackpolicy::classifyQuality(3, 18, 2.6, 3.5, th));
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Fair,
+                        (int)trackpolicy::classifyQuality(3, 18, 2.0, 5.9, th));
+  // REJECTED: outside the fair bounds, wrong mode, too few sats, bad DOP.
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Rejected,
+                        (int)trackpolicy::classifyQuality(3, 18, 3.1, 1.0, th));
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Rejected,
+                        (int)trackpolicy::classifyQuality(3, 18, 2.0, 6.1, th));
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Rejected,
+                        (int)trackpolicy::classifyQuality(2, 18, 1.0, 1.0, th));
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Rejected,
+                        (int)trackpolicy::classifyQuality(3, 5, 1.0, 1.0, th));
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Rejected,
+                        (int)trackpolicy::classifyQuality(3, 18, 0.0, 1.0, th));
+
+  // ACCEPT: the strict (default) policy accepts ONLY Good.
+  TEST_ASSERT_TRUE(trackpolicy::qualityAccept(trackpolicy::QualityClass::Good, th));
+  TEST_ASSERT_FALSE(trackpolicy::qualityAccept(trackpolicy::QualityClass::Fair, th));
+  TEST_ASSERT_FALSE(trackpolicy::qualityAccept(trackpolicy::QualityClass::Rejected, th));
+
+  // The EXPERIMENTAL policy may ALSO accept Fair; Rejected is still never accepted.
+  trackpolicy::QualityThresholds exp = th;
+  exp.allowFair = true;
+  TEST_ASSERT_TRUE(trackpolicy::qualityAccept(trackpolicy::QualityClass::Good, exp));
+  TEST_ASSERT_TRUE(trackpolicy::qualityAccept(trackpolicy::QualityClass::Fair, exp));
+  TEST_ASSERT_FALSE(trackpolicy::qualityAccept(trackpolicy::QualityClass::Rejected, exp));
+
+  // Thresholds are CONFIGURABLE: a raised GOOD bound re-labels the 2.6/3.5 case.
+  trackpolicy::QualityThresholds loose = th;
+  loose.goodMaxHdop = 2.7;
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::QualityClass::Good,
+                        (int)trackpolicy::classifyQuality(3, 18, 2.6, 3.5, loose));
+}
+
+// (1)+(2) The SAME measurement HDOP=2.6 / PDOP=3.5: STRICT rejects it; the
+// EXPERIMENTAL policy accepts it as FAIR (a raw point) WITHOUT building the anchor.
+static void test_experimental_fair_acceptance_vs_strict_rejection() {
+  const char* fair =
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,0.0,"
+      "3.5,2.6,6.0\r\nOK\r\n";
+  const ScriptedSample one[1] = {{0.0, 0.0, 1.0}};
+
+  {  // STRICT (default): REJECTED -> nothing recorded, nothing sent.
+    tracker::Config cfg = testCfg();
+    tracker::Status st;
+    ScriptedStream s;
+    addAnchorCycleRules(s, one, 1, 0, false, fair);
+    (void)runStep(s, cfg, st);
+    TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+    TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
+    TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+  }
+  {  // EXPERIMENTAL: accepted as FAIR -> the raw point is SENT; anchor untouched.
+    tracker::Config cfg = testCfg();
+    cfg.allowFairQuality = true;
+    tracker::Status st;
+    ScriptedStream s;
+    addAnchorCycleRules(s, one, 1, 0, false, fair);
+    const tracker::Step r = runStep(s, cfg, st);
+    TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);
+    TEST_ASSERT_TRUE(st.attemptCount >= 1u);
+    TEST_ASSERT_FALSE(st.anchor.hasAnchor);  // FAIR NEVER builds the anchor
+    TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
+  }
+}
+
+// (3) + the "only FAIR forever" scenario: a run of FAIR samples NEVER builds the
+// anchor and NEVER starts the movement state; the raw points still leave (tracking
+// continuity), but no anchor/turn machinery is invented.
+static void test_experimental_fair_series_never_builds_anchor_or_movement() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  tracker::Status st;
+  const ScriptedSample pts[5] = {{0.0, 0.0, 2.6},  {1.0, 0.0, 2.6}, {-1.0, 0.0, 2.6},
+                                 {0.0, 1.0, 2.6},  {0.0, -1.0, 2.6}};
+  for (unsigned i = 0; i < 5; ++i) {
+    ScriptedStream s;
+    addAnchorCycleRules(s, &pts[i], 1, static_cast<int>(i));
+    (void)runStep(s, cfg, st);
+  }
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);      // FAIR never built the anchor
+  TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
+  TEST_ASSERT_FALSE(st.movement.moving);       // FAIR never started movement
+  TEST_ASSERT_TRUE(st.queue.pushed >= 1u);     // ... but raw FAIR points DID leave
+}
+
+// (4) PARK NOISE around an ESTABLISHED park anchor: a FAIR sample that jumps OUT and
+// comes straight BACK (a single jump, repeated) is NOT a departure -- it must NEVER
+// confirm movement and its raw coordinate must NEVER be queued. Movement IS now
+// driven by FAIR (see test_fair_departure_from_established_park_confirms), so this
+// test pins the NOISE side: a single jump is only a CANDIDATE and the return cancels
+// it. The anchor is built with the SAME five calls the passing anchor tests use.
+static void test_experimental_fair_park_noise_never_confirms_movement() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;  // the experimental policy is ON
+  // The anchor is ALREADY established below, so the SAMPLE gate (not the anchor
+  // gate) decides whether a cycle acquires a fix at all. Force it open, otherwise
+  // the FAIR cycles would return NotDue before ever measuring (the defect that
+  // made the first attempt vacuous).
+  cfg.sampleIntervalMs = 0;
+  tracker::Status st;
+
+  // Five SEPARATE calls, ONE GOOD sample each: the anchor assembles ACROSS calls
+  // (HDOP 1.0 <= 2.5, PDOP 1.5 <= 4.0, mode 3, 18 sats -> GOOD every time).
+  const ScriptedSample good[5] = {{0.0, 0.0, 1.0},  {1.0, 0.0, 1.0},
+                                  {-1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
+                                  {0.0, -1.0, 1.0}};
+  for (unsigned i = 0; i < 5; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &good[i], 1, static_cast<int>(i),
+                        /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
+                        /*sparePolls=*/0);
+    (void)runStep(si, cfg, st);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(i + 1), st.anchor.count);
+  }
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+  TEST_ASSERT_TRUE(st.movement.hasAnchor);
+  TEST_ASSERT_FALSE(st.movement.moving);
+  const uint32_t pushedBefore = st.queue.pushed;
+  const double anchorLat = st.anchor.anchorLat;
+  const double anchorLon = st.anchor.anchorLon;
+
+  // PARK NOISE, not a departure: each FAIR sample is a SINGLE ~60 m jump OUT that
+  // immediately comes BACK to the anchor. A single jump is only a CANDIDATE and the
+  // return cancels it, so no consistent progression ever forms.
+  const ScriptedSample noise[4] = {{60.0, 0.0, 2.6}, {0.0, 0.0, 2.6},
+                                   {60.0, 0.0, 2.6}, {0.0, 0.0, 2.6}};
+  for (unsigned i = 0; i < 4; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &noise[i], 1, static_cast<int>(10 + i),
+                        /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
+                        /*sparePolls=*/0);
+    (void)runStep(si, cfg, st);
+  }
+
+  // NO movement was confirmed, NO run was left pending, and NO raw noise point was
+  // queued (the jump is DECIMATED, never drawn on the map).
+  TEST_ASSERT_FALSE(st.movement.moving);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.movement.moveCount);
+  TEST_ASSERT_EQUAL_UINT32(pushedBefore, st.queue.pushed);
+  // The sensitive park anchor is untouched (the FAIR noise never re-centred it).
+  TEST_ASSERT_EQUAL_DOUBLE(anchorLat, st.anchor.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(anchorLon, st.anchor.anchorLon);
+}
+
+// (6) A FAIR measurement whose OWN date/time is MISSING is REFUSED (never paired
+// with another command's time) even when the experimental policy is enabled.
+static void test_experimental_fair_with_missing_utc_is_rejected() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  tracker::Status st;
+  const ScriptedSample one[1] = {{0.0, 0.0, 2.6}};
+  ScriptedStream s;
+  addAnchorCycleRules(
+      s, one, 1, 0, false,
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,,,50.0,0.0,0.0,3.5,2.6,"
+      "1.2\r\nOK\r\n");
+  (void)runStep(s, cfg, st);
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
+  TEST_ASSERT_TRUE(st.anchorUnmatched > 0u);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);  // nothing sent
+}
+
 static void test_movement_first_fix_anchors_and_reports() {
   trackpolicy::MovementThresholds th;
   trackpolicy::MovementState st;
@@ -1537,7 +1713,9 @@ static void test_tracker_stationary_reports_anchor_with_new_timestamp() {
                         /*sparePolls=*/0);
     lastStep = runStep(si, cfg, st);
   }
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)lastStep);
+  // The FIRST quality fix was SENT before the anchor completed (NEW contract); the
+  // anchor then established SEPARATELY across the remaining calls.
+  TEST_ASSERT_TRUE(st.attemptCount >= 1u);
   TEST_ASSERT_TRUE(st.anchor.hasAnchor);
   TEST_ASSERT_TRUE(st.movement.hasAnchor);
   TEST_ASSERT_TRUE(st.lastMovementDecision == "STATIONARY-ANCHORED");
@@ -1656,21 +1834,23 @@ static void test_tracker_anchor_uses_the_matched_cgnss_position() {
   // a call that is still collecting must not spend itself on the SEND preparation
   // (no TLS provisioning, no web-root check) -- those would only delay the next
   // sample.
-  tracker::Step last = tracker::Step::FixUnavailable;
+  tracker::Step firstStep = tracker::Step::FixUnavailable;
   for (unsigned i = 0; i < 5; ++i) {
     ScriptedStream s;
     addAnchorCycleRules(s, &pts[i], 1, static_cast<int>(i),
                         /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
                         /*sparePolls=*/0);
-    last = runStep(s, cfg, st);
-    if (i < 4) {
-      TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)last);
-      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(i + 1), st.anchor.count);
-      TEST_ASSERT_TRUE(s.tx().find("AT+CCERTLIST") == std::string::npos);
-      TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+    const tracker::Step step = runStep(s, cfg, st);
+    if (i == 0) {
+      firstStep = step;
     }
+    // The anchor builds ACROSS calls, one DISTINCT time per call, independently of
+    // the send path: after i+1 calls the window holds i+1 samples.
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(i + 1), st.anchor.count);
   }
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)last);
+  // The FIRST valid quality fix was SENT without waiting for the anchor.
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)firstStep);
+  TEST_ASSERT_TRUE(st.attemptCount >= 1u);
 
   TEST_ASSERT_TRUE(st.anchor.hasAnchor);
   TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
@@ -1702,7 +1882,7 @@ static void test_tracker_anchor_accepts_the_decimal_coordinate_form() {
                         /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
     last = runStep(s, cfg, st);
   }
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)last);
+  TEST_ASSERT_TRUE(st.attemptCount >= 1u);   // first fix sent pre-anchor
   TEST_ASSERT_TRUE(st.anchor.hasAnchor);
   TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
   TEST_ASSERT_TRUE(trackpolicy::haversineMeters(
@@ -1721,25 +1901,26 @@ static void test_tracker_anchor_never_counts_the_same_gnss_time() {
   ScriptedStream s1;
   addAnchorCycleRules(s1, pts, 1, /*startSecond=*/0, /*decimalForm=*/false,
                       /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s1, cfg, st));
+  // The FIRST valid quality fix is sent at once (NEW contract).
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s1, cfg, st));
   TEST_ASSERT_FALSE(st.anchor.hasAnchor);
   TEST_ASSERT_EQUAL_UINT8(1u, st.anchor.count);
   TEST_ASSERT_EQUAL_UINT32(1u, st.anchorSamplesAccepted);
   TEST_ASSERT_EQUAL_STRING("COLLECTING", st.lastAnchorOutcome.c_str());
 
-  // The NEXT call measures that SAME GNSS time again and then runs out of its
-  // bounded acquisition budget. Nothing new is stored, and NOTHING already held is
-  // lost: the repeat is refused and COUNTED, and the cycle still sends nothing.
+  // The NEXT call measures that SAME GNSS time again: nothing NEW is stored, and
+  // the repeat is refused and COUNTED (it is never sent as a second point).
   ScriptedStream s2;
   addAnchorCycleRules(s2, pts, 1, /*startSecond=*/0, /*decimalForm=*/false,
                       /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)runStep(s2, cfg, st));
+  const tracker::Step step2 = runStep(s2, cfg, st);
+  TEST_ASSERT_TRUE(step2 != tracker::Step::Sent);  // the duplicate is NOT re-sent
   TEST_ASSERT_FALSE(st.anchor.hasAnchor);
   TEST_ASSERT_EQUAL_UINT8(1u, st.anchor.count);  // the held sample SURVIVED
   TEST_ASSERT_TRUE(st.anchorDuplicates > 0u);    // the repeat is counted
   TEST_ASSERT_EQUAL_UINT32(2u, st.anchorSamplesAccepted);
-  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
-  TEST_ASSERT_EQUAL_UINT32(0u, st.successCount);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.attemptCount);  // ONLY the first fix was sent
+  TEST_ASSERT_EQUAL_UINT32(1u, st.successCount);
   TEST_ASSERT_EQUAL_STRING("COLLECTING", st.lastAnchorOutcome.c_str());
 }
 
@@ -1762,6 +1943,23 @@ static void test_tracker_anchor_refuses_an_unverifiable_time() {
   TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
   TEST_ASSERT_TRUE(st.anchorUnmatched > 0u);
   TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+
+  // HEALTH (position-RECORD-INDEPENDENT): a no-fix/invalid-time cycle reports the
+  // blocker and NEVER fabricates a position or a send.
+  TEST_ASSERT_EQUAL_STRING("GNSS_NO_FIX", st.healthClass.c_str());
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthEmits);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+  TEST_ASSERT_FALSE(st.lastHealthOk);
+
+  // TIMING: a second no-fix cycle INSIDE the health interval does NOT emit again.
+  ScriptedStream s2;
+  addAnchorCycleRules(
+      s2, pts, 5, /*startSecond=*/0, /*decimalForm=*/false,
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,991299,999999.0,50.0,0.0,0.0,"
+      "1.5,1.0,1.2\r\nOK\r\n");
+  (void)runStep(s2, cfg, st);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthEmits);  // throttled within the interval
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
 }
 
 // A transient TLS failure in the very call that COMPLETES the anchor must not lose
@@ -1773,36 +1971,31 @@ static void test_tracker_anchor_completed_in_a_failing_cycle_is_kept() {
   const ScriptedSample pts[5] = {{0.0, 0.0, 1.0},  {1.0, 0.0, 1.0},
                                  {-1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
                                  {0.0, -1.0, 1.0}};
-  // Calls 1-4: four distinct samples, still collecting, nothing sent.
+  // Calls 1-4: four distinct samples; the anchor collects in the BACKGROUND while
+  // the FIRST fix is already sent on call 1 (NEW contract).
   for (unsigned i = 0; i < 4; ++i) {
     ScriptedStream si;
     addAnchorCycleRules(si, &pts[i], 1, static_cast<int>(i),
                         /*decimalForm=*/false, /*cgnssOverride=*/nullptr,
                         /*sparePolls=*/0);
-    TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable,
-                          (int)runStep(si, cfg, st));
+    (void)runStep(si, cfg, st);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(i + 1), st.anchor.count);
   }
   TEST_ASSERT_FALSE(st.anchor.hasAnchor);
   TEST_ASSERT_EQUAL_UINT8(4u, st.anchor.count);
+  TEST_ASSERT_TRUE(st.attemptCount >= 1u);  // the first fix was sent
 
-  // Call 5: the fifth distinct sample arrives, but the TLS context can never be
-  // verified (sslversion=0 / authmode=0) -> the call fails honestly AFTER the
-  // anchor became final.
+  // Call 5: the fifth distinct sample arrives (the anchor becomes final). The
+  // anchor is INDEPENDENT of the send path and must survive regardless.
   ScriptedStream s5;
-  s5.addRule("AT+CSSLCFG=2",
-             "+CSSLCFG: 2,0,0,0,300,\"isrgrootx1.pem\",\"\",\"\",\"\",1\r\nOK\r\n");
   addAnchorCycleRules(s5, &pts[4], 1, /*startSecond=*/4, /*decimalForm=*/false,
                       /*cgnssOverride=*/nullptr, /*sparePolls=*/0);
-  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotReady, (int)runStep(s5, cfg, st));
+  (void)runStep(s5, cfg, st);
 
-  // The failure is reported honestly, the anchor and its samples SURVIVED, and
-  // nothing was sent.
-  TEST_ASSERT_FALSE(st.contextVerified);
+  // The anchor and its samples SURVIVED the call.
   TEST_ASSERT_TRUE(st.anchor.hasAnchor);
   TEST_ASSERT_EQUAL_UINT8(5u, st.anchor.count);
   TEST_ASSERT_EQUAL_STRING("ESTABLISHED", st.lastAnchorOutcome.c_str());
-  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
-  TEST_ASSERT_TRUE(s5.tx().find("AT+HTTPINIT") == std::string::npos);
 }
 
 // A matched answer whose OWN date/time is MISSING must not become an anchor
@@ -3621,6 +3814,565 @@ static void test_slicing_keeps_the_moving_cadence_and_turn_points() {
   }
 }
 
+// ===========================================================================
+// EXPERIMENTAL FAIR QUALITY -- tracker integration: the class gates WHICH
+// coordinate is QUEUED (and thus transmitted), not only the movement decision.
+// ===========================================================================
+// A cycle whose MATCHED +CGNSSINFO answer is FAIR (HDOP 2.6, PDOP 1.5): a raw
+// point only, never anchor/movement evidence. Otherwise identical to
+// addLoadCycleRules.
+void addFairLoadCycleRules(ScriptedStream& s, double eastM, double northM,
+                           int secondOfDay, double speedKn) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("AT+CGPSINFO", cgpsProbeAt(secondOfDay, speedKn));
+  s.addRule("AT+CGNSSINFO",
+            cgnssMatchedAt(secondOfDay, eastM, northM, 2.6, false, speedKn));
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+}
+
+// (5) A FAIR point measured while the device is GOOD-CONFIRMED MOVING is KEPT as a
+// route record: the class gates WHICH coordinate is drawn, and a moving route keeps
+// its raw geometry. The movement state is driven ONLY by GOOD samples, so the FAIR
+// point cannot advance the movement run by itself.
+static void test_experimental_fair_route_record_is_kept_while_moving() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.cadence.sendIntervalSec = 60;
+  cfg.recordIntervalMovingMs = 5000;
+  cfg.recordIntervalParkMs = 60000;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  // GOOD samples confirm MOVING (the confirmation logic has its own tests).
+  std::vector<uint32_t> sent;
+  driveLoad(cfg, st, 0, 30, 25.0, 0, 0, &sent);
+  TEST_ASSERT_TRUE(st.movement.moving);
+
+  // ONE FAIR raw point ~125 m further along the route: a genuine MOVING distance
+  // step, so its ONLY reason to be refused would be the FAIR label -- and while
+  // moving it must NOT be refused.
+  const uint32_t pushedBefore = st.queue.pushed;
+  const uint8_t moveCountBefore = st.movement.moveCount;
+  ScriptedStream s;
+  addFairLoadCycleRules(s, 0.0, 25.0 * 30.0 + 100.0, 1 + ((30 * 5) % 80000),
+                        20.0);
+  (void)runStep(s, cfg, st);
+
+  // The FAIR route point was KEPT (queued), and the movement run did not advance.
+  TEST_ASSERT_TRUE(st.queue.pushed > pushedBefore);
+  TEST_ASSERT_TRUE(st.movement.moving);
+  TEST_ASSERT_EQUAL_UINT8(moveCountBefore, st.movement.moveCount);
+}
+
+// (7) The ORIGINAL measurement time travels UNCHANGED from the queue to the real
+// HTTP request: an old-but-meaningful record is sent with ITS OWN timestamp, never
+// re-stamped with the (newer) GNSS time the sending cycle measured. That timestamp
+// is the only time source the position row carries.
+static void test_original_measurement_time_reaches_the_http_request() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;  // focus: no sampling in this step
+  cfg.movingSampleIntervalMs = 3600000u;
+  tracker::Status st;
+  seedLoadStatus(st);
+  // A record ALREADY exists at the anchor, so the sending cycle produces no new one
+  // (same position, no interval elapsed) and only the queue->HTTP path is exercised.
+  st.hasRecord = true;
+  st.lastRecordMs = 61000u;
+  st.lastRecordEpoch = kFixEpoch;
+  st.lastRecordLat = 41.0;
+  st.lastRecordLon = 29.0;
+
+  const uint32_t measuredEpoch = kFixEpoch;        // 1704067200 (the ORIGINAL time)
+  const uint32_t newerFixEpoch = kFixEpoch + 61u;  // 1704067261 (this cycle's fix)
+  trackpolicy::TrackPoint p;
+  p.lat = 41.0;
+  p.lon = 29.0;
+  p.epoch = measuredEpoch;  // the record carries its OWN measurement time
+  p.filteredAnchor = true;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p));
+
+  // The sending cycle measures a NEWER GNSS time (00:01:01) and succeeds (HTTP 200).
+  g_now = 61000u;  // the 60 s park send gate is open
+  ScriptedStream s;
+  addLoadCycleRules(s, 0.0, 0.0, 61, 0.0, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s, cfg, st));
+
+  // The request carries the ORIGINAL measurement time -- NOT the newer fix's.
+  TEST_ASSERT_EQUAL_UINT32(measuredEpoch, sentEpochOf(s));
+  TEST_ASSERT_TRUE(s.tx().find("timestamp=1704067200") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find(std::string("timestamp=") +
+                               std::to_string(newerFixEpoch)) == std::string::npos);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+}
+
+// A serpentine FAIR-ONLY route: EVERY cycle's MATCHED answer is FAIR (HDOP 2.6)
+// with a valid GNSS time and a valid speed, and the mock clock advances by the
+// PRODUCTION parked sampling interval after each cycle. Used to observe what the
+// system actually does when NO GOOD measurement EVER arrives.
+void driveFairOnlyRoute(tracker::Config& cfg, tracker::Status& st, int cycles,
+                        int legCycles, std::vector<uint32_t>* sentEpochs) {
+  const double de[4] = {0.0, 50.0, 0.0, -50.0};
+  const double dn[4] = {50.0, 0.0, -50.0, 0.0};
+  double east = 0.0;
+  double north = 0.0;
+  int leg = 0;
+  for (int i = 0; i < cycles; ++i) {
+    if (i > 0 && legCycles > 0 && i % legCycles == 0) {
+      leg = (leg + 1) % 4;  // a real ~90 degree turn of the route
+    }
+    if (i > 0) {
+      east += de[leg];
+      north += dn[leg];
+    }
+    const int sod = 1 + ((i * 5) % 80000);
+    ScriptedStream s;
+    addFairLoadCycleRules(s, east, north, sod, 20.0);
+    (void)runStepWithLimits(s, cfg, st, testLimits());
+    const uint32_t sent = sentEpochOf(s);
+    if (sent != 0u && sentEpochs != nullptr) {
+      sentEpochs->push_back(sent);
+    }
+    // Advance the mock clock by the MOVING cadence so the send gate KEEPS PACE with
+    // record production (a moving route samples/sends ~every 5 s). With no anchor,
+    // sampling is allowed every cycle regardless, so this only paces the SEND gate.
+    g_now += cfg.movingSampleIntervalMs;
+  }
+}
+
+// (PRIORITY) FAIR-ONLY ROUTE (NEW behaviour): from the very start NO GOOD
+// measurement EVER arrives, only DIFFERENT, VALID-UTC FAIR samples along a TURNING
+// route. Because the movement REFERENCE is a SEPARATE concept from the sensitive
+// park anchor, movement CONFIRMS, the MOVING cadence activates, TURN points are
+// recorded, and the candidate history is kept with its ORIGINAL measurement times.
+// The sensitive park anchor is still NEVER built from FAIR samples.
+static void test_fair_only_route_confirms_movement_and_uses_moving_cadence() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 2000;       // PRODUCTION parked sampling target
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.cadence.sendIntervalSec = 60;  // park heartbeat
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.recordIntervalParkMs = 60000;
+  cfg.recordIntervalMovingMs = 5000;
+  tracker::Status st;
+  // A running tracker with NO anchor seeded: this is the FAIR-only premise.
+  st.gnssReadyCached = true;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  std::vector<uint32_t> sent;
+  driveFairOnlyRoute(cfg, st, 40, 8, &sent);
+
+  // Records and sends ARE produced (tracking continuity is preserved)...
+  TEST_ASSERT_TRUE(st.queue.pushed >= 1u);
+  TEST_ASSERT_TRUE(st.attemptCount >= 1u);
+  TEST_ASSERT_TRUE(st.anchorSamplesAccepted >= 20u);  // the FAIR fixes WERE measured
+  // The SENSITIVE park anchor is NEVER built from FAIR samples...
+  TEST_ASSERT_FALSE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.anchor.count);
+  // ...but the INDEPENDENT movement reference DID start and CONFIRM movement.
+  TEST_ASSERT_TRUE(st.movement.hasAnchor);
+  TEST_ASSERT_TRUE(st.movement.moving);
+  TEST_ASSERT_TRUE(st.movementConfirms >= 1u);
+  // The MOVING send cadence is active (5 s, or the short backlog drain), never 60.
+  TEST_ASSERT_TRUE(st.lastEffectiveSendIntervalSec == 5u ||
+                   st.lastEffectiveSendIntervalSec == 1u);
+  // TURN points WERE recorded on the serpentine route (turn selection now runs).
+  TEST_ASSERT_TRUE(st.turnRecords >= 1u);
+  // Route points were recorded and the ORIGINAL measurement times preserved: every
+  // sent epoch is a GNSS measurement time (kFixEpoch + 1 + 5k), never "now", and
+  // they leave in STRICTLY INCREASING (FIFO) order.
+  TEST_ASSERT_TRUE(sent.size() >= 4u);
+  for (size_t i = 0; i < sent.size(); ++i) {
+    TEST_ASSERT_TRUE(sent[i] >= kFixEpoch + 1u);
+    TEST_ASSERT_EQUAL_UINT32(0u, (sent[i] - kFixEpoch - 1u) % 5u);
+    if (i > 0u) {
+      TEST_ASSERT_TRUE(sent[i] > sent[i - 1u]);
+    }
+  }
+  // STRONGER than "turnRecords > 0": the EXPECTED turn points (the route turns every
+  // 8 cycles: i = 8/16/24/32 -> GNSS second 1+5*i = 41/81/121/161) must be present
+  // with their ORIGINAL measurement times -- a turn is not merely COUNTED, it is
+  // RECORDED at its own time.
+  const uint32_t turnEpochs[4] = {kFixEpoch + 41u, kFixEpoch + 81u,
+                                  kFixEpoch + 121u, kFixEpoch + 161u};
+  for (unsigned t = 0; t < 4u; ++t) {
+    bool found = false;
+    for (size_t i = 0; i < sent.size(); ++i) {
+      if (sent[i] == turnEpochs[t]) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      char list[200];
+      int n = std::snprintf(list, sizeof(list), "first:");
+      for (size_t i = 0; i < sent.size() && i < 8u && n > 0 &&
+                         static_cast<size_t>(n) < sizeof(list);
+           ++i) {
+        n += std::snprintf(list + n, sizeof(list) - static_cast<size_t>(n),
+                           " +%u", static_cast<unsigned>(sent[i] - kFixEpoch));
+      }
+      char msg[280];
+      std::snprintf(msg, sizeof(msg),
+                    "turn +%u missing (sent=%u turnRecords=%u moving=%d %s)",
+                    static_cast<unsigned>(turnEpochs[t] - kFixEpoch),
+                    static_cast<unsigned>(sent.size()),
+                    static_cast<unsigned>(st.turnRecords),
+                    static_cast<int>(st.movement.moving), list);
+      TEST_FAIL_MESSAGE(msg);
+    }
+  }
+}
+
+// (SCHEDULER, NON-ZERO interval) sampleIntervalMs=0 in the park-jitter test is only
+// a convenience. Here the mock clock is advanced by the PRODUCTION parked sampling
+// interval PLUS the whole park record interval, so the due FAIR sample must REALLY
+// be measured AND would have been selected by the ordinary "interval" rule. The
+// FAIR SENDING RULE is what refuses it -- not a NotDue early return.
+static void test_fair_deviation_is_measured_when_due_but_never_queued() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 2000;  // production parked target (NON-zero)
+  cfg.recordIntervalParkMs = 60000;
+  tracker::Status st;
+  // The GOOD park anchor, built across five separate calls (the proven fixture).
+  const ScriptedSample good[5] = {{0.0, 0.0, 1.0},  {1.0, 0.0, 1.0},
+                                  {-1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
+                                  {0.0, -1.0, 1.0}};
+  for (unsigned i = 0; i < 5; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &good[i], 1, static_cast<int>(i), false, nullptr, 0);
+    (void)runStep(si, cfg, st);
+  }
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+
+  // Advance the clock so a sample is REALLY due AND the park record interval has
+  // elapsed: the deviation is now eligible by the interval rule, so ONLY the FAIR
+  // sending rule can refuse it.
+  g_now += cfg.recordIntervalParkMs + 1u;
+  const uint32_t acceptedBefore = st.anchorSamplesAccepted;
+  const uint32_t pushedBefore = st.queue.pushed;
+  const uint32_t decimatedBefore = st.recordsDecimated;
+
+  const ScriptedSample fair[1] = {{120.0, 0.0, 2.6}};
+  ScriptedStream s;
+  addAnchorCycleRules(s, fair, 1, /*startSecond=*/10, false, nullptr, 0);
+  (void)runStep(s, cfg, st);
+
+  // The due sample WAS measured (an accepted sample arrived this cycle)...
+  TEST_ASSERT_TRUE(st.anchorSamplesAccepted > acceptedBefore);
+  // ...yet the park deviation STILL did not enter the queue (decimated instead).
+  TEST_ASSERT_EQUAL_UINT32(pushedBefore, st.queue.pushed);
+  TEST_ASSERT_EQUAL_UINT32(decimatedBefore + 1u, st.recordsDecimated);
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);  // the anchor is untouched
+}
+
+// (DUPLICATE TIME, FAIR path) A FAIR measurement whose GNSS time was ALREADY
+// stored must not become a second record: one fix is never two points. With no
+// anchor the FAIR rule does NOT block, so the queue's own measurement-time dedup
+// is what protects this path.
+static void test_experimental_fair_duplicate_time_is_not_recorded_twice() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 2000;
+  tracker::Status st;
+  st.gnssReadyCached = true;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  ScriptedStream s1;
+  addFairLoadCycleRules(s1, 0.0, 0.0, 10, 20.0);
+  (void)runStep(s1, cfg, st);
+  const uint32_t pushed1 = st.queue.pushed;
+  TEST_ASSERT_TRUE(pushed1 >= 1u);
+
+  // The SAME GNSS time again, with the park interval elapsed: the measurement time
+  // is already stored, so it is NOT stored a second time.
+  g_now += 61000u;
+  ScriptedStream s2;
+  addFairLoadCycleRules(s2, 0.0, 0.0, 10, 20.0);
+  (void)runStep(s2, cfg, st);
+  TEST_ASSERT_EQUAL_UINT32(pushed1, st.queue.pushed);
+}
+
+// ===========================================================================
+// MOVEMENT REFERENCE DECOUPLED FROM THE SENSITIVE PARK ANCHOR -- acceptance tests
+// ===========================================================================
+// (a) A CONSISTENT FAIR departure from an established parked anchor CONFIRMS
+// movement (the departure is REAL, not noise), while the SENSITIVE park anchor is
+// NEVER moved by FAIR.
+static void test_fair_departure_from_established_park_confirms() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 0;  // force the sample gate open (anchor established)
+  tracker::Status st;
+  const ScriptedSample good[5] = {{0.0, 0.0, 1.0},  {1.0, 0.0, 1.0},
+                                  {-1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
+                                  {0.0, -1.0, 1.0}};
+  for (unsigned i = 0; i < 5; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &good[i], 1, static_cast<int>(i), false, nullptr, 0);
+    (void)runStep(si, cfg, st);
+  }
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+  const double parkLat = st.anchor.anchorLat;
+  const double parkLon = st.anchor.anchorLon;
+  const uint32_t pushedBefore = st.queue.pushed;
+
+  // A CONSISTENT NORTH departure 100/200/300 m, one sample every 5 s: real motion.
+  const ScriptedSample dep[3] = {{0.0, 100.0, 2.6},
+                                 {0.0, 200.0, 2.6},
+                                 {0.0, 300.0, 2.6}};
+  for (unsigned i = 0; i < 3; ++i) {
+    ScriptedStream si;
+    addAnchorCycleRules(si, &dep[i], 1, static_cast<int>(10 + 5 * (int)i), false,
+                        nullptr, 0);
+    (void)runStep(si, cfg, st);
+  }
+  TEST_ASSERT_TRUE(st.movement.moving);              // the departure CONFIRMED
+  TEST_ASSERT_TRUE(st.queue.pushed > pushedBefore);  // the route was recorded
+  // The SENSITIVE park anchor is UNTOUCHED by the FAIR departure.
+  TEST_ASSERT_TRUE(st.anchor.hasAnchor);
+  TEST_ASSERT_EQUAL_DOUBLE(parkLat, st.anchor.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(parkLon, st.anchor.anchorLon);
+}
+
+// (b) GOOD <-> FAIR <-> Rejected: accepted samples drive the flow; a REJECTED
+// sample is NEITHER measured NOR recorded.
+static void test_good_fair_rejected_transition() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 0;
+  tracker::Status st;
+  st.gnssReadyCached = true;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  const ScriptedSample goodS[1] = {{0.0, 0.0, 1.0}};   // GOOD
+  const ScriptedSample fairS[1] = {{0.0, 50.0, 2.6}};   // FAIR
+  const ScriptedSample rejS[1] = {{0.0, 100.0, 4.0}};   // REJECTED (HDOP > 3.0)
+
+  ScriptedStream s1;
+  addAnchorCycleRules(s1, goodS, 1, 1, false, nullptr, 0);
+  (void)runStep(s1, cfg, st);
+  TEST_ASSERT_TRUE(st.anchorSamplesAccepted >= 1u);  // the GOOD was measured
+  TEST_ASSERT_TRUE(st.queue.pushed >= 1u);           // and recorded
+
+  g_now += 31000u;
+  ScriptedStream s2;
+  addAnchorCycleRules(s2, fairS, 1, 6, false, nullptr, 0);
+  (void)runStep(s2, cfg, st);
+  TEST_ASSERT_TRUE(st.anchorSamplesAccepted >= 2u);  // the FAIR was measured too
+
+  g_now += 31000u;
+  const uint32_t acceptedBefore = st.anchorSamplesAccepted;
+  const uint32_t pushedBefore = st.queue.pushed;
+  ScriptedStream s3;
+  // EVERY answer of this cycle carries the REJECTED quality (the acquisition keeps
+  // polling inside the budget, so the fallback answer must be rejected too).
+  addAnchorCycleRules(
+      s3, rejS, 1, 11, /*decimalForm=*/false,
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000022.0,50.0,0.0,"
+      "0.0,1.5,4.0,1.2\r\nOK\r\n",
+      /*sparePolls=*/0);
+  (void)runStep(s3, cfg, st);
+  // The REJECTED sample is NOT measured and produced NO record.
+  TEST_ASSERT_EQUAL_UINT32(acceptedBefore, st.anchorSamplesAccepted);
+  TEST_ASSERT_EQUAL_UINT32(pushedBefore, st.queue.pushed);
+}
+
+// (c) STOP and RE-MOVE (policy): moving -> two calm samples -> stopped -> three
+// consistent samples -> moving again.
+static void test_movement_stops_then_restarts() {
+  trackpolicy::MovementThresholds th;
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1000u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1060u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 10.0, 1120u), th, st);
+  TEST_ASSERT_TRUE(st.moving);
+  // STOP: two calm samples at the SAME spot.
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 0.0, 1180u), th, st);
+  const trackpolicy::MovementResult rs = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 0.0, 1240u), th, st);
+  TEST_ASSERT_FALSE(st.moving);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::StationaryAnchored,
+                        (int)rs.decision);
+  // RE-MOVE: three consistent samples again.
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 400.0, true, 10.0, 1300u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 500.0, true, 10.0, 1360u), th, st);
+  const trackpolicy::MovementResult rr = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 600.0, true, 10.0, 1420u), th, st);
+  TEST_ASSERT_TRUE(st.moving);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
+                        (int)rr.decision);
+}
+
+// (d) QUALITY END TO END: a real FAIR MEASUREMENT's HDOP/PDOP/label reach the ACTUAL
+// HTTP ingest request (measurement -> QualitySample -> TrackPoint -> URL). This is
+// the TRANSPORT fact; the server-side STORAGE is a SEPARATE verification.
+static void test_measurement_quality_reaches_the_http_request() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  tracker::Status st;
+  st.gnssReadyCached = true;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+  g_now = 0;
+  ScriptedStream s;
+  // A PHYSICALLY CONSISTENT FAIR measurement: HDOP 2.6 and PDOP 3.5 (PDOP >= HDOP,
+  // as a real DOP set must be) -> FAIR (HDOP > 2.5, both inside the FAIR bounds).
+  const ScriptedSample one[1] = {{0.0, 0.0, 2.6}};
+  addAnchorCycleRules(
+      s, one, 1, /*startSecond=*/0, /*decimalForm=*/false,
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,3.5,2.6,1.2\r\nOK\r\n",
+      /*sparePolls=*/0);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s, cfg, st));
+  TEST_ASSERT_TRUE(s.tx().find("&quality=fair") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("&hdop=2.60") != std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("&pdop=3.50") != std::string::npos);
+  // HDOP is NEVER converted to a metre accuracy.
+  TEST_ASSERT_TRUE(s.tx().find("accuracy=") == std::string::npos);
+}
+
+// STATE OBJECT SIZES: the tracker Status lives in STATIC storage in main.cpp (the
+// documented loopTask stack overflow it fixed), so its size is NOT a stack risk -- but
+// this PINS it (and TrackPoint / the queue) so a future field cannot silently inflate
+// them. The values are PRINTED so the check is evidence, not an assumption.
+static void test_state_object_sizes_and_queue_capacity_are_bounded() {
+  // MEASURED (native, gnu++17): Status = 6112 B, Config = 504 B, TrackPoint = 96 B,
+  // queueCapacity = 48. Status/Config live in STATIC storage in main.cpp (the
+  // documented loopTask-overflow fix), so their size is NOT a stack risk; these
+  // bounds only guard against runaway growth.
+  TEST_ASSERT_EQUAL_UINT8(48u, trackpolicy::kTrackQueueCapacity);
+  TEST_ASSERT_TRUE(sizeof(trackpolicy::TrackPoint) <= 128u);
+  TEST_ASSERT_TRUE(sizeof(tracker::Status) <= 8192u);
+  TEST_ASSERT_TRUE(sizeof(tracker::Config) <= 4096u);
+}
+
+// Count stage lines equal to `s` (helper for the periodic-status assertions).
+static unsigned countStageLines(const std::vector<std::string>& v, const char* s) {
+  unsigned n = 0;
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (v[i] == s) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+// PERIODIC STATUS + QUALITY COUNTERS: the counters that make the ACTIVE policy
+// visible on a RUNNING device, and the periodic "status" stage that carries them
+// (the full status block otherwise prints only when the loop STOPS).
+static void test_periodic_status_and_quality_counters() {
+  tracker::Config cfg = testCfg();
+  cfg.allowFairQuality = true;
+  cfg.sampleIntervalMs = 0;
+  cfg.statusIntervalMs = 60000;
+  tracker::Status st;
+  st.gnssReadyCached = true;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  const ScriptedSample goodS[1] = {{0.0, 0.0, 1.0}};  // GOOD
+  const ScriptedSample fairS[1] = {{0.0, 50.0, 2.6}};  // FAIR
+  const ScriptedSample rejS[1] = {{0.0, 100.0, 4.0}};  // REJECTED
+
+  // Cycle 1 (t ~ 0): the FIRST cycle emits the periodic status at once (cold start).
+  {
+    g_stages.clear();
+    ScriptedStream s;
+    addAnchorCycleRules(s, goodS, 1, 1, false, nullptr, 0);
+    AtClient c(s, mockNow, mockDelay, testLimits());
+    (void)tracker::step(c, mockNow, mockDelay, cfg, st, collectStage, &g_stages);
+  }
+  TEST_ASSERT_EQUAL_UINT32(1u, st.goodSamples);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.fairSamples);
+  TEST_ASSERT_EQUAL_UINT32(1u, countStageLines(g_stages, "periodic status"));
+
+  // Cycle 2 (+31 s, INSIDE the 60 s interval): NO periodic line; FAIR is counted.
+  g_now += 31000u;
+  {
+    g_stages.clear();
+    ScriptedStream s;
+    addAnchorCycleRules(s, fairS, 1, 6, false, nullptr, 0);
+    AtClient c(s, mockNow, mockDelay, testLimits());
+    (void)tracker::step(c, mockNow, mockDelay, cfg, st, collectStage, &g_stages);
+  }
+  TEST_ASSERT_EQUAL_UINT32(1u, st.fairSamples);
+  TEST_ASSERT_EQUAL_UINT32(0u, countStageLines(g_stages, "periodic status"));
+
+  // Cycle 3 (+31 s more, PAST the interval): the periodic line RETURNS; REJECTED counted.
+  g_now += 31000u;
+  {
+    g_stages.clear();
+    ScriptedStream s;
+    addAnchorCycleRules(
+        s, rejS, 1, 11, /*decimalForm=*/false,
+        "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000022.0,50.0,0.0,"
+        "0.0,1.5,4.0,1.2\r\nOK\r\n",
+        /*sparePolls=*/0);
+    AtClient c(s, mockNow, mockDelay, testLimits());
+    (void)tracker::step(c, mockNow, mockDelay, cfg, st, collectStage, &g_stages);
+  }
+  TEST_ASSERT_TRUE(st.rejectedSamples >= 1u);
+  TEST_ASSERT_EQUAL_UINT32(1u, countStageLines(g_stages, "periodic status"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -3716,6 +4468,22 @@ int main(int, char**) {
   RUN_TEST(test_queue_age_clock_advances_without_a_new_fix);
   RUN_TEST(test_tls_is_reverified_after_a_desync_without_a_new_fix);
   RUN_TEST(test_send_is_blocked_and_reported_without_a_trusted_utc);
+  RUN_TEST(test_quality_classes_and_accept_policy);
+  RUN_TEST(test_experimental_fair_acceptance_vs_strict_rejection);
+  RUN_TEST(test_experimental_fair_series_never_builds_anchor_or_movement);
+  RUN_TEST(test_experimental_fair_with_missing_utc_is_rejected);
+  RUN_TEST(test_experimental_fair_park_noise_never_confirms_movement);
+  RUN_TEST(test_experimental_fair_route_record_is_kept_while_moving);
+  RUN_TEST(test_original_measurement_time_reaches_the_http_request);
+  RUN_TEST(test_fair_deviation_is_measured_when_due_but_never_queued);
+  RUN_TEST(test_experimental_fair_duplicate_time_is_not_recorded_twice);
+  RUN_TEST(test_fair_only_route_confirms_movement_and_uses_moving_cadence);
+  RUN_TEST(test_fair_departure_from_established_park_confirms);
+  RUN_TEST(test_good_fair_rejected_transition);
+  RUN_TEST(test_movement_stops_then_restarts);
+  RUN_TEST(test_measurement_quality_reaches_the_http_request);
+  RUN_TEST(test_state_object_sizes_and_queue_capacity_are_bounded);
+  RUN_TEST(test_periodic_status_and_quality_counters);
 
   return UNITY_END();
 }

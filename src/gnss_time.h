@@ -5,6 +5,7 @@
 #include <string>
 
 #include "at_client.h"
+#include "track_policy.h"
 
 // ---------------------------------------------------------------------------
 // Trusted UTC from the device GNSS (Arduino-free, host-testable).
@@ -51,9 +52,13 @@ struct QualitySample {
   double longitude = 0.0;
   uint32_t epoch = 0;
   double hdop = 0.0;   // 0 = the answer carried no usable HDOP
+  double pdop = 0.0;   // 0 = the answer carried no usable PDOP (carried END TO END)
   int fixMode = -1;    // 3 = 3D (documented encoding)
   int satsUsed = -1;
   bool timeFromCgnss = false;  // the UTC came from the SAME CGNSSINFO answer
+  // The POLICY label of THIS sample (never a metre accuracy). Only Good may build/
+  // move the sensitive park anchor; a Fair sample is an EXPERIMENTAL label.
+  trackpolicy::QualityClass qualityClass = trackpolicy::QualityClass::Good;
 };
 
 struct Plan {
@@ -99,6 +104,12 @@ struct Plan {
   int    qualityMinSats = 6;        // total satellites used >= 6
   double qualityMaxHdop = 2.5;
   double qualityMaxPdop = 4.0;
+  // EXPERIMENTAL FAIR tier. The STRICT default (qualityAllowFair=false) reproduces
+  // the original single hard GOOD gate EXACTLY; the fair bounds are only consulted
+  // when the caller explicitly opts in.
+  bool   qualityAllowFair = false;
+  double qualityFairMaxHdop = 3.0;
+  double qualityFairMaxPdop = 6.0;
 
   // How many MATCHED quality samples ONE bounded acquisition should collect.
   // The DEFAULT (1) preserves the original single-fix behaviour used by the
@@ -133,6 +144,16 @@ struct Plan {
   // needs the position (the track test); the coordinates are then copied into
   // Result::fix and are never logged by this module.
   bool captureFix = false;
+
+  // OPT-IN no-fix CROSS-CHECK (DIAGNOSTIC ONLY). While AT+CGPSINFO keeps
+  // answering "no fix", this asks the SEPARATE AT+CGNSSINFO command -- bounded
+  // and rate limited -- and emits ONE coordinate-free comparison line per probe
+  // (terminal result / fix state / satellites / DOP). It changes NOTHING in the
+  // position, time, quality-gate or send paths: no coordinate, time or quality
+  // from this probe is ever used. DEFAULT false (existing behaviour unchanged).
+  bool     noFixCgnssProbe = false;
+  uint32_t noFixCgnssProbeIntervalMs = 30000;  // >= this between two probes
+  uint8_t  maxNoFixCgnssProbes = 10;           // hard cap per bounded call
 };
 
 // An opt-in snapshot of the FIRST validated fix. Coordinates are filled in ONLY
@@ -149,6 +170,15 @@ struct FixSnapshot {
   double courseDeg = 0.0;
   bool altitudeValid = false;
   double altitudeM = 0.0;
+  // MEASUREMENT quality carried with the point (measurement -> queue -> HTTP).
+  // Set ONLY when the snapshot is a REAL measurement (not a park-anchor copy).
+  // hdop/pdop are DOP values (dimensionless), NEVER a metre accuracy.
+  bool qualityValid = false;
+  double hdop = 0.0;      // 0 = unknown (never converted to a metre accuracy)
+  double pdop = 0.0;      // 0 = unknown
+  // -1 = unknown, else the integer value of trackpolicy::QualityClass
+  // (0 = Good, 1 = Fair, 2 = Rejected).
+  int qualityClass = -1;
 };
 
 struct Result {
@@ -168,6 +198,8 @@ struct Result {
   // Position QUALITY (coordinate-free, from AT+CGNSSINFO): the LAST fix evaluated.
   uint32_t qualityAcceptedCount = 0;  // fixes that passed the quality gate
   uint32_t qualityRejected = 0;       // fixes rejected by the quality gate
+  uint32_t goodAcceptedCount = 0;     // accepted samples labelled GOOD
+  uint32_t fairAcceptedCount = 0;     // accepted samples labelled FAIR (experimental)
   int lastFixMode = -1;               // 0/1 no fix, 2 = 2D, 3 = 3D
   int lastSats = -1;                  // total satellites used
   double lastPdop = -1.0;             // -1 = not recognised
@@ -218,6 +250,19 @@ struct Result {
   std::string readinessText;    // short "ready (...)" / "NOT ready (...)" summary
   uint32_t maxErrorStreak = 0;  // longest run of CONSECUTIVE poll terminal ERRORs
   bool errorStorm = false;      // the poll stopped early on repeated ERRORs
+
+  // --- OPT-IN no-fix CROSS-CHECK diagnostics (coordinate-free) --------------
+  // Populated ONLY when Plan::noFixCgnssProbe is true. While AT+CGPSINFO keeps
+  // answering "no fix", the SEPARATE AT+CGNSSINFO command is asked (bounded and
+  // rate limited) so the log can tell "+CGPSINFO no-fix" apart from "+CGNSSINFO
+  // sees a fix". This NEVER feeds the position/time paths: NO coordinate, NO
+  // time and NO quality from this probe is ever used or handed to the caller.
+  uint32_t noFixCgnssProbes = 0;     // AT+CGNSSINFO cross-check probes actually sent
+  uint32_t noFixCgnssWithFix = 0;    // ...whose answer held a validated position
+  int lastNoFixCgnssFixMode = -1;    // last probe's reported fix mode (-1 = none)
+  int lastNoFixCgnssSats = -1;       // last probe's reported SV total (-1 = none)
+  double lastNoFixCgnssPdop = -1.0;  // -1 = DOP not recognised
+  double lastNoFixCgnssHdop = -1.0;  // -1 = DOP not recognised
 
   std::string reason;
 };

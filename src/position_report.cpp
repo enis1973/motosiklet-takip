@@ -128,6 +128,31 @@ bool buildIngestUrl(const Options& opt, const gnsstime::FixSnapshot& fix,
     url += "&altitude=";
     url += fmtFixed(fix.altitudeM, 1);
   }
+  // MEASUREMENT quality carried END TO END (measurement -> queue -> HTTP). These
+  // are DOP values (dimensionless) and a policy label -- NEVER a metre accuracy
+  // (HDOP is NOT converted to accuracy). The official Traccar OsmAnd decoder
+  // (commit 77b4b1354d64dece8a425f8c2a8923a20393b642) reads `hdop` as the standard
+  // HDOP field (Position.KEY_HDOP) and stores ANY other query key as a custom
+  // attribute, so `pdop`/`quality` travel with it too. That the protocol ACCEPTS
+  // these fields is one fact; that OUR server STORES/SHOWS them is verified
+  // SEPARATELY and is never claimed here.
+  if (fix.qualityValid) {
+    if (fix.hdop > 0.0 && finiteValue(fix.hdop)) {
+      url += "&hdop=";
+      url += fmtFixed(fix.hdop, 2);
+    }
+    if (fix.pdop > 0.0 && finiteValue(fix.pdop)) {
+      url += "&pdop=";
+      url += fmtFixed(fix.pdop, 2);
+    }
+    if (fix.qualityClass >= 0) {
+      url += "&quality=";
+      url += (fix.qualityClass ==
+              static_cast<int>(trackpolicy::QualityClass::Fair))
+                 ? "fair"
+                 : "good";
+    }
+  }
 
   outUrl = url;
   reason = "a valid ingest URL was built";

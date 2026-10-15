@@ -3,6 +3,371 @@
 Bu dosya, çalışmanın geçici durum kaydıdır. Amaç, mevcut teşhis iyileştirmelerinin
 son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işaretlenmesidir.
 
+## OTURUM (2026-10-15) — NMEA GSA/DOP parser, dilim durum satırı, anchor kapısı
+
+> Durum: KOD + TEST + DERLEME + KONTROLLÜ CİHAZ. Commit/push YOK. Gerçek
+> koordinat/IMEI/sır yazılmadı.
+
+### Referans örnek karşılaştırması
+- **Canlı kaynak karşılaştırması YAPILDI** (ağ erişimi MEVCUT: `git ls-remote` ve
+  `curl` çalışıyor). LilyGO `LilyGo-Modem-Series` `examples/Traccar/Traccar.ino`
+  (main HEAD `51b988a99740ee0387a70c06bc3bd6ca26eedd69`, 16300 B) ve Waveshare
+  Arduino sayfası (HTTP 200) incelendi. Waveshare örnek V1/V2 bilgisi depoda
+  ([`docs/hardware-verification.md`](docs/hardware-verification.md:147) §5) kayıtlı.
+- **LilyGO Traccar örneğindeki kusurlar (DEVRALINMADI):** satır 57/81 `post_format`
+  içinde `speed=%.2f` alanına **`info.second`** veriliyor (saniye hız sanılıyor);
+  satır 80 `battery_percent = 100` sabit; satır 442
+  `setGPSMode(GNSS_MODE_GPS_GLONASS_GALILEO_BDS)` ile takımyıldız modu YAZILIYOR
+  (bizde belgelenmemiş ayar yazılmaz). Bizim kod bunların hiçbirini yapmaz.
+- Bizim GNSS açılışı (`AT+CGNSSPWR?` → `=1` → READY → CGPSINFO/CGNSSINFO) resmî
+  minimal diziyle AYNI. Örneklerin pin/güç/uyku ayarları Waveshare'e KOPYALANMADI;
+  Traccar örneğindeki `info.second` hız alanı ve sabit pil yüzdesi DEVRALINMADI.
+
+### Yapılan değişiklikler (bu oturum)
+- [`src/parsers.h`](src/parsers.h:314) / [`src/parsers.cpp`](src/parsers.cpp:1293):
+  GGA HDOP + GSA fixType/PDOP/HDOP/VDOP ayrıştırması; **checksum** doğrulama
+  (yanlış `*hh` cümleyi reddeder); opsiyonel NMEA 4.1 system-ID; talker/takımyıldız
+  başına AYRI (ortalama YOK).
+- [`src/diagnostics.cpp`](src/diagnostics.cpp:921): **6h** — aynı oturumda 3 tur
+  `AT+CGNSSINFO` ↔ NMEA GGA/GSA karşılaştırması, monotonik gap ile.
+- [`src/tracker.cpp`](src/tracker.cpp:222): dilim durum satırı görünürlüğü
+  (`statusIntervalMs = max(5000, slice/2)`) — eski `== sliceMs` satırı yutuyordu.
+- Doğrulama: **364/364 native test PASSED**; `-4g` ve `-track` **SUCCESS**;
+  `git diff --check` temiz.
+
+### Cihaz doğrulaması (bu oturum)
+- Teşhis turu: **3/3 DOP uyuşması** — CGNSSINFO ≈ GSA = GGA HDOP (≈27/24), fixMode 3;
+  **yüksek DOP bağımsız ölçümle DESTEKLENDİ**, parser hatası DEĞİL. NMEA maskesi
+  `1,0,1,1,1,0,0,0` (değiştirilmedi).
+- Cihazda kalan imaj: **`esp32-s3-a7670e-4g-track`**.
+
+### UYGULANDI (bu oturum, devam)
+- **Anchor ayrımı (A) UYGULANDI** ([`src/tracker.cpp`](src/tracker.cpp:459)): park
+  anchor'ı yokken artık DÖNÜLMEZ; ilk geçerli, kaliteli ve kendi UTC'si doğrulanmış
+  ölçüm kaydedilir ve gönderilir. Anchor arka planda kendi kurallarıyla birikir.
+  Konum+zaman+kalite+hız+yön AYNI doğrulanmış ölçümden gelir; eski konum yeniden
+  zamanlanmaz; kalite eşiği DEĞİŞMEDİ; hareket/park filtreleme anchor kurulunca başlar.
+- **Testler yeni sözleşmeye göre GÜNCELLENDİ** (silinmedi):
+  [`test/test_track/test_track.cpp`](test/test_track/test_track.cpp:1097) ve ilgili
+  tracker testleri artık "ilk kaliteli fix gönderilir" + "anchor ayrı birikir" +
+  "kötü kalite/eksik zaman/tekrar reddedilir" + "park/hareket korumaları sürer"
+  doğrular. **364/364 native test PASSED**; `-4g` ve `-track` SUCCESS; diff temiz.
+- Dilim durum satırı (C) UYGULANDI ([`src/tracker.cpp`](src/tracker.cpp:222)).
+
+### SAĞLIK BİLDİRİMİ (B) — cihaz tarafı UYGULANDI
+- [`src/tracker.cpp`](src/tracker.cpp:158) `noteHealth(...)` + [`src/tracker.h`](src/tracker.h:213):
+  durumlar AYRI sınıflar — IDLE / GNSS_NO_FIX / QUALITY_REJECTED / ANCHOR_PENDING /
+  NETWORK / TLS / HTTP / AT_DESYNC / RECOVERY / OK. En çok `healthIntervalMs`
+  (varsayılan 5 dk) bir kez yazılır (throttle). **Sahte konum/kuyruk/gönderim
+  ÜRETMEZ**; kalite ve TLS korumaları değişmedi. Satır: `health: <CLASS> - <reason>`
+  (koordinatsız). Sunucu erişimine bağımlı kısım yok → sahte başarı yok.
+
+### AÇIK / ENGEL
+- **Yüksek DOP = konum gönderiminin kalan engeli**: HDOP≈24 / PDOP≈27 aynı oturumda
+  CGNSSINFO ↔ NMEA GGA/GSA ile **3/3 uyuştu** → GERÇEK; fiziksel nedeni (geometri/RF)
+  açık. İlk kalite kapısı (HDOP≤2.5 / PDOP≤4.0) bu nedenle kaydı bloke ediyor; eşik
+  **BİLEREK gevşetilmedi** — kalan iş fiziksel nedeni anlamak.
+- Sunucu tarafı (DB/harita) doğrulaması yetkili oturum gerektirir.
+- Fiziksel sürüş/yürüyüş verisi YOK → rota/dönüş/hareket saha doğrulaması yok.
+- NOT: İlk kaliteli fix'in gönderimi **hareket GEREKTİRMEZ**; sabit/stationary cihazda
+  da geçerlidir ve host testi ([`test/test_track/test_track.cpp`](test/test_track/test_track.cpp:1647))
+  bunu doğrular.
+
+### NETLEŞTİRME (2026-10-15, rapor çelişkisi giderildi)
+- **Fix A hangi firmware'de?** Kaynak: `src/tracker.cpp` (WIP, commit YOK). Derleme/§yükleme kaydı:
+  Fix A sonrası ilk `-track` derlemesi **405353 B** ve **14:39'da cihaza YÜKLENDİ** (esptool dört
+  bölge hash doğrulandı). **Cihaz şu an Fix A'yı İÇEREN imajı çalıştırıyor.** Health (B) sonrası
+  derleme **406585 B** olup **YÜKLENMEDİ** → health YALNIZ host testinde doğrulanmıştır; cihazda YOK.
+- **"health" ÇIKTISI UZAKTAN SAĞLIK BİLDİRİMİ DEĞİLDİR.** `health: <CLASS> - <reason>` satırı
+  yalnız **yerel seri/konsol teşhisi**dir; sunucuya hiçbir şey göndermez (konum da, durum da).
+  Uzaktan durum bildirimi AYRI bir iştir.
+- **Traccar durum bildirimi (bağımlılık):** Traccar OsmAnd/5055 protokolü **konum** kabul eder;
+  sahte konum üretmeyen bir "durum/health" gönderim yolu **doğrulanamadı** (sunucu erişimi yok).
+  Bu yüzden uzaktan durum bildirimi **AÇIK BAĞIMLILIK** olarak kaydedilir — uydurulmadı.
+- **Testler ↔ kaynak:** 364/364 native test, çalışma ağacındaki GÜNCEL kaynağa karşı (14:44) alındı;
+  `-4g` (363053 B) ve `-track` (406585 B) derlemeleri güncel; `git diff --check` temiz.
+- **Yüksek DOP (asıl öncelik):** Farklı konum/zaman ölçümleri; farklı modem/kart örneğiyle
+  karşılaştırma DOP için kanıt sayılmaz. Bizim firmware GNSS **ayarı YAZMAZ** (yalnız okuma).
+  A7670M7_V1.11.1 + resmî kaynakla **kanıtlanmış bir yapılandırma farkı bulunamadı** →
+  **yazılım çözümü VARMIŞ gibi davranılmadı; ayar değiştirilmedi.**
+  `AT+CGNSSMODE=3`'ün A7670M7 için resmî anlamı **DOĞRULANAMADI** (AT manual V1.09 PDF indirildi,
+  bu ortamda makine-okunamadı) → **"bilinmiyor"**.
+
+### GÖZLEM (2026-10-15 18:02:30–18:12:31 +03:00, 600 s; DTR/RTS kapalı, TX yok)
+- Dosya: `%TEMP%\motosiklet-takip\watch-20261015-180230-600s.stamped.log` — HER satıra YEREL
+  alım zamanı (+03:00) eklendi. **Port açılışında reset YOK** (boot/ROM satırı 0). Bu pencere
+  GEÇMİŞ boşlukların kanıtı SAYILMAZ.
+- Zincir: GNSS fix **VAR** (fix=3, ~24-25 uydu) → **kalite kapısı REDDETTİ (HDOP too high)** →
+  kabul edilen örnek **0** → kayıt SEÇİLMEDİ → kuyruk boş → **gönderim denemesi 0 → HTTP 0**.
+- **Tablo:** kabul 0; kalite reddi **77** (76× HDOP too high, 1× "quality fields not recognised
+  in +CGNSSINFO"); seçilen 0 / elenen 0 / kuyrukta 0; HTTP denemesi 0 ve sonuç kodu yok;
+  gerçekleşen gönderim aralığı YOK.
+- Pencere HDOP dağılımı **2.6–13.4** (EN İYİ 2.6) — eşik HDOP≤2.5 → EN İYİ örnek bile reddedildi.
+  `AT+CGPSINFO wait: … samples=0/1 last=quality-rejected` satırları bunu doğrular.
+- **Sonuç:** 60 s park hedefi bu pencerede **KALİTE REDDİ** nedeniyle sağlanamadı; bu bir
+  **kadans hatası VEYA sunucu hatası DEĞİLDİR**. Traccar 17:42/17:51/17:54 kayıtları DOP'un o
+  anlarda (nadir) geçtiği anlara denk gelir; aralarındaki **9dk12s / 2dk28s** boşluklar aynı
+  kalite reddiyle TUTARLIDIR — ama **o saatleri kapsayan seri kayıt YOK → geçmiş boşlukların
+  nedeni KANITLANMADI**.
+- **Zaman dilimi:** tüm alımlar YEREL **+03:00** (Europe/Istanbul). Traccar'ın gösterdiği saatin
+  **fixTime / deviceTime / serverTime** olduğu **BELİRLENEMEDİ** (sunucu erişimi yok) → **bilinmiyor**.
+- **AT manual notu:** A76XX AT Manual V1.09 **§24.2.7, s.484**, "foreign module" tablosu
+  **mode=3 = GPS+GLONASS+GALILEO+SBAS+QZSS**. Cihaz `AT+CGNSSMODE?` = 3 bildiriyor. **Donanım/
+  firmware ailesiyle eşleştirmeden ayar DEĞİŞTİRİLMEDİ.**
+
+## TAKİP POLİTİKASI YENİDEN TASARIM (2026-10-15) — dal `wip/track-policy-quality-tiers`
+
+> Dal oluşturuldu; HEAD `1717ed7` DEĞİŞMEDİ; WIP korunur; commit/push YOK. Mevcut çalışır
+> firmware'e dönüş yolu korunur (dal/HEAD aynı içerik).
+
+### 1) Mevcut veriyle politika analizi (600 s pencere; 77 reddedilen örnek; uydurma YOK)
+- Yalnız logdaki fix/pdop/hdop kullanıldı. **Koordinat referansı YOK** → mutlak doğruluk
+  çıkarımı YOK; **DOP metre cinsinden doğruluk DEĞİLDİR**.
+| Politika | Kabul | En uzun kabul boşluğu |
+|---|---|---|
+| Mevcut HDOP≤2.5 & PDOP≤4.0 | **0/77** | tüm pencere sessiz |
+| A HDOP≤3.0 & PDOP≤6.0 | 28/77 | 81.3 s |
+| B HDOP≤5.0 & PDOP≤10.0 | 40/77 | 36.2 s |
+| C HDOP≤10.0 & PDOP≤20.0 | 68/77 | 36.2 s |
+- Yorum: mevcut katı eşik fix VARKEN tam sessizlik üretiyor (kabul 0). Daha gevşek politikalar
+  daha çok kabul eder; **ama bu konum doğruluğunu KANITLAMAZ** (koordinat referansı yok).
+
+### 2) Tasarım (katmanlar — henüz KODLANMADI)
+- Ayır: (i) ölçümün YAPISAL geçerliliği + kendi UTC'si (boş/geçersiz koordinat-zaman RED),
+  (ii) KONUM KALİTESİ (kaynak-gerekçeli SINIFLAR: GOOD/FAIR/POOR), (iii) park anchor
+  iyileştirmesi, (iv) hareket/rota, (v) gönderim/retry, (vi) cihaz sağlığı.
+- Kalite sınıflarının eşikleri **AYARLANABİLİR** (varsayılan = mevcut davranış); gerekçe ve
+  sınırlar yazılı. Rastgele "HDOP sınırını 10 yap" gibi bir çözüm UYGULANMAZ.
+- **Anchor, hareket takibini başlatan ZORUNLU kapı OLMAYACAK**; anchor hazır değilken ne
+  gönderildiği açıkça etiketlenir (kalite sınıfı + `filteredAnchor=false`).
+- Düşük güvenli nokta kullanılırsa: kalite bilgisi KORUNUR, güvenilir nokta gibi SUNULMAZ;
+  Traccar'ın kalite alanlarını nasıl işlediği resmî protokol/kaynak kodla DOĞRULANACAK
+  (henüz doğrulanmadı → açık bağımlılık).
+- Korunacak altyapı: aynı CGNSSINFO'dan konum/zaman/kalite/hız/yön; tek UART + sıralı AT;
+  TLS + güvenilir saat; FIFO + özgün ölçüm zamanı + hata sonrası koruma; sınırlı şebeke/desync
+  kurtarması; büyük durum nesneleri statik.
+
+### 3) Durum (dürüst)
+- **Analiz + tasarım: TAMAM.**
+- **Kalite sınıflandırıcısı UYGULANDI (saf katman, bu dal):**
+  [`src/track_policy.h`](src/track_policy.h:504) `QualityClass{Good,Fair,Rejected}` +
+  `QualityThresholds` (YAPILANDIRILABİLİR; varsayılan = mevcut sıkı HDOP≤2.5/PDOP≤4.0) ve
+  [`src/track_policy.cpp`](src/track_policy.cpp:997) `classifyQuality()` / `qualityAccept()`.
+  **Strict politika VARSAYILAN** (`allowFair=false`); deneysel seçenek `allowFair=true` ile
+  FAIR'ı da kabul eder; **Rejected ASLA kabul edilmez**. Etiketler metre doğruluğu DEĞİLDİR.
+  Test: [`test/test_track/test_track.cpp`](test/test_track/test_track.cpp:1139)
+  `test_quality_classes_and_accept_policy` → **365/365 native PASSED**; `-track` **SUCCESS**;
+  `git diff --check` temiz.
+- **ENTEGRASYON UYGULANDI (TEK yetkili kalite kararı):** eski katı kapı kaldırıldı; `gnss_time`
+  artık `track_policy::classifyQuality/qualityAccept` ile TEK karar veriyor
+  ([`src/gnss_time.cpp`](src/gnss_time.cpp:625)). `Plan`: `qualityAllowFair` + fair sınırlar
+  ([`src/gnss_time.h`](src/gnss_time.h:101)); `QualitySample.qualityClass` etiketi ve
+  `goodAcceptedCount`/`fairAcceptedCount` sayaçları eklendi.
+- **Config→Plan→tracker bağlandı:** [`src/tracker.h`](src/tracker.h:197) `allowFairQuality`
+  (varsayılan FALSE) + fair sınırlar; [`src/tracker.cpp`](src/tracker.cpp:249) gp'ye aktarım;
+  **anchor beslemesi YALNIZ GOOD** ([`src/tracker.cpp`](src/tracker.cpp:318)); **hareket kararı
+  YALNIZ GOOD** ([`src/tracker.cpp`](src/tracker.cpp:474)); [`src/config.h`](src/config.h:344)
+  `TRACK_LOOP_ALLOW_FAIR_QUALITY=false`.
+- **Test/derleme:** 365/365 native PASSED (strict varsayılan davranışı KORUNDU); `-4g` ve `-track`
+  SUCCESS; diff temiz.
+- **FAIR GÖNDERİM KURALI UYGULANDI (kritik kontrol):** kuyruğa HANGİ koordinatın yazıldığı artık
+  sınıfa bağlı — [`src/tracker.cpp`](src/tracker.cpp:712): FAIR ham nokta YALNIZ (a) GOOD ile
+  teyitli HAREKETTE veya (b) anchor YOKKEN kuyruğa girer; **anchor kurulu ve stationary iken FAIR
+  ham sıçraması kuyruğa GİRMEZ** (harita park sıçraması önlenir).
+- **Etiket sunucuya TAŞINMIYOR:** kuyruktaki `TrackPoint` yalnız konum/zaman/hız/yön/irtifa
+  (+`filteredAnchor`) taşır; **`QualityClass` YALNIZ BELLEKTEDİR** ve HTTP isteğine/gövdeye
+  konmaz. Bu yüzden "sunucuya etiketli gönderim" DENMEZ.
+- Doğrulama: **365/365 native PASSED**; `-track` SUCCESS; diff temiz (strict varsayılan korundu).
+- **TRACKER ENTEGRASYON TESTLERİ (bu tur — TAMAMLANDI):** [`test/test_track/test_track.cpp`](test/test_track/test_track.cpp:1188)
+  - (1)+(2) `test_experimental_fair_acceptance_vs_strict_rejection`: aynı HDOP=2.6/PDOP=3.5 ölçümü
+    strict'te REDDEDİLİR, deneysel'de FAIR olarak kabul edilir ve **anchor kurmaz** → PASS.
+  - (3)+(yalnız-FAIR) `test_experimental_fair_series_never_builds_anchor_or_movement`: 5 FAIR
+    örnek → anchor 0, hareket başlamaz, ama ham FAIR noktaları GÖNDERİLİR → PASS.
+  - (4) `test_experimental_fair_never_jitters_an_established_park`: geçen anchor testlerinin
+    KANITLANMIŞ 5-tur fixture'ı ile GOOD anchor KURULUR (her turda `anchor.count` doğrulanır);
+    sonra 3 FAIR sapma (~100/200/300 m, geçerli hız) beslenir → **hiçbiri kuyruğa GİRMEZ**
+    (`queue.pushed` sabit, `recordsDecimated` +3), hareket durumu İLERLEMEZ (`moving` false,
+    `moveCount` sabit, karar metni değişmez) ve anchor KAYMAZ → PASS.
+    Not: önceki turdaki başarısızlığın GERÇEK nedeni anchor kurulduktan sonra cycle'ın
+    `NotDue` (sample gate) ile ERKEN dönmesiydi; çözüm testte `cfg.sampleIntervalMs=0` ile
+    örnekleme kapısını açmaktı (freshness DEĞİL). Kod içindeki blokaj notu KALDIRILDI.
+  - (5) `test_experimental_fair_route_record_is_kept_while_moving`: GOOD örneklerle HAREKET
+    TEYİT edilir (`driveLoad`), ardından ~125 m ileride bir FAIR nokta verilir → FAIR rota
+    kaydı KORUNUR (`queue.pushed` artar), hareket durumu bozulmaz → PASS.
+  - (6) `test_experimental_fair_with_missing_utc_is_rejected`: eksik UTC'li FAIR ölçüm
+    reddedilir (unmatched), gönderim yok → PASS.
+  - (7) `test_original_measurement_time_reaches_the_http_request`: kuyruktaki ÖZGÜN kayıt, cycle
+    DAHA YENİ bir GNSS zamanı ölçse bile KENDİ `timestamp`'i ile gönderilir (istek özgün epoch'u
+    taşır; yeni fix zamanı istekte YOK) → PASS.
+  - `test_quality_classes_and_accept_policy` (saf sınıflandırıcı) → PASS.
+  - **Sonuç: 378/378 native PASSED; `-track` SUCCESS; `git diff --check` temiz.**
+
+### HAREKET REFERANSI, HASSAS PARK ANCHOR'INDAN AYRILDI
+
+- **Hassas park anchor'ı** (`Status::anchor`, YALNIZ GOOD beslenen estimator) ile **hareket
+  referansı** (`Status::movement`, `trackpolicy::evaluateMovement`) artık AYRI kavramlardır.
+  [`src/tracker.cpp:524`](src/tracker.cpp:524) hareket bloğu artık `gr.qualityAcceptedCount > 0`
+  ile çalışır: GOOD/FAIR KABUL EDİLMİŞ her ölçüm hareket referansını sürer. Referans, ilk kabul
+  edilen ölçümde `MovementDecision::First` ile KENDİNİ tohumlar, sonra ZAMAN SIRALI aday
+  geçmişini tutar. Hassas anchor'ı YALNIZ GOOD ölçümler kurar/taşır (besleme süzgeci DEĞİŞMEDİ).
+- **Yeniden kullanılan kurallar (YENİ eşik YOK):** teyit ≥3 ZAMAN SIRALI, tutarlı örnek ister
+  (her adım ≥ `pairMinM`=15 m ve türetilen/GNSS hız ≥ `gnssMoveSpeedKmh`=3 km/h). TEK örnek
+  asla hareket başlatamaz. Aday geçmişi, teyitten sonra ÖZGÜN ölçüm zamanlarıyla serbest
+  bırakılır (`MovementResult::history*`).
+- **Park gürültüsü kontrolleri (mevcut testler yeniden kullanıldı, yeni eşik eklenmedi):**
+  tek sıçrama yalnız MOVE-CANDIDATE'tir
+  ([`test_movement_hardware_sequence_never_moves_anchor`]); sabit/sıfır-adımlı ofset tutarsızdır
+  ([`test_displacement_rejects_a_short_consistent_bias`]); durağan saçılma anchor'da kalır
+  ([`test_movement_kml_drift_pattern_stays_at_anchor`]). Ayrıca entegrasyon:
+  [`test_experimental_fair_park_noise_never_confirms_movement`](test/test_track/test_track.cpp:1243).
+- **AÇIK SINIR (korunur):** GNSS-only veri BAZI sapmaları gerçek hareketten KESİN ayıramaz
+  (ör. iki uzak konum arasında tutarlı, geçerli-hızlı bir salınım "hareket" sayılabilir).
+  Sıfır yanlış-hareket GARANTİSİ VERİLMEZ; yalnız yukarıdaki kontroller doğrulanmıştır.
+
+### FAIR-ONLY ROTA — YENİ DAVRANIŞ (eski "park kadansı" sınırı GİDERİLDİ)
+
+Test [`test_fair_only_route_confirms_movement_and_uses_moving_cadence`](test/test_track/test_track.cpp:3957):
+başlangıçtan itibaren HİÇ GOOD gelmez; yalnız FARKLI ve GEÇERLİ-UTC FAIR örneklerle dönüşlü
+bir rota sürülür (40 tur, ~90° dönüşler, üretim örnekleme aralığı):
+
+- Hassas park anchor'ı **KURULMAZ** (`anchor.hasAnchor == false`, `anchor.count == 0`).
+- Hareket referansı **KURULUR ve hareket TEYİT edilir** (`movement.hasAnchor`, `movement.moving`,
+  `movementConfirms >= 1`).
+- **Hareket gönderim hedefi ETKİN**: `lastEffectiveSendIntervalSec` 5 s (veya kısa backlog 1 s),
+  PARK kadansı (60 s) DEĞİL.
+- **Dönüş noktaları KAYDEDİLİR** (`turnRecords >= 1`).
+- **Özgün ölçüm zamanları KORUNUR**: gönderilen her epoch bir GNSS ölçüm zamanıdır
+  (`kFixEpoch + 1 + 5k`) ve kesin ARTAN (FIFO) sırada gider — "şimdi" ile YENİDEN damgalanmaz.
+
+İlgili yeni testler: [`test_fair_departure_from_established_park_confirms`] (kurulu anchor'dan
+GERÇEK FAIR ayrılma teyit edilir; hassas anchor DOKUNULMAZ), [`test_good_fair_rejected_transition`]
+(Rejected ne ölçülür ne kaydedilir), [`test_movement_stops_then_restarts`] (dur/yeniden hareket).
+
+### Yedi davranış → test eşlemesi (kanıt; aynı davranış tekrar test EDİLMEDİ)
+
+| # | Gereksinim | Test (hepsi PASS) |
+|---|------------|-------------------|
+| 1 | strict, HDOP=2.6/PDOP=3.5 ölçümünü REDDEDER | `test_experimental_fair_acceptance_vs_strict_rejection` |
+| 2 | deneysel politika aynı ölçümü FAIR kabul eder | `test_experimental_fair_acceptance_vs_strict_rejection` |
+| 3 | FAIR serisi anchor KURMAZ (yalnız-FAIR dahil) | `test_experimental_fair_series_never_builds_anchor_or_movement` |
+| 4 | kurulu anchor çevresinde FAIR GÜRÜLTÜSÜ kuyruğa GİRMEZ ve hareket teyit ETMEZ | `test_experimental_fair_park_noise_never_confirms_movement` |
+| 5 | GOOD-teyitli HAREKETTE FAIR rota kaydı KORUNUR | `test_experimental_fair_route_record_is_kept_while_moving` |
+| 6 | eksik UTC REDDİ + tekrar-zaman koruması | `test_experimental_fair_with_missing_utc_is_rejected` + `test_tracker_anchor_never_counts_the_same_gnss_time` + `test_experimental_fair_duplicate_time_is_not_recorded_twice` |
+| 7 | ÖZGÜN ölçüm zamanı GERÇEK HTTP isteğine gider | `test_original_measurement_time_reaches_the_http_request` |
+| ek | sıfır-OLMAYAN (üretim) örnekleme aralığıyla scheduler | `test_fair_deviation_is_measured_when_due_but_never_queued` |
+| ek | FAIR-ONLY rota (yeni davranış) | `test_fair_only_route_confirms_movement_and_uses_moving_cadence` |
+| ek | kurulu anchor'dan GERÇEK FAIR ayrılma | `test_fair_departure_from_established_park_confirms` |
+| ek | GOOD↔FAIR↔Rejected geçişi | `test_good_fair_rejected_transition` |
+| ek | dur / yeniden hareket | `test_movement_stops_then_restarts` |
+| ek | ölçüm kalitesi gerçek HTTP isteğine ulaşır | `test_measurement_quality_reaches_the_http_request` |
+
+### Traccar OsmAnd KALİTE ALANI — ölçüm → kuyruk → HTTP (UÇTAN UCA TAŞINIR)
+
+Kaynak: resmî `OsmAndProtocolDecoder.java`, incelenen commit
+`77b4b1354d64dece8a425f8c2a8923a20393b642` (2026-10-03). Sorgu (`GET`) çözücüsünün kabul
+ettiği alanlar: `id/deviceid, valid, timestamp, lat, lon, speed(kn), bearing/heading, altitude,
+accuracy`, **`hdop` (standart → `Position.KEY_HDOP`)**, `batt, cell, wifi` ve `default` dalı:
+**HERHANGİ bir özel anahtarı** (double/bool/string) saklar.
+
+| Alan | Ölçüm (parse) | `QualitySample` | `TrackPoint` (kuyruk) | `FixSnapshot` | HTTP isteği |
+|------|---------------|-----------------|-----------------------|---------------|-------------|
+| **QualityClass** | sınıflandırılır | **VAR** (`qualityClass`) | **VAR** (`qualityClass`) | **VAR** | **VAR** (`&quality=good\|fair`) |
+| **HDOP** | `qi.hdop` | **VAR** (`qs.hdop`) | **VAR** (`hdop`) | **VAR** | **VAR** (`&hdop=`, DOP) |
+| **PDOP** | `qi.pdop` | **VAR** (`qs.pdop`) | **VAR** (`pdop`) | **VAR** | **VAR** (`&pdop=`, DOP) |
+| **accuracy (metre)** | – | – | – | – | **HİÇ eklenmez** (HDOP metre'ye ÇEVRİLMEZ) |
+
+- Kalite YALNIZ gerçek bir ölçüm için taşınır ([`src/tracker.cpp:695`](src/tracker.cpp:695));
+  park-anchor kopyası kalite taşımaz (tek ölçüm DEĞİLDİR).
+- Alanlar [`src/position_report.cpp:139`](src/position_report.cpp:139) URL'ye eklenir; `hdop`/`pdop`
+  DOP'tur, metre DEĞİLDİR.
+- Entegrasyon kanıtı: [`test_measurement_quality_reaches_the_http_request`](test/test_track/test_track.cpp:4219)
+  gerçek bir FAIR ölçümün `&hdop=2.60&pdop=1.50&quality=fair` olarak HTTP isteğine girdiğini
+  doğrular; `accuracy=` istekte YOKTUR.
+- **AYRI DOĞRULAMALAR:** (i) protokolün bu alanları KABUL etmesi kaynak koddan doğrulandı;
+  (ii) BİZİM sunucuda SAKLANMASI/GÖRÜNMESİ ayrı bir saha doğrulamasıdır ve bu oturumda
+  YAPILMADI.
+
+## KONTROLLÜ CİHAZ DOĞRULAMASI (2026-10-15) — deneysel imaj, TEK yükleme, TEK 600 s
+
+### Yükleme öncesi kontroller (hepsi GEÇTİ)
+- **Ayrı, AÇIK deneysel build seçeneği:** `-D TRACK_EXPERIMENTAL_QUALITY=1` ile
+  [`platformio.ini`](platformio.ini) `[env:esp32-s3-a7670e-4g-track-fair]`; `-track` (STRICT)
+  DOKUNULMADI. `TRACK_LOOP_ALLOW_FAIR_QUALITY = (TRACK_EXPERIMENTAL_QUALITY != 0)` +
+  `#if TRACK_EXPERIMENTAL_QUALITY static_assert(...)` derleme-zamanı koruması
+  ([`src/config.h`](src/config.h:358)). Açılışta politika adı + eşikler koordinatsız yazılır
+  ([`src/main.cpp`](src/main.cpp:127): `Quality: EXPERIMENTAL/STRICT`,
+  `Fair bounds: HDOP <= 3.0  PDOP <= 6.0`). İki imaj FARKLI (flash 407745 B strict / 407805 B fair).
+- **Nesne boyutları (ÖLÇÜLDÜ, native gnu++17):** `sizeof(tracker::Status)=6112 B`,
+  `sizeof(tracker::Config)=504 B`, `sizeof(trackpolicy::TrackPoint)=96 B`,
+  `kTrackQueueCapacity=48`. `Config`/`Status` STATIC ömürdedir (`static ... cfgStorage/stStorage`,
+  [`src/main.cpp`](src/main.cpp:1252)) → loopTask yığını DEĞİL; 8 KB yığın taşması geri gelmez.
+  Test: `test_state_object_sizes_and_queue_capacity_are_bounded` (**379/379 native PASS**).
+- **Fiziksel-tutarlı kalite fixture:** HTTP kalite testi artık **HDOP=2.6 / PDOP=3.5** (PDOP≥HDOP)
+  kullanır → istekte `&hdop=2.60&pdop=3.50&quality=fair`; `accuracy=` YOK.
+- **FAIR-only testi dönüş noktalarını ÖZGÜN zamanlarıyla doğrular:** `turnRecords>0` YETMEZ;
+  beklenen dönüş epoch'ları (`kFixEpoch+41/81/121/161`) gönderilen listede ARANIR (yoksa test kırmızı).
+
+### Tek yükleme (kanıt)
+- Cihaz yeniden kimliklendi: `USB\VID_1A86&PID_55D3\<seri maskeli>` → **USB-Enhanced-SERIAL CH343 (COM3)**.
+- `-track-fair` bir KEZ yüklendi. **Dört flash bölgesinin DÖRDÜNDE de `Hash of data verified.`**
+  (bootloader 15104 B, partitions 3072 B, boot_app0 8192 B, uygulama 408176 B), sonra RTS hard reset.
+  Sensör-test veya ayrı GNSS teşhis imajı YÜKLENMEDİ. Yinelenen yükleme döngüsü YOK.
+
+- **272 satır** (135 non-capture). Ham+maskeli log `%TEMP%\motosiklet-takip\` içinde; bu belgeye
+  ham seri kaydı/koordinat YAZILMAZ.
+- **RESET/PANIC/DESYNC: YOK** — `RESET_PANIC eşleşmesi = 0`. (DESYNC eşleşmeleri yalnız
+  `resyncs=0` sayaç alanıdır; gerçek desync DEĞİL.) **Paket/HTTP: YOK** (gönderim olmadı).
+- **Geçerli konum fix'i ELDE EDİLEMEDİ.** Her iki GNSS komutu da no-fix verdi:
+  `+CGPSINFO nofix=3 … samples=0/1 last=no-fix` ve `+CGNSSINFO cross-check
+  fix=no fixMode=-1 sats=-1 pdop=-1.0 hdop=-1.0` (allEmpty=yes). **GNSS SORGULARI YAPILDI**;
+  sorgular yanıt verdi, ancak geçerli bir konum fix'i oluşmadı. Sağlık: `health: GNSS_NO_FIX`.
+  Döngü: `acquire GNSS fix (bounded slice) → AT handshake → poll AT+CGPSINFO →
+  cgnss no-fix cross-check → ~11 s bekleme`.
+- Bu yüzden kayıt/kuyruk/gönderim, gerçek HTTP sonucu, gönderim aralıkları ve park davranışı
+  **bu pencerede DEĞERLENDİRİLEMEDİ**. **Sürüş/rota/park başarısı İDDİA EDİLMEZ.**
+
+### KAPANIŞ KAYDI (kısa, kanıt sınırıyla)
+- Cihazda **deneysel `-track-fair` imajı YÜKLÜ**; **dört flash hash doğrulandı** (yukarıda).
+- 600 s'de **reset/panic/desync GÖRÜLMEDİ**.
+- **Her iki GNSS komutu da no-fix verdi** (`+CGPSINFO` ve `+CGNSSINFO`).
+- 600 s'lik cihaz penceresinde **geçerli fix ELDE EDİLEMEDİ** → **deneysel kalite ve rota
+  davranışı SAHADA DOĞRULANMADI** (tek bir kalite kararı bile üretilmedi).
+- **Son periyodik raporlama düzeltmesi KAYNAKTA VAR, CİHAZDA YOK** (cihazdaki imaj bu
+  düzeltmeden ÖNCE derlendi; bu iş için yeniden yükleme yapılmadı).
+- Son **native test: 380/380 PASS**; **`-track` ve `-track-fair` derlemeleri BAŞARILI**.
+- **`FAIR>0` ZORUNLU bir başarı ölçütü DEĞİLDİR**: iyi gökyüzünde TÜM ölçümler GOOD olabilir;
+  FAIR yalnız deneysel politikanın EK kabul aralığıdır (zorunluluk değil).
+- **İlk geçerli FIX süresi ile ilk KALİTE KABUL süresi AYRI ölçülür** (fix oluşup kalite
+  reddedilmiş olabilir; ikisi tek ölçütte birleştirilmez).
+- **300 s yalnız bir TEST PENCERESİDİR; bir donanım garantisi DEĞİLDİR.**
+
+### KOD TARAFI DÜZELTME — koşan döngüde politika/stack/sayaç görünürlüğü (TEST EDİLDİ)
+- ESKİ davranış: politika adı yalnız açılışta; `loopTask stack free` + kalite/kuyruk metrikleri
+  yalnız `tracker::run` DÖNDÜĞÜNDE (desync/stop) yazılıyordu → koşan cihazda 600 s boyunca
+  SERİDE GÖRÜNMEZ.
+- Düzeltme: [`src/tracker.cpp`](src/tracker.cpp:344) `step()` artık her `cfg.statusIntervalMs`
+  (varsayılan 60 s; [`TRACK_LOOP_STATUS_INTERVAL_MS`](src/config.h:318)) bir `"periodic status"`
+  stage'i yayar; [`src/tracker.h`](src/tracker.h:333) `Status` içinde
+  `goodSamples/fairSamples/rejectedSamples` sayaçlarını biriktirir;
+  [`src/main.cpp`](src/main.cpp:834) `printPeriodicStatus()` bu stage'de politika + `stackFree` +
+  good/fair/rejected + kuyruk/gönderim/kadans'ı KOORDİNATSIZ yazar.
+- Test: `test_periodic_status_and_quality_counters` (**380/380 native PASS**); `-track` ve
+  `-track-fair` BUILD SUCCESS. **Bu düzeltme için YENİ YÜKLEME YAPILMADI** (cihaz mevcut imajda).
+- **Traccar kalite-alanı saklaması:** yetkili sunucu/DB erişimi YOK → **AÇIK bırakıldı**;
+  HTTP 200 DB kanıtı SAYILMAZ.
+- **Upload/seri/commit/push YOK.** Mevcut WIP ve `-track-fair` imajı KORUNDU.
+
+### BİR SONRAKİ SAHA DENEMESİ — ÖLÇÜTLER (hazır)
+| # | Ölçüt | Nereden okunur | Kabul / sınır |
+|---|-------|----------------|---------------|
+| 1 | **İlk fix süresi** | açılıştan ilk `quality sample` stage'ine kadar | açık gökyüzünde makul (ör. ≤ 300 s) |
+| 2 | **GOOD/FAIR/red sayıları** | `[status] good=… fair=… rejected=…` | FAIR imajda `fair>0`; STRICT'te `fair==0` |
+| 3 | **Gerçek HTTP sonuçları** | `send result: HTTP <kod> accepted/kept` | HTTP 200 = yalnız TAŞIMA kabulü |
+| 4 | **Gönderim aralıkları** | `sendGapMs/maxSendGapMs`, `lastEffectiveSendIntervalSec` | park 60 s / hareket 5 s hedefe yakınlık ÖLÇÜLÜR |
+| 5 | **Traccar karşılığı** | sunucudaki kayıtlar | #3 ile AYNI zamanlar; kalite alanlarının SAKLANMASI AYRI doğrulanır |
+Ek: `stackFree` (loopTask headroom) sıfırdan ANLAMLI ölçüde büyük kalmalı; reset/panic OLMAMALI.
+Protokolün alanları KABUL etmesi ile sunucunun onları SAKLAMASI ayrı doğrulamalardır.
+
 ## SAHA DURUMU (2026-10-14) — yükleme, kullanıcı gözlemi ve AÇIK maddeler
 
 > Kanıt türleri ayrı tutulur: **YÜKLENDİ** (cihaz), **KULLANICI GÖZLEMİ** (sunucu),
@@ -26,6 +391,36 @@ son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işare
   (ADXL345/HW-614). Bu üçü henüz sahada/laboratuvarda çalıştırılmadı; hiçbiri
   "doğrulandı" sayılmaz.
 - Gizlilik: koordinat, KML, ham GNSS yanıtı veya sır bu belgeye eklenmez.
+
+## ADXL345 (HW-614) SENSÖR TESTİ EŞLEMESİ (2026-10-14, dal/HEAD değişmedi)
+
+> **Durum: YALNIZ KOD + BELGE + HOST TESTİ + DERLEME.** Yükleme, seri monitör,
+> commit/push/merge YAPILMADI; cihazdaki imaj DEĞİŞTİRİLMEDİ, mevcut takip
+> kesintisiz devam eder.
+
+- **Eşleme değişti:** bağımsız sensör testi artık **SDA = GPIO7, SCL = GPIO8,
+  INT1 = GPIO9** ([`src/config.h`](src/config.h:88),
+  [`platformio.ini`](platformio.ini:139)). Önceki eşleme (SDA = GPIO1,
+  SCL = GPIO7, INT1 = GPIO8) **geri çekildi**.
+- **GPIO1 dışlandı:** bu kart revizyonunda **pil ADC / gerilim bölücü algılama**
+  hattına bağlı OLABİLİR; rolü çevrimdışı doğrulanmadığı için I2C sürülen pin
+  olarak kullanılmaz (analog ölçümü bozabilir).
+- **KOŞUL — kamera kullanılmıyor:** GPIO7/GPIO8/GPIO9 resmî Arduino kamera
+  tablosunda **kamera-konnektörü hatlarıdır**; yalnızca bu kurulumda **kamera
+  modülü takılı olmadığı ve "CAM" DIP anahtarı OFF olduğu için** kullanılır.
+  Kamera takılırsa bu hatları sürer; eşleme **kamera bağlanmadan ÖNCE**
+  değiştirilmelidir ([`docs/hardware-verification.md`](docs/hardware-verification.md:371)).
+- **Pull-up İDDİASI YOK:** HW-614 modülünün kendi I2C pull-up dirençlerini
+  taşıyıp taşımadığı **doğrulanmadı**; bu nedenle "**harici direnç şart**"
+  DENMEZ (tersi de denmez). Karar modül dokümanı + parça üzerinde ölçümle
+  verilir ([`src/config.h`](src/config.h:81)).
+- **Açık madde:** CS (I2C için HIGH) ve SDO (0x53/0x1D adres seçimi) modülün
+  break-out durumu hâlâ doğrulanmadı; firmware **iki adresi de** yoklar.
+- **Doğrulama (bu oturum):** `esp32-s3-a7670e-4g-adxl345` → **SUCCESS**
+  (RAM %5.9 = 19480 B, Flash %9.1 = 302681 B); `esp32-s3-a7670e-4g-track` →
+  **SUCCESS** (RAM %7.4 = 24384 B, Flash %12.1 = 405041 B); `git diff --check`
+  **temiz**. Upload/seri monitör/commit/push YAPILMADI; **mevcut takip
+  kesintisiz devam eder**.
 
 ## TAKİP SÜREKLİLİĞİ DÜZELTME PAKETİ (2026-10-14, dal/HEAD `c66fd98`, YENİ COMMIT YOK)
 

@@ -469,6 +469,9 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
                                 : plan.maxQualitySamples;
   uint32_t nextStatusAtMs = plan.statusIntervalMs;
   uint32_t errStreak = 0;
+  // OPT-IN no-fix cross-check pacing (see Plan::noFixCgnssProbe).
+  uint32_t lastNoFixProbeMs = 0;
+  bool     noFixProbeRan = false;
 
   // ONE short, coordinate-free status line (never a raw answer or a position).
   const auto emitWaitStatus = [&](const char* why) {
@@ -622,13 +625,40 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
           out.lastPdop = qi.dopParsed ? qi.pdop : -1.0;
           out.lastHdop = qi.dopParsed ? qi.hdop : -1.0;
 
+          // ONE authoritative quality decision (track_policy classifier). There is
+          // NO second, contradicting gate: the STRICT default reproduces the old
+          // hard gate exactly, and the FAIR tier is consulted ONLY when opted in.
+          trackpolicy::QualityThresholds qth;
+          qth.minFixMode = plan.qualityMinFixMode;
+          qth.minSats = plan.qualityMinSats;
+          qth.goodMaxHdop = plan.qualityMaxHdop;
+          qth.goodMaxPdop = plan.qualityMaxPdop;
+          qth.fairMaxHdop = plan.qualityFairMaxHdop;
+          qth.fairMaxPdop = plan.qualityFairMaxPdop;
+          qth.allowFair = plan.qualityAllowFair;
+          const trackpolicy::QualityClass qcls =
+              plan.qualityGateEnabled
+                  ? trackpolicy::classifyQuality(
+                        qi.fixMode, qi.satsUsed,
+                        qi.dopParsed ? qi.hdop : -1.0,
+                        qi.dopParsed ? qi.pdop : -1.0, qth)
+                  : trackpolicy::QualityClass::Good;
+          const bool qualityOk = !plan.qualityGateEnabled ||
+                                 trackpolicy::qualityAccept(qcls, qth);
           std::string qreason;
-          const bool qualityOk =
-              !plan.qualityGateEnabled ||
-              parsers::cgnssQualityAccepted(qi, plan.qualityMinFixMode,
-                                            plan.qualityMinSats,
-                                            plan.qualityMaxHdop,
-                                            plan.qualityMaxPdop, qreason);
+          if (!plan.qualityGateEnabled) {
+            qreason = "quality accepted (gate disabled)";
+          } else if (qualityOk) {
+            qreason = (qcls == trackpolicy::QualityClass::Fair)
+                          ? "quality accepted (FAIR, experimental)"
+                          : "quality accepted";
+          } else {
+            // Cosmetic ONLY: reuse the documented GOOD-gate rejection text so the
+            // logged reason is unchanged (the DECISION is the classifier above).
+            (void)parsers::cgnssQualityAccepted(
+                qi, plan.qualityMinFixMode, plan.qualityMinSats,
+                plan.qualityMaxHdop, plan.qualityMaxPdop, qreason);
+          }
           if (!qualityOk) {
             ++out.qualityRejected;
             out.lastQualityReason = qreason;
@@ -740,9 +770,11 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
                 qs.longitude = useLon;
                 qs.epoch = sampleEpoch;
                 qs.hdop = qi.dopParsed ? qi.hdop : 0.0;
+                qs.pdop = qi.dopParsed ? qi.pdop : 0.0;
                 qs.fixMode = qi.fixMode;
                 qs.satsUsed = qi.satsUsed;
                 qs.timeFromCgnss = timeFromCgnss;
+                qs.qualityClass = qcls;
                 ++out.sampleCount;
                 if (qs.hdop > 0.0) {
                   if (out.sampleHdopMin < 0.0 || qs.hdop < out.sampleHdopMin) {
@@ -754,6 +786,11 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
                 }
               }
               ++out.qualityAcceptedCount;
+              if (qcls == trackpolicy::QualityClass::Fair) {
+                ++out.fairAcceptedCount;
+              } else {
+                ++out.goodAcceptedCount;
+              }
               acceptedNow = true;
               out.lastQualityReason = "accepted";
               out.timeFound = true;
@@ -831,6 +868,51 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
       } else if (parsed == parsers::GnssResult::NoFix) {
         ++out.wellFormedNoFix;
         out.lastPollOutcome = "no-fix";
+        // OPT-IN cross-check (DIAGNOSTIC ONLY): +CGPSINFO answers "no fix" -- does
+        // the SEPARATE +CGNSSINFO command see one? Bounded and rate limited; the
+        // answer is ONLY summarised (no coordinate / no time / no quality is ever
+        // used, and the position/time/quality/send paths are untouched).
+        const bool probeDue =
+            !noFixProbeRan ||
+            (now() - lastNoFixProbeMs) >= plan.noFixCgnssProbeIntervalMs;
+        if (plan.noFixCgnssProbe && !out.desynced &&
+            out.noFixCgnssProbes < plan.maxNoFixCgnssProbes && probeDue) {
+          std::string cresp;
+          const bool cok = at.send("AT+CGNSSINFO", cresp, plan.commandTimeoutMs, 0);
+          lastNoFixProbeMs = now();
+          noFixProbeRan = true;
+          if (at.desynchronized()) {
+            if (recover()) {
+              continue;
+            }
+            out.desynced = true;
+            out.reason =
+                "channel could not be re-verified after a no-fix AT+CGNSSINFO probe";
+            return;
+          }
+          ++out.noFixCgnssProbes;
+          parsers::CgnssInfo ci;
+          if (cok) {
+            ci = parsers::parseCgnssInfo(cresp, /*keepFix=*/false);
+          }
+          out.lastNoFixCgnssFixMode = ci.fixMode;
+          out.lastNoFixCgnssSats = ci.satsUsed;
+          out.lastNoFixCgnssPdop = ci.dopParsed ? ci.pdop : -1.0;
+          out.lastNoFixCgnssHdop = ci.dopParsed ? ci.hdop : -1.0;
+          if (ci.fix) {
+            ++out.noFixCgnssWithFix;
+          }
+          char cl[224];
+          std::snprintf(
+              cl, sizeof(cl),
+              "cgnss no-fix cross-check: cgps=no-fix cgnssSend=%s line=%s "
+              "allEmpty=%s fix=%s fixMode=%d sats=%d pdop=%.1f hdop=%.1f",
+              cok ? "OK" : at::statusText(at.lastStatus()),
+              ci.present ? "yes" : "no", ci.allEmpty ? "yes" : "no",
+              ci.fix ? "yes" : "no", ci.fixMode, ci.satsUsed,
+              ci.dopParsed ? ci.pdop : -1.0, ci.dopParsed ? ci.hdop : -1.0);
+          reportStage(onStage, ctx, cl);
+        }
       } else if (parsed == parsers::GnssResult::Malformed) {
         ++out.malformedFixes;
         out.lastPollOutcome = "malformed";

@@ -404,6 +404,14 @@ struct TrackPoint {
   bool altitudeValid = false;
   double altitudeM = 0.0;
   bool filteredAnchor = false;   // true = park-filtered anchor, false = real fix
+  // MEASUREMENT quality carried with the record (measurement -> queue -> HTTP).
+  // Set ONLY for a REAL measurement; a park-anchor copy leaves it false. hdop/pdop
+  // are DOP values (dimensionless), NEVER a metre accuracy.
+  bool qualityValid = false;
+  double hdop = 0.0;             // 0 = unknown
+  double pdop = 0.0;             // 0 = unknown
+  // -1 = unknown, else trackpolicy::QualityClass as int (0 = Good, 1 = Fair).
+  int qualityClass = -1;
 };
 
 struct TrackQueue {
@@ -500,5 +508,39 @@ bool takeRecordCredit(RecordBudget& budget);
 // ---------------------------------------------------------------------------
 bool isTurn(double bearingDeltaDeg, double stepM, double speedKmh,
             double minStepM, double minSpeedKmh, double minBearingDeltaDeg);
+
+// ---------------------------------------------------------------------------
+// EXPERIMENTAL POSITION-QUALITY CLASSES (POLICY LABELS -- never accuracy in m)
+// ---------------------------------------------------------------------------
+// A quality LABEL for ONE measurement whose structure and OWN UTC are ALREADY
+// valid (that is a PREREQUISITE handled elsewhere -- this never validates the
+// quartet or the time). Thresholds are CONFIGURABLE; the DEFAULT reproduces the
+// project's ORIGINAL strict gate:
+//   * Good : hdop <= goodMaxHdop AND pdop <= goodMaxPdop AND fixMode >= minFixMode
+//            AND sats >= minSats  (the ORIGINAL acceptance conditions);
+//   * Fair : the GOOD test FAILED but hdop <= fairMaxHdop AND pdop <= fairMaxPdop
+//            AND the same fixMode/sats conditions hold -> an EXPERIMENTAL tier;
+//   * Rejected : anything else (never enters the experimental accept path).
+// A label is a POLICY tag. It is NEVER a metre accuracy and NEVER a truth claim.
+enum class QualityClass { Good, Fair, Rejected };
+
+struct QualityThresholds {
+  int    minFixMode = 3;      // 3 = 3D
+  int    minSats = 6;
+  double goodMaxHdop = 2.5;   // the ORIGINAL strict gate
+  double goodMaxPdop = 4.0;
+  double fairMaxHdop = 3.0;   // EXPERIMENTAL tier (only used by the opt-in path)
+  double fairMaxPdop = 6.0;
+  bool   allowFair = false;   // the STRICT policy is the DEFAULT
+};
+
+// Classify a VALIDATED measurement. A non-positive/non-finite DOP, a non-3D mode
+// or too few satellites can NEVER be Good or Fair.
+QualityClass classifyQuality(int fixMode, int sats, double hdop, double pdop,
+                             const QualityThresholds& th);
+
+// The ACCEPT decision: strict accepts ONLY Good; the experimental policy may also
+// accept Fair. Rejected is NEVER accepted.
+bool qualityAccept(QualityClass cls, const QualityThresholds& th);
 
 }  // namespace trackpolicy

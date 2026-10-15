@@ -153,6 +153,24 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   // send gate only decides when a QUEUED record is transmitted. A sample is also
   // ALWAYS taken while the first anchor is still being assembled.
   const uint32_t nowMs = now();
+
+  // --- HEALTH: a position-RECORD-INDEPENDENT status line (never a fake position).
+  // It states WHICH layer blocks (GNSS no-fix / quality / anchor / network / TLS /
+  // HTTP / desync) and is emitted at most once per cfg.healthIntervalMs so a long
+  // outage is visible without flooding. It NEVER creates a record or a send.
+  const auto noteHealth = [&](const char* cls, const std::string& reason) {
+    st.healthClass = cls;
+    st.healthReason = reason;
+    st.lastHealthOk = (std::string(cls) == "OK");
+    const uint32_t hn = now();
+    if (st.healthEmits == 0 ||
+        trackpolicy::elapsedMs(hn, st.lastHealthMs) >= cfg.healthIntervalMs) {
+      st.lastHealthMs = hn;
+      ++st.healthEmits;
+      const std::string line = std::string("health: ") + cls + " - " + reason;
+      reportStage(onStage, ctx, line.c_str());
+    }
+  };
   const bool anchorReady = st.anchor.hasAnchor && st.movement.hasAnchor;
   const uint32_t sampleIntervalMs =
       st.movement.moving ? cfg.movingSampleIntervalMs : cfg.sampleIntervalMs;
@@ -183,6 +201,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   if (!needSample && !(sendDue && st.queue.count > 0)) {
     st.lastReason = "not due: sample/send interval not reached";
     ++st.skipCount;
+    noteHealth("IDLE", "sample/send interval not reached");
     return Step::NotDue;
   }
 
@@ -219,8 +238,17 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     reportStage(onStage, ctx, "acquire GNSS fix + UTC (bounded slice)");
     gnsstime::Plan gp;
     gp.maxWaitMs = sliceMs;  // <= ONE short slice, never the whole attempt
-    // ONE status line per slice: the wait stays visible without flooding the log.
-    gp.statusIntervalMs = sliceMs > 0 ? sliceMs : 1;
+    // ONE status line per slice, emitted INSIDE the slice. Previously
+    // statusIntervalMs == sliceMs swallowed the "AT+CGPSINFO wait" line (the
+    // status deadline landed exactly at the slice end): use ~half the slice,
+    // floored at 5 s and never longer than the slice itself.
+    {
+      const uint32_t halfSlice = sliceMs / 2u;
+      gp.statusIntervalMs = (halfSlice > 5000u) ? halfSlice : 5000u;
+      if (sliceMs > 0u && gp.statusIntervalMs > sliceMs) {
+        gp.statusIntervalMs = sliceMs;
+      }
+    }
     gp.pollIntervalMs = cfg.gnssPollIntervalMs;
     gp.readyWaitMs = cfg.gnssReadyWaitMs;
     gp.probeTimeoutMs = cfg.gnssProbeTimeoutMs;
@@ -239,6 +267,14 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     // enforced ACROSS calls by the persistent estimator.
     gp.qualitySampleGoal = 1;
     gp.maxQualitySamples = trackpolicy::kMaxAnchorSamples;
+    // EXPERIMENTAL quality policy (default strict): only consulted when enabled.
+    gp.qualityAllowFair = cfg.allowFairQuality;
+    gp.qualityFairMaxHdop = cfg.fairQualityMaxHdop;
+    gp.qualityFairMaxPdop = cfg.fairQualityMaxPdop;
+    // OPT-IN no-fix cross-check (diagnostic only): see tracker.h.
+    gp.noFixCgnssProbe = cfg.gnssNoFixCgnssProbe;
+    gp.noFixCgnssProbeIntervalMs = cfg.gnssNoFixCgnssProbeIntervalMs;
+    gp.maxNoFixCgnssProbes = cfg.gnssNoFixCgnssProbeMax;
     // READINESS CACHE: the full (bounded but long) readiness flow runs only on a
     // cold boot or after a terminal ERROR / power loss / restart, which clears
     // this flag again (see the Result::readinessInvalid handling below).
@@ -293,6 +329,11 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.anchorSamplesAccepted += gr.sampleCount;
     st.anchorDuplicates += gr.duplicateTimeSkipped;
     st.anchorUnmatched += gr.unmatchedRejected;
+    // QUALITY counters: make the ACTIVE policy's effect observable on a RUNNING
+    // device (accumulated across cycles, coordinate-free).
+    st.goodSamples += gr.goodAcceptedCount;
+    st.fairSamples += gr.fairAcceptedCount;
+    st.rejectedSamples += gr.qualityRejected;
 
     // MEASURED sampling cadence (coordinate-free): the real gap between samples.
     if (st.hasSampled) {
@@ -305,6 +346,18 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.hasSampled = true;
     st.lastSampleMs = now();
 
+    // PERIODIC STATUS: ONE compact, coordinate-free status stage every
+    // cfg.statusIntervalMs. The FIRST cycle emits immediately (lastStatusMs == 0) so
+    // a cold start is visible at once; the caller prints policy/counters/stack.
+    {
+      const uint32_t sn = now();
+      if (st.lastStatusMs == 0 ||
+          trackpolicy::elapsedMs(sn, st.lastStatusMs) >= cfg.statusIntervalMs) {
+        st.lastStatusMs = sn;
+        reportStage(onStage, ctx, "periodic status");
+      }
+    }
+
     // --- Feed the MATCHED samples into the PERSISTENT estimator IMMEDIATELY ---
     if (!st.anchor.hasAnchor && gr.sampleCount > 0) {
       double aLat = 0.0;
@@ -312,6 +365,11 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       trackpolicy::AnchorEstimate est;
       const uint16_t repeatsBefore = st.anchor.duplicates;
       for (uint8_t i = 0; i < gr.sampleCount; ++i) {
+        // GOOD-ONLY: a FAIR measurement must NEVER build or move the sensitive park
+        // anchor. It is a raw, experimental label and is kept OUT of the estimator.
+        if (gr.samples[i].qualityClass != trackpolicy::QualityClass::Good) {
+          continue;
+        }
         trackpolicy::AnchorSample smp;
         smp.lat = gr.samples[i].latitude;
         smp.lon = gr.samples[i].longitude;
@@ -397,6 +455,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     if (at.desynchronized() || gr.desynced) {
       st.desynced = true;
       st.lastReason = "AT channel desynchronised during GNSS acquisition";
+      noteHealth("AT_DESYNC", st.lastReason);
       return Step::Desynced;
     }
     if (!gr.timeFound || !gr.fix.valid) {
@@ -406,6 +465,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                             ? std::string("the GNSS engine is not ready")
                             : gr.reason;
         ++st.readyFailures;
+        noteHealth("RECOVERY", st.lastReason);
         return Step::NotReady;  // bounded re-prepare + backoff
       }
       st.lastErrorClass = "GNSS";
@@ -413,6 +473,15 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
           "no valid GNSS fix/UTC yet; the GNSS engine stays ON and the bounded "
           "search is retried";
       ++st.skipCount;
+      // A QUALITY rejection is told APART from a plain no-fix: the module HAS a
+      // fix but the initial quality gate refused it (e.g. HDOP/PDOP too high).
+      if (gr.lastPollOutcome == "quality-rejected") {
+        noteHealth("QUALITY_REJECTED", gr.lastQualityReason.empty()
+                                           ? std::string("quality gate refused")
+                                           : gr.lastQualityReason);
+      } else {
+        noteHealth("GNSS_NO_FIX", st.lastReason);
+      }
       // A due QUEUED record is NOT blocked by a fix-less search: the record
       // carries its OWN measurement time (never a fabricated "fresh" fix).
       //
@@ -443,13 +512,39 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.lastFixEpoch = gr.epochUtc;
     st.lastGnssEpoch = gr.epochUtc;  // diagnostic: the last SUCCESSFUL GNSS UTC
 
-    // --- 3b) No anchor yet -> do NOT spend this cycle on SEND preparation ----
-    if (!st.anchor.hasAnchor) {
+    // --- 3b) No anchor yet: the FIRST valid quality fix is STILL recorded -----
+    // A missing park anchor must NOT block ALL communication. The fix that reaches
+    // this point already passed the quality gate and carries position, time,
+    // quality, speed and course from ONE verified measurement, so it is stored as
+    // a record and the SEND section runs. Movement filtering (park anchor /
+    // relocation / turns) starts as soon as the anchor exists. The fix is NEVER
+    // forced onto the anchor and the quality gate is NEVER relaxed.
+    const bool haveAnchor = st.anchor.hasAnchor;
+    trackpolicy::MovementResult mr;  // default (no movement info) when no anchor
+    bool turnNow = false;            // set only while the park anchor exists
+    if (!haveAnchor) {
+      // FIRST valid quality fix: RECORD it and let the SEND section run. The park
+      // anchor is an INDEPENDENT background estimate -- it must NOT block the first
+      // usable position. The fix already passed the quality gate and carries
+      // position, time, quality, speed and course from ONE verified measurement; it
+      // is never re-stamped and no quality threshold is relaxed. Movement/park
+      // filtering simply starts once the anchor is built.
       st.lastMovementDecision = "PENDING-ANCHOR";
-      st.lastReason = "estimating the first anchor from matched quality samples";
-      ++st.skipCount;
-      return Step::FixUnavailable;  // nothing is sent until an anchor exists
+      st.lastReason =
+          "first quality fix recorded before the park anchor exists; the anchor "
+          "keeps building in the background";
+      noteHealth("OK", "first quality fix recorded/sent before the park anchor");
     }
+    // Movement is driven by EVERY accepted measurement (GOOD or FAIR). The movement
+    // REFERENCE is a SEPARATE concept from the sensitive park anchor: with no park
+    // anchor it self-seeds on the first accepted fix (MovementDecision::First) and
+    // then accumulates a time-ordered candidate history. A FAIR sample can therefore
+    // START and CONFIRM movement on its own -- but only under the EXISTING movement
+    // rules (>= 3 time-ordered samples, each step >= pairMinM, a consistent
+    // derived/GNSS speed): a SINGLE FAIR sample can never start movement. The
+    // sensitive park anchor is still built/moved ONLY by GOOD measurements (the
+    // anchor feed above), so this does NOT let FAIR define the park point.
+    if (gr.qualityAcceptedCount > 0u) {
 
     // --- 3c) Movement decision on EVERY accepted sample ----------------------
     trackpolicy::MovementFix mf;
@@ -482,8 +577,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     mth.relocateBearingSpreadDeg = cfg.relocateBearingSpreadDeg;
     mth.relocateMinSpanSec = cfg.relocateMinSpanSec;
 
-    const trackpolicy::MovementResult mr =
-        trackpolicy::evaluateMovement(mf, mth, st.movement);
+    mr = trackpolicy::evaluateMovement(mf, mth, st.movement);
     st.lastMovementDecision = trackpolicy::movementDecisionText(mr.decision);
     st.lastMovementDistanceM = mr.distanceFromAnchorM;
     st.lastMovementStepM = mr.stepDistanceM;
@@ -538,7 +632,6 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     // --- 3d) Turn detection FIRST: a real direction change must be known BEFORE
     // the record is selected, because a turn selects an extra record. A slow,
     // noisy bearing is never a turn (see trackpolicy::isTurn).
-    bool turnNow = false;
     if (!mr.reportAnchor) {
       if (st.haveLastFixForTurn && gr.epochUtc != 0 &&
           gr.epochUtc > st.lastFixEpochForTurn) {
@@ -567,6 +660,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       st.lastFixEpochForTurn = gr.epochUtc;
       st.haveLastFixForTurn = true;
     }
+    }  // end: movement filtering (only when the park anchor exists)
 
     // --- 3e) SELECT what to RECORD (a measurement is NOT a record) -----------
     // Refresh the production budget from MEASURED time. The interval is raised to
@@ -619,6 +713,15 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       rp.altitudeValid = gr.fix.altitudeValid;
       rp.altitudeM = gr.fix.altitudeM;
       rp.filteredAnchor = false;
+      // Carry the MEASUREMENT quality with the REAL fix (measurement -> queue ->
+      // HTTP). A park-anchor copy does NOT carry it, because it is not a single
+      // measurement. hdop/pdop are DOP values, never a metre accuracy.
+      if (gr.sampleCount > 0) {
+        rp.qualityValid = true;
+        rp.hdop = gr.samples[0].hdop;
+        rp.pdop = gr.samples[0].pdop;
+        rp.qualityClass = static_cast<int>(gr.samples[0].qualityClass);
+      }
     }
 
     const double sinceRecordM =
@@ -641,6 +744,18 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     } else if (sinceRecordMs >= st.recordBudget.intervalMs) {
       eligible = true;  // the steady interval (parked anchor / slow route)
       why = "interval";
+    }
+
+    // FAIR SENDING RULE (the class gates WHICH coordinate is queued, not only the
+    // movement decision): a FAIR raw point may be recorded ONLY while the device is
+    // in a GOOD-confirmed MOVING state, or when NO anchor exists yet (a raw accepted
+    // measurement). While an anchor is ESTABLISHED and the device is NOT moving, a
+    // FAIR raw jitter must NEVER enter the queue -- otherwise it would move the park
+    // point on the map even though the anchor itself is unchanged.
+    if (eligible && gr.goodAcceptedCount == 0u && st.anchor.hasAnchor &&
+        !st.movement.moving) {
+      eligible = false;
+      why = "fair-while-parked";
     }
 
     if (!eligible) {
@@ -840,6 +955,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
             std::string("network NOT ready (") +
             netrecovery::outcomeText(nr.outcome) + " at " +
             netrecovery::stageText(nr.failedStage) + "): " + nr.reason;
+        noteHealth("NETWORK", st.lastReason);
         // The blocker is stated on the log as well: a silent retry would hide
         // WHICH layer (SIM / registration / attach / PDP) is missing.
         reportStage(onStage, ctx, st.lastReason.c_str());
@@ -881,6 +997,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                             ? "TLS context 2 was not provisioned and verified"
                             : tr.reason;
         ++st.readyFailures;
+        noteHealth("TLS", st.lastReason);
         return Step::NotReady;
       }
       st.contextVerified = true;
@@ -914,6 +1031,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
         st.lastReason =
             "the server web root did not answer HTTP 200 at startup; retrying";
         ++st.readyFailures;
+        noteHealth("HTTP", st.lastReason);
         return Step::NotReady;
       }
     }
@@ -937,6 +1055,10 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     fx.courseDeg = tp.courseDeg;
     fx.altitudeValid = tp.altitudeValid;
     fx.altitudeM = tp.altitudeM;
+    fx.qualityValid = tp.qualityValid;
+    fx.hdop = tp.hdop;
+    fx.pdop = tp.pdop;
+    fx.qualityClass = tp.qualityClass;
 
     reportStage(onStage, ctx, "send ONE position (https)");
     const uint32_t sendStartMs = now();
@@ -986,6 +1108,7 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.lastHttpStatus = pr.parsed ? pr.status : -1;
     if (pr.parsed && pr.status == kAcceptedHttpStatus) {
       st.lastErrorClass.clear();
+      noteHealth("OK", "position accepted (HTTP 200; a DB/map row is separate)");
       st.lastHttpEpoch = st.haveReference
                              ? trackpolicy::projectEpoch(st.refEpoch, st.refMs,
                                                          now())

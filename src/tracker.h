@@ -158,6 +158,15 @@ struct Config {
   uint32_t gnssResyncTimeoutMs = 2000;
   uint8_t  gnssResyncTries = 3;
 
+  // OPT-IN no-fix CROSS-CHECK (DIAGNOSTIC ONLY). While AT+CGPSINFO keeps
+  // answering "no fix", ask the SEPARATE AT+CGNSSINFO command (bounded + rate
+  // limited) and print ONE coordinate-free comparison line (terminal result /
+  // fix state / satellites / DOP). It changes NOTHING in the position, time,
+  // quality-gate or send paths. See gnsstime::Plan for the exact semantics.
+  bool     gnssNoFixCgnssProbe = false;
+  uint32_t gnssNoFixCgnssProbeIntervalMs = 30000;
+  uint8_t  gnssNoFixCgnssProbeMax = 10;
+
   // --- Bounded GNSS SLICING (scheduler level) -------------------------------
   // ONE acquisition attempt keeps its documented cap (gnssMaxWaitMs, <= 10 min),
   // but the attempt is now executed as a series of SHORT slices: each step()
@@ -195,6 +204,25 @@ struct Config {
   uint32_t backoffBaseMs = 5000;        // first retry delay after a failure
   uint32_t backoffCapMs = 300000;       // backoff ceiling (<= 5 min)
   uint32_t maxSleepMs = 300000;         // hard cap for any single sleep
+
+  // HEALTH reporting (position-RECORD-INDEPENDENT): at most ONE health line per
+  // this interval, so a long outage stays visible without flooding the log. A
+  // health line NEVER creates a record or a send and never fabricates a position.
+  uint32_t healthIntervalMs = 300000;   // <= one health line / 5 min
+
+  // PERIODIC STATUS interval: while the tracker RUNS, step() emits ONE compact,
+  // coordinate-free status stage this often, so the ACTIVE policy, the quality
+  // counters and (on the device) the stack headroom stay OBSERVABLE in the loop --
+  // the full status block otherwise prints only when run() returns (desync/stop).
+  uint32_t statusIntervalMs = 60000;    // <= one status line / minute
+
+  // EXPERIMENTAL quality policy. When TRUE a FAIR measurement (inside the fair
+  // HDOP/PDOP bounds but outside GOOD) is ALSO accepted. DEFAULT false = the strict
+  // original behaviour. A FAIR sample NEVER builds/moves the sensitive park anchor
+  // and NEVER drives the movement decision by itself (see tracker.cpp).
+  bool   allowFairQuality = false;
+  double fairQualityMaxHdop = 3.0;
+  double fairQualityMaxPdop = 6.0;
 
   // ONE startup web-root check (never repeated per send).
   bool rootCheckAtStartup = true;
@@ -263,6 +291,17 @@ struct Status {
   bool gnssRecoveryUsed = false;     // the ONE controlled power-cycle was spent
   bool gnssErrorStorm = false;    // the poll stopped early on repeated terminal ERRORs
 
+  // --- HEALTH: position-RECORD-INDEPENDENT status --------------------------
+  // One class per blocking layer, so no-fix / quality / anchor / network / TLS /
+  // HTTP / desync are told APART. This NEVER creates a position, never a record
+  // and never a send; it only states the current blocker (coordinate-free).
+  std::string healthClass;   // IDLE/GNSS_NO_FIX/QUALITY_REJECTED/ANCHOR_PENDING/
+                             // NETWORK/TLS/HTTP/AT_DESYNC/RECOVERY/OK
+  std::string healthReason;  // short, coordinate-free explanation
+  uint32_t healthEmits = 0;  // health lines actually emitted
+  uint32_t lastHealthMs = 0; // monotonic time of the last health line
+  bool lastHealthOk = false; // the last health class was OK
+
   // Movement-filter state + diagnostics. Only the decision text, distances (m)
   // and speeds (km/h) are safe to log; NO coordinate is stored here for logging.
   trackpolicy::MovementState movement;  // anchor / samples / cluster / moving
@@ -295,6 +334,14 @@ struct Status {
   double   lastAnchorHdopMin = -1.0;   // HDOP of the kept samples (-1 = unknown)
   double   lastAnchorHdopMean = -1.0;
   double   lastAnchorHdopMax = -1.0;
+
+  // ACCEPTED-measurement QUALITY counters (accumulated across cycles). They make the
+  // ACTIVE policy's effect visible on a RUNNING device. Coordinate-free; a count is
+  // never a position and never a metre accuracy.
+  uint32_t goodSamples = 0;      // accepted measurements labelled GOOD
+  uint32_t fairSamples = 0;      // accepted measurements labelled FAIR (experimental)
+  uint32_t rejectedSamples = 0;  // fixes the quality gate REFUSED
+  uint32_t lastStatusMs = 0;     // monotonic time of the last PERIODIC status line
 
   // --- Sampling / recording metrics (coordinate-free) ------------------------
   bool     gnssReadyCached = false;    // the readiness flow was verified this boot

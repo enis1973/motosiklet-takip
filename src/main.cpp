@@ -122,6 +122,16 @@ static void printEnvironment() {
   Serial.println(F("  Modem power: not driven in software (use the \"4G\" DIP switch)."));
 #if defined(DIAG_TRACK_LOOP) && DIAG_TRACK_LOOP
   Serial.println(F("  Scope      : CONTINUOUS tracking (GNSS UTC, no laptop; <=1 position/60 s)."));
+  // WHICH quality policy THIS IMAGE uses (coordinate-free): a strict image can never
+  // be mistaken for the experimental one.
+  Serial.print(F("  Quality    : "));
+  Serial.println(appcfg::TRACK_LOOP_ALLOW_FAIR_QUALITY
+                     ? F("EXPERIMENTAL (GOOD+FAIR accepted; FAIR is experimental)")
+                     : F("STRICT (GOOD only)"));
+  Serial.print(F("  Fair bounds: HDOP <= "));
+  Serial.print(appcfg::TRACK_LOOP_FAIR_MAX_HDOP, 1);
+  Serial.print(F("  PDOP <= "));
+  Serial.println(appcfg::TRACK_LOOP_FAIR_MAX_PDOP, 1);
 #elif defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
   Serial.println(F("  Scope      : ONE real position report to our server (uniqueId, no IMEI)."));
 #elif defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
@@ -821,11 +831,50 @@ static void persistRunState(const char* why) {
   Serial.println(encoded.c_str());
 }
 
+// PERIODIC STATUS printer (coordinate-free): the ACTIVE policy, the MEASURED stack
+// headroom and the quality/route counters, so a RUNNING device stays observable
+// without waiting for the loop to stop.
+static void printPeriodicStatus() {
+  if (g_status == nullptr) {
+    return;
+  }
+  const tracker::Status& st = *g_status;
+  Serial.print(F("  [status] policy="));
+  Serial.print(appcfg::TRACK_LOOP_ALLOW_FAIR_QUALITY ? F("EXPERIMENTAL")
+                                                     : F("STRICT"));
+  Serial.print(F(" stackFree="));
+  Serial.print(static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
+  Serial.print(F(" good="));
+  Serial.print(static_cast<unsigned long>(st.goodSamples));
+  Serial.print(F(" fair="));
+  Serial.print(static_cast<unsigned long>(st.fairSamples));
+  Serial.print(F(" rejected="));
+  Serial.print(static_cast<unsigned long>(st.rejectedSamples));
+  Serial.print(F(" queue="));
+  Serial.print(static_cast<unsigned>(st.queue.count));
+  Serial.print(F(" attempts="));
+  Serial.print(static_cast<unsigned long>(st.attemptCount));
+  Serial.print(F(" sent="));
+  Serial.print(static_cast<unsigned long>(st.successCount));
+  Serial.print(F(" sendIntervalSec="));
+  Serial.print(static_cast<unsigned>(st.lastEffectiveSendIntervalSec));
+  Serial.print(F(" anchor="));
+  Serial.print(st.anchor.hasAnchor ? F("yes") : F("no"));
+  Serial.print(F(" moving="));
+  Serial.print(st.movement.moving ? F("yes") : F("no"));
+  Serial.print(F(" health="));
+  Serial.println(st.healthClass.c_str());
+}
+
 static void trackStage(void* /*ctx*/, const char* stage) {
   Serial.print(F("  [stage] "));
   Serial.println(stage);
   // TRANSITIONS ONLY: a stage line is NOT a persistent event.
   const std::string s(stage);
+  if (s == "periodic status") {
+    printPeriodicStatus();
+    return;
+  }
   if (s.find("quality sample") != std::string::npos) {
     persistRunState("first quality fix / anchor feed");
   } else if (s.find("send result: HTTP 200") != std::string::npos) {
@@ -1269,6 +1318,19 @@ static void runTrackLoop() {
   // fix-less slice can never hold the send gate for the whole attempt.
   cfg.gnssSliceMs = appcfg::TRACK_LOOP_GNSS_SLICE_MS;
   cfg.gnssSlicePauseMs = appcfg::TRACK_LOOP_GNSS_SLICE_PAUSE_MS;
+  // OPT-IN no-fix cross-check (DIAGNOSTIC ONLY): while +CGPSINFO says "no fix",
+  // ALSO ask the SEPARATE +CGNSSINFO command (bounded + rate limited) and print
+  // ONE coordinate-free comparison line. Nothing from the probe is ever used.
+  cfg.gnssNoFixCgnssProbe = appcfg::TRACK_LOOP_GNSS_NOFIX_CGNSS_PROBE;
+  cfg.gnssNoFixCgnssProbeIntervalMs =
+      appcfg::TRACK_LOOP_GNSS_NOFIX_CGNSS_INTERVAL_MS;
+  cfg.gnssNoFixCgnssProbeMax = appcfg::TRACK_LOOP_GNSS_NOFIX_CGNSS_MAX;
+  // EXPERIMENTAL quality policy (default strict): see config.h.
+  cfg.allowFairQuality = appcfg::TRACK_LOOP_ALLOW_FAIR_QUALITY;
+  cfg.fairQualityMaxHdop = appcfg::TRACK_LOOP_FAIR_MAX_HDOP;
+  cfg.fairQualityMaxPdop = appcfg::TRACK_LOOP_FAIR_MAX_PDOP;
+  // PERIODIC STATUS: keep the policy/counters/stack observable while RUNNING.
+  cfg.statusIntervalMs = appcfg::TRACK_LOOP_STATUS_INTERVAL_MS;
   // A queued record is history, not an unlimited claim of freshness.
   cfg.maxQueuedAgeSec = appcfg::TRACK_MAX_QUEUED_AGE_SEC;
   // Bounded NETWORK recovery: standard 3GPP commands on the EXISTING context; NO

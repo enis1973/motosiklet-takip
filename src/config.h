@@ -55,30 +55,39 @@ constexpr uint32_t CONSOLE_BAUD = 115200;
 //                                                                    -> excluded
 //
 // Outcome for the candidates the task named (checked, NOT assumed):
-//   GPIO1  -- not listed as used by the tables available offline, BUT its role
-//             in the CAMERA-connector table is NOT verified (open item below)
+//   GPIO1  -- EXCLUDED. It is not listed as used by the tables available offline,
+//             BUT it may be wired to the on-board BATTERY-ADC / voltage-divider
+//             sense net on this board revision. That role is NOT verified
+//             offline, so driving I2C on it could disturb an analogue
+//             measurement -> it is NOT used.
 //   GPIO2  -- DOCUMENTED as the V1 battery-gauge SCL   -> REJECTED
 //   GPIO21 -- DOCUMENTED as a modem-power candidate    -> REJECTED
 //
-// CORRECTION (2026-10-14): an earlier revision of this comment claimed that no
-// official table lists GPIO7/GPIO8 as used. That was WRONG -- in the official
-// Arduino-page camera table they are CAMERA-CONNECTOR DATA lines. They are used
-// here ONLY because this setup has NO camera module fitted: nothing else drives
+// CHOSEN MAPPING (SDA/SCL/INT1) -- CONDITION: NO CAMERA IS USED.
+// In the official Arduino-page camera table GPIO7, GPIO8 and GPIO9 are
+// CAMERA-CONNECTOR lines. They are used here ONLY because this setup has NO
+// camera module fitted and the "CAM" DIP switch is OFF: nothing else drives
 // them, and the sensor test puts nothing but its own open-drain I2C / input
 // function on them. A fitted camera WOULD drive them, so this mapping must move
 // before a camera is ever attached.
+//   SDA  = GPIO7  (camera-connector line)
+//   SCL  = GPIO8  (camera-connector line)
+//   INT1 = GPIO9  (camera-connector line)
 //
-// OPEN ITEMS (not resolvable offline): the camera-connector pin table differs
+// OPEN ITEM (not resolvable offline): the camera-connector pin table differs
 // between V1 and V2, so the revision of THIS unit (the "V2.0" silkscreen on the
-// back) and GPIO1's role in that table must both be checked by hand BEFORE
-// wiring.
+// back) must be confirmed by hand BEFORE wiring.
 //
-// The HW-614 SUPPLY (VS/3V3/5V) and its I2C PULL-UPS are NOT verified here: this
-// firmware makes NO assumption about them. It only drives the open-drain I2C
-// pins and reads INT1 as an input.
-constexpr int      SENSOR_I2C_SDA_PIN    = 1;
-constexpr int      SENSOR_I2C_SCL_PIN    = 7;
-constexpr int      SENSOR_INT1_PIN       = 8;
+// PULL-UPS (NOT ASSERTED): whether the HW-614 module already carries the I2C
+// pull-up resistors is NOT verified here, and this firmware makes NO claim that
+// an external resistor is required (nor that it is not). The module's own wiring
+// must be read from the HW-614 documentation and measured on the part in hand
+// BEFORE any pull-up decision. The HW-614 SUPPLY (VS/3V3/5V) is NOT assumed
+// either: this firmware only drives the open-drain I2C pins and reads INT1 as an
+// input.
+constexpr int      SENSOR_I2C_SDA_PIN    = 7;
+constexpr int      SENSOR_I2C_SCL_PIN    = 8;
+constexpr int      SENSOR_INT1_PIN       = 9;
 constexpr uint32_t SENSOR_I2C_HZ         = 100000;  // conservative bus speed
 constexpr uint32_t SENSOR_I2C_TIMEOUT_MS = 50;      // bounded Wire timeout
 
@@ -158,6 +167,10 @@ constexpr uint8_t  AT_RETRY_CAP           = 8;
 // The whole GNSS section (including the ready flow and the recovery power-cycle)
 // shares the SINGLE absolute deadline above, so it can never exceed 10 minutes.
 constexpr uint32_t GNSS_NMEA_LISTEN_MS  = 30000;  // max NMEA listen window (30 s)
+// SHORT NMEA window for the CGNSSINFO-vs-GGA/GSA DOP comparison (section 6h): a
+// few seconds are enough for >= 1 GGA + 1 GSA at the module's 1 Hz output, and
+// three such rounds stay well inside the bounded GNSS budget.
+constexpr uint32_t GNSS_DOP_LISTEN_MS   = 6000;   // per DOP-comparison window
 
 // Bounded GNSS fix-retry loop (only used when no fix was found after the NMEA
 // listen). The loop is capped by BOTH a round count and a total time budget, so
@@ -302,6 +315,11 @@ constexpr uint32_t TRACK_LOOP_SEND_INTERVAL_SEC     = 60;      // PARKED cadence
 // is the ROUTE TARGET (initial: 5 s). It is a TARGET, not a promise: the achieved
 // cadence is MEASURED (sendGapMs/maxSendGapMs) and reported as met/not met.
 constexpr uint32_t TRACK_LOOP_MOVING_SEND_INTERVAL_SEC = 5;
+// PERIODIC STATUS: while the tracker RUNS, ONE compact, coordinate-free status line
+// (active policy, quality counters, stack headroom, queue/send) is emitted this
+// often. Without it the full status block prints ONLY when the loop stops, so a
+// running device's policy/counters are invisible in the serial log.
+constexpr uint32_t TRACK_LOOP_STATUS_INTERVAL_MS = 60000;  // <= 1 line / minute
 // A BACKLOG (more than TRACK_LOOP_BACKLOG_SEND_THRESHOLD records waiting) is
 // drained with this SHORT interval instead of the park cadence, so a fast or
 // recovered link is never throttled after an outage. The UART still carries ONE
@@ -321,6 +339,40 @@ constexpr uint32_t TRACK_LOOP_BACKOFF_CAP_MS        = 300000;  // backoff ceilin
 constexpr uint32_t TRACK_LOOP_SLEEP_CAP_MS          = 300000;  // hard cap per sleep
 constexpr bool     TRACK_LOOP_ROOT_CHECK_AT_STARTUP = true;    // once at startup only
 constexpr bool     TRACK_LOOP_GNSS_ALLOW_RECOVERY   = true;    // ONE recovery per boot
+
+// OPT-IN no-fix CROSS-CHECK (DIAGNOSTIC ONLY). While AT+CGPSINFO keeps answering
+// "no fix", the tracker may ALSO ask the SEPARATE AT+CGNSSINFO command -- bounded
+// and rate limited -- and print ONE coordinate-free comparison line (terminal
+// result / fix state / satellite count / DOP). It NEVER feeds the position, the
+// time, the quality gate or the send gate: nothing from this probe is ever used.
+// Enabled for the controlled device test that must tell "+CGPSINFO no-fix" apart
+// from "+CGNSSINFO sees a fix".
+constexpr bool     TRACK_LOOP_GNSS_NOFIX_CGNSS_PROBE       = true;
+constexpr uint32_t TRACK_LOOP_GNSS_NOFIX_CGNSS_INTERVAL_MS = 30000;  // between probes
+constexpr uint8_t  TRACK_LOOP_GNSS_NOFIX_CGNSS_MAX         = 10;     // per bounded call
+
+// EXPERIMENTAL quality policy (DEFAULT STRICT). When enabled, a FAIR measurement
+// (HDOP/PDOP inside the FAIR bounds but outside GOOD) is ALSO accepted and LABELLED.
+// FAIR never builds/moves the park anchor; it can START/CONFIRM movement only via the
+// SEPARATE movement reference, under the existing movement rules. A label is NEVER a
+// metre accuracy.
+//
+// It is enabled ONLY by an EXPLICIT build flag, so a STRICT image can never be
+// confused with the experimental one: the `-track-fair` environment defines
+// TRACK_EXPERIMENTAL_QUALITY=1; EVERY other build keeps the strict default (0).
+#ifndef TRACK_EXPERIMENTAL_QUALITY
+#define TRACK_EXPERIMENTAL_QUALITY 0
+#endif
+constexpr bool     TRACK_LOOP_ALLOW_FAIR_QUALITY   =
+    (TRACK_EXPERIMENTAL_QUALITY != 0);
+// Compile-time guard: the explicit flag MUST enable the policy, so a `-fair` image
+// can never accidentally build in the STRICT state.
+#if TRACK_EXPERIMENTAL_QUALITY
+static_assert(TRACK_LOOP_ALLOW_FAIR_QUALITY,
+              "TRACK_EXPERIMENTAL_QUALITY=1 must ENABLE the FAIR policy");
+#endif
+constexpr double   TRACK_LOOP_FAIR_MAX_HDOP        = 3.0;
+constexpr double   TRACK_LOOP_FAIR_MAX_PDOP        = 6.0;
 
 // Bounded AT recovery: a single GNSS poll/probe timeout (a common transient while
 // the module is busy with the GNSS engine) must NOT become a permanent stop. The

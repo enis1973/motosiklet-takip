@@ -11,15 +11,21 @@
 // ONE real position report to our Traccar server (Arduino-free, host-testable).
 //
 // Protocol: the Traccar OsmAnd HTTP GET. The server-side decoder is the OFFICIAL
-// Traccar source (src/main/java/org/traccar/protocol/OsmAndProtocolDecoder.java),
-// which defines the field units used here:
+// Traccar source (src/main/java/org/traccar/protocol/OsmAndProtocolDecoder.java,
+// reviewed at commit 77b4b1354d64dece8a425f8c2a8923a20393b642), which defines the
+// field units used here:
 //     id        : the tracker identifier (NOT the IMEI)
 //     lat, lon  : degrees
 //     timestamp : Unix epoch SECONDS
 //     speed     : KNOTS ("kn")   <- verified in the decoder
 //     bearing   : degrees
 //     altitude  : metres
-//     accuracy  : metres
+//     accuracy  : metres        <- supported by the decoder; NOT used here
+//     hdop      : HDOP (DOP, dimensionless) -> decoder's standard Position.KEY_HDOP
+//     pdop      : PDOP (DOP, dimensionless) -> the decoder stores any custom key
+//     quality   : policy label "good"/"fair" -> the decoder stores any custom key
+// hdop/pdop/quality are appended ONLY for a REAL measurement, are DOP values (never
+// a metre accuracy), and their STORAGE on our server is verified separately.
 //
 // This module ONLY builds and sends the request; it never logs the URL, the raw
 // AT answer, the IMEI or any credential. Rules:

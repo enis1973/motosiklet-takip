@@ -32,7 +32,8 @@
 //   * the sensor's absolute scale/zero-g offset is NOT calibrated or verified
 //     here; the scale printed is the one implied by the DATA_FORMAT this program
 //     writes;
-//   * the HW-614 supply and its I2C pull-ups are NOT verified and NOT assumed.
+//   * the HW-614 supply and its I2C pull-ups are NOT verified and NOT assumed;
+//     this program makes NO claim that an EXTERNAL pull-up resistor is required.
 // ---------------------------------------------------------------------------
 
 #include <Arduino.h>
@@ -153,6 +154,9 @@ void printScopeNotes() {
   Serial.println(F("  route, or of any position accuracy."));
   Serial.println(F("  HW NOTE   : the HW-614 supply rail (VS/3V3/5V) and its I2C"));
   Serial.println(F("  pull-ups are NOT verified by this firmware and are NOT assumed."));
+  Serial.println(F("  NO claim is made that an EXTERNAL pull-up resistor is required:"));
+  Serial.println(F("  the module's own pull-up arrangement must be read from the"));
+  Serial.println(F("  HW-614 documentation and measured on the part first."));
   Serial.println(F("  WIRING NOTE: board signals used -- SDA, SCL, INT1 (plus the module's"));
   Serial.println(F("  own supply and ground). On the CHIP, I2C needs CS HIGH and SDO selects"));
   Serial.println(F("  the address (0x53 = low, 0x1D = high); whether the HW-614 MODULE breaks"));
@@ -177,9 +181,13 @@ void run() {
   Serial.print(F(" kHz / "));
   Serial.print(appcfg::SENSOR_I2C_TIMEOUT_MS);
   Serial.println(F(" ms (both bounded)"));
-  Serial.println(F("  NOTE: GPIO2/3 (V1) and GPIO15/16 (V2) belong to the on-board"));
-  Serial.println(F("  battery gauge, GPIO21/22/33 are UNVERIFIED modem-power"));
-  Serial.println(F("  candidates: none of them is used here."));
+  Serial.println(F("  NOTE: GPIO1 is EXCLUDED (it may be wired to the on-board"));
+  Serial.println(F("  battery-ADC / voltage-divider sense net; role NOT verified offline)."));
+  Serial.println(F("  NOTE: GPIO7/8/9 are CAMERA-CONNECTOR lines, usable ONLY while NO"));
+  Serial.println(F("  camera is used/fitted (CAM DIP switch OFF); a fitted camera would"));
+  Serial.println(F("  drive them. GPIO2/3 (V1) and GPIO15/16 (V2) belong to the on-board"));
+  Serial.println(F("  battery gauge, GPIO21/22/33 are UNVERIFIED modem-power candidates:"));
+  Serial.println(F("  none of them is used here."));
 
   Wire.begin(appcfg::SENSOR_I2C_SDA_PIN, appcfg::SENSOR_I2C_SCL_PIN);
   Wire.setClock(appcfg::SENSOR_I2C_HZ);

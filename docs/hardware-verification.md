@@ -375,30 +375,40 @@ one interrupt input. The prepared mapping is:
 
 | Signal | Pin | Evidence status |
 |---|---|---|
-| I2C SDA | **GPIO1** | not listed as used by any table available offline; **its role in the camera-connector table is NOT verified** |
-| I2C SCL | **GPIO7** | **camera-connector DATA line** per the official Arduino-page camera table (user-supplied table). Usable here ONLY because no camera module is fitted |
-| INT1 input | **GPIO8** | **camera-connector DATA line** likewise |
+| I2C SDA | **GPIO7** | **camera-connector line** per the official Arduino-page camera table. Usable here ONLY because no camera is used/fitted |
+| I2C SCL | **GPIO8** | **camera-connector line** likewise |
+| INT1 input | **GPIO9** | **camera-connector line** likewise |
 
-**CORRECTION (2026-10-14).** An earlier revision of this section stated that
-GPIO7 and GPIO8 were "not listed as used". **That was wrong**: they are camera
-data lines. The claim is withdrawn here. The pins remain usable in the CURRENT
-setup only because the camera is not used **and no camera module is fitted**.
+**CHANGE (2026-10-14).** The mapping was moved to **SDA = GPIO7, SCL = GPIO8,
+INT1 = GPIO9**. The previous mapping (SDA = GPIO1, SCL = GPIO7, INT1 = GPIO8) is
+withdrawn: **GPIO1 is EXCLUDED** because it may be wired to the on-board
+**battery-ADC / voltage-divider sense net** on this board revision. That role is
+**not verified** offline, so driving I2C on GPIO1 could disturb an analogue
+measurement; it is therefore **not used**.
+
+**CONDITION: THE CAMERA IS NOT USED.** In the official Arduino-page camera table
+GPIO7, GPIO8 and GPIO9 are **camera-connector lines**. They are used here ONLY
+because this setup has **no camera module fitted** and the **"CAM" DIP switch is
+OFF**: nothing else drives them, and the sensor test puts only its own
+open-drain I2C / input function on them (SDA/SCL/INT1). A **FITTED camera WOULD
+drive them**, so **this mapping must move before a camera is ever attached**.
 
 **Suitability for the current setup (camera and TF card unused):**
 * the sensor test never touches the camera connector, the TF card or their
   drivers, and it puts only its own SDA/SCL/INT1 functions on these pins
   (open-drain I2C + an input) -- so nothing else drives them;
-* a FITTED camera module would drive GPIO7/GPIO8 -> this mapping must move
+* a FITTED camera module would drive GPIO7/GPIO8/GPIO9 -> this mapping must move
   before a camera is ever attached;
 * the board revision cannot be read in software: the camera pin table differs
   between V1 and V2 and is not reproduced offline, so the revision of THIS unit
   (the "V2.0" silkscreen on the back) must be confirmed by hand. **That is the
-  missing evidence** for GPIO1 in particular.
+  missing evidence** for the camera-connector lines.
 
 Rejected candidates (evidence, not preference):
 
 | Candidate | Verdict | Evidence |
 |---|---|---|
+| GPIO1 | **EXCLUDED** | may be wired to the on-board **battery-ADC / voltage-divider sense net** (role NOT verified offline); using it could disturb an analogue measurement |
 | GPIO2 | **REJECTED** | §6: the on-board MAX17048 battery gauge uses `Wire.begin(3, 2)` on **V1** — GPIO2 is the gauge's SCL there |
 | GPIO21 | **REJECTED** | §3.2: official sources disagree about the modem power pin and the V2 Arduino example drives **pin 21**; using it could fight the modem power net |
 | GPIO3 / GPIO15 / GPIO16 | excluded | the same gauge uses GPIO3 (V1 SDA) and GPIO15/16 (V2) |
@@ -412,8 +422,9 @@ GPIO33..37 (octal PSRAM, if fitted) are reserved by the CHIP and GPIO0/GPIO45
 are the ESP32-S3 strapping pins, so they are excluded as well.
 
 **OPEN ITEMS (explicitly NOT resolved):**
-1. the camera-connector pin table (V1 vs V2) is not available offline: GPIO7/8 are
-   camera data lines and **GPIO1's role in that table is unknown**;
+1. the camera-connector pin table (V1 vs V2) is not available offline: GPIO7/8/9
+   are camera-connector lines and their exact function must be read from that
+   table for THIS unit's revision;
 2. the HW-614 module's supply arrangement and its I2C pull-ups are unverified;
 3. whether the HW-614 module breaks out **CS** and **SDO** is unverified (below).
 
@@ -444,6 +455,12 @@ So the honest statement is: **at least 4 wires, 5 with INT1, and up to 7** if th
 module breaks CS and SDO out without tying them. Which of these applies to the
 HW-614 **must be read from that module's own documentation**, and the jumpers
 (or the lack of them) verified on the part in hand.
+
+**PULL-UPS — NOT ASSERTED (2026-10-14).** Whether the HW-614 module already
+carries the I2C **pull-up resistors** is **NOT verified here**, and this project
+therefore makes **NO claim that an EXTERNAL pull-up resistor is required** (nor
+that it is not). The pull-up arrangement **must be read from the HW-614 module
+documentation and measured on the actual part** before any pull-up decision.
 
 **Supply (VS / 3V3 / 5V) and the I2C pull-ups are NOT determined here.** This
 firmware makes no assumption about them: it only drives the open-drain I2C pins

@@ -147,6 +147,7 @@ struct Report {
   bool nmea_saw_gga = false;
   bool nmea_saw_gsv = false;
   bool nmea_saw_rmc = false;
+  bool nmea_saw_gsa = false;  // a GSA (fix type + DOP) sentence was seen
   int nmea_satellites_in_view = -1;  // -1 = not reported
   int nmea_satellites_used = -1;     // -1 = not reported
   Tri nmea_fix = Tri::Unknown;
@@ -238,6 +239,15 @@ struct Report {
   int nmea_sats_with_signal = 0;  // GSV entries with C/N0 > 0
   int nmea_max_snr = -1;          // dBHz, -1 = not measured
   int nmea_avg_snr = -1;          // dBHz, -1 = not measured
+
+  // CGNSSINFO vs NMEA GGA/GSA DOP comparison (SAME session; values are NEVER
+  // averaged). `cmp_gap_ms` is the MONOTONIC gap between the AT+CGNSSINFO query
+  // and the NMEA listen window; GSA carries no time-of-day, so no identical-epoch
+  // claim is made.
+  int dop_cmp_rounds = 0;       // comparisons actually taken (goal >= 3)
+  int dop_cmp_agree = 0;        // rounds where the FIRST GSA agreed with CGNSSINFO
+  double cmp_gga_hdop = -1.0;   // last GGA HDOP (-1 = not reported)
+  uint32_t cmp_gap_ms = 0;      // last monotonic gap (ms)
   bool nmea_gps_in_view_valid = false;
   int nmea_gps_in_view = -1;
   bool nmea_glonass_in_view_valid = false;

@@ -1374,6 +1374,50 @@ static void test_gnss_time_repeated_no_fix_answers_end_without_desync() {
   TEST_ASSERT_TRUE(out.waitedMs <= 4500u);    // the budget is honoured
 }
 
+// OPT-IN no-fix CROSS-CHECK: while AT+CGPSINFO reports "no fix", the module may
+// ask the SEPARATE AT+CGNSSINFO command ONCE (bounded) and REPORT it -- but the
+// probe result is NEVER used as a fix/time and never reaches the caller.
+static void test_gnss_time_no_fix_cross_check_probes_cgnss_without_using_it() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR=1", "+CGNSSPWR: READY!\r\nOK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n");  // no fix, every poll
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());            // ...but CGNSSINFO fixed
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Plan p = testGnssPlan();
+  p.noFixCgnssProbe = true;
+  gnsstime::Result out;
+  runGnssTime(s, p, out);
+
+  TEST_ASSERT_TRUE(out.noFixCgnssProbes >= 1u);   // the cross-check actually ran
+  TEST_ASSERT_TRUE(out.noFixCgnssWithFix >= 1u);  // ...and CGNSSINFO HAD a fix
+  TEST_ASSERT_TRUE(countOccurrences(s.tx(), "AT+CGNSSINFO") >= 1u);
+  // The probe is DIAGNOSTIC ONLY: it must NOT become a fix or a UTC, and it must
+  // not end the search as a success.
+  TEST_ASSERT_FALSE(out.timeFound);
+  TEST_ASSERT_EQUAL_UINT32(0u, out.sampleCount);
+  TEST_ASSERT_FALSE(out.desynced);
+}
+
+// DEFAULT (probe OFF): a no-fix answer must NOT trigger any AT+CGNSSINFO query,
+// so the existing behaviour is provably unchanged.
+static void test_gnss_time_default_no_fix_does_not_cross_check() {
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR=1", "+CGNSSPWR: READY!\r\nOK\r\n");
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 0\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  gnsstime::Result out;
+  runGnssTime(s, testGnssPlan(), out);  // testGnssPlan(): noFixCgnssProbe == false
+
+  TEST_ASSERT_EQUAL_UINT32(0u, out.noFixCgnssProbes);
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s.tx(), "AT+CGNSSINFO"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -1423,6 +1467,8 @@ int main(int, char**) {
   RUN_TEST(test_gnss_time_resyncs_after_one_poll_timeout_and_continues);
   RUN_TEST(test_gnss_time_resync_failure_is_an_honest_desync);
   RUN_TEST(test_gnss_time_repeated_no_fix_answers_end_without_desync);
+  RUN_TEST(test_gnss_time_no_fix_cross_check_probes_cgnss_without_using_it);
+  RUN_TEST(test_gnss_time_default_no_fix_does_not_cross_check);
 
   return UNITY_END();
 }

@@ -311,6 +311,39 @@ struct NmeaSummary {
   int satellitesUsed = -1;    // <num sats used> from the GGA sentence
   bool fix = false;           // GGA quality > 0, or RMC status == 'A'
 
+  // --- GGA quality (HDOP) ---------------------------------------------------
+  // The GGA sentence carries <fixQuality>, <numSat> and <HDOP>. `fix` and
+  // `satellitesUsed` above already hold quality/used; the HDOP is kept here as
+  // its OWN value (never averaged) so it can be compared with a DIFFERENT
+  // command's DOP. `ggaHasUtc` only records that a time-of-day was present; a
+  // GGA time-of-day is NOT a full epoch and must never be treated as one.
+  bool ggaHdopValid = false;
+  double ggaHdop = 0.0;
+  bool ggaHasUtc = false;
+
+  // --- GSA (fix type + DOP), kept SEPARATE per talker/system ---------------
+  // ONE GSA sentence reports the fix TYPE and PDOP/HDOP/VDOP for ONE satellite
+  // system. Entries are NEVER merged or averaged: a repeat for the SAME talker
+  // UPDATES that entry; a different talker is a different entry. NMEA 4.1 adds
+  // an OPTIONAL system-ID as the LAST field after VDOP (1=GPS, 2=GLONASS,
+  // 3=Galileo, 4=BeiDou, 5=QZSS, 6=NavIC); when it is absent `systemId` is -1
+  // (it is NOT asserted to be 0). An empty/absent DOP leaves its flag FALSE.
+  static constexpr size_t kMaxGsa = 8;
+  struct GsaEntry {
+    char talker[3];      // normalised 2-letter talker ("GP","GL","BD","GA","GN",...)
+    int systemId;        // NMEA 4.1 system-ID (1..6), or -1 when not reported
+    bool fixTypeValid;   // the fix-type field parsed (1/2/3)
+    int fixType;         // 1 = no fix, 2 = 2D, 3 = 3D
+    bool pdopValid; double pdop;
+    bool hdopValid; double hdop;
+    bool vdopValid; double vdop;
+  };
+  GsaEntry gsa[kMaxGsa] = {};
+  int gsaCount = 0;         // DISTINCT per-talker GSA entries held
+  bool sawGsa = false;      // at least one GSA sentence was seen
+  int gsaSentenceCount = 0; // GSA sentences seen (may include repeats)
+  int badChecksumCount = 0; // sentences rejected for a PRESENT but WRONG "*hh"
+
   // --- Satellite tracking from GSV (READ-ONLY; no coordinates are kept) -----
   // A GSV sentence is "<prn>,<elev>,<azim>,<snr>" repeated after the header.
   // <snr> is the C/N0 in dBHz (empty or 0 = no usable signal). EVERY satellite

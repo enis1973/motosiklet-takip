@@ -1290,19 +1290,51 @@ void recomputeSatDerived(NmeaSummary& summary) {
   summary.galileoInView = (galileo > 0) ? galileo : -1;
 }
 
+// XOR checksum of the characters between '$' and '*', compared with the two hex
+// digits that follow '*'. Returns true only for a PRESENT and CORRECT checksum.
+bool nmeaChecksumOk(const std::string& line, size_t star) {
+  if (line.size() < star + 3) {
+    return false;
+  }
+  unsigned char x = 0;
+  for (size_t i = 1; i < star; ++i) {
+    x ^= static_cast<unsigned char>(line[i]);
+  }
+  const auto hexVal = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  const int hi = hexVal(line[star + 1]);
+  const int lo = hexVal(line[star + 2]);
+  if (hi < 0 || lo < 0) {
+    return false;
+  }
+  return static_cast<unsigned char>(hi * 16 + lo) == x;
+}
+
 void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
   const std::string line = trim(rawLine);
   if (line.size() < 6 || line[0] != '$') {
     return;  // not a plain NMEA sentence
   }
 
-  // Drop the optional "*hh" checksum so the last field stays clean.
+  // A "*hh" checksum that is PRESENT must be CORRECT: a wrong checksum rejects the
+  // whole sentence. A sentence with no "*" is still processed (never silently
+  // dropped), so builds/talkers that omit it keep working.
   const size_t star = line.find('*');
+  if (star != std::string::npos) {
+    if (star < 6 || !nmeaChecksumOk(line, star)) {
+      ++summary.badChecksumCount;
+      return;
+    }
+  }
   const std::string body = (star == std::string::npos) ? line : line.substr(0, star);
 
   // The talker is 2 chars after '$', so the sentence TYPE starts at index 3.
   const std::string type = body.substr(3, 3);
-  if (type != "GGA" && type != "GSV" && type != "RMC") {
+  if (type != "GGA" && type != "GSV" && type != "RMC" && type != "GSA") {
     return;
   }
 
@@ -1310,6 +1342,12 @@ void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
   if (type == "GGA") {
     summary.sawGga = true;
     ++summary.sentenceCount;
+    if (fields.size() > 1) {
+      const std::string utc = trim(fields[1]);
+      if (utc.size() >= 6 && allDigits(utc.substr(0, 6))) {
+        summary.ggaHasUtc = true;  // time-of-day only; NEVER treated as an epoch
+      }
+    }
     if (fields.size() > 7) {
       int quality = 0;
       const std::string q = trim(fields[6]);
@@ -1322,6 +1360,85 @@ void parseNmeaLine(const std::string& rawLine, NmeaSummary& summary) {
       if (allDigits(u) && toIntBounded(u, kMaxSmallFieldDigits, used)) {
         summary.satellitesUsed = used;
         summary.satellitesUsedValid = true;
+      }
+    }
+    // <HDOP> (field 8): kept as its OWN value, never averaged with any other DOP.
+    if (fields.size() > 8) {
+      double hd = 0.0;
+      const std::string h = trim(fields[8]);
+      if (parseBoundedDouble(h, hd) && hd > 0.0 && hd <= 50.0) {
+        summary.ggaHdopValid = true;
+        summary.ggaHdop = hd;
+      }
+    }
+    return;
+  }
+
+  if (type == "GSA") {
+    // "$--GSA,<mode>,<fixType>,<sv x12>,<PDOP>,<HDOP>,<VDOP>[,<systemID>]".
+    // Values are kept SEPARATE per talker/system -- NEVER merged or averaged.
+    summary.sawGsa = true;
+    ++summary.gsaSentenceCount;
+    const std::string talker =
+        (body.size() >= 5) ? body.substr(1, 2) : std::string();
+    const std::string key = (talker == "GB") ? std::string("BD") : talker;
+
+    int idx = -1;
+    for (int i = 0; i < summary.gsaCount; ++i) {
+      if (key == std::string(summary.gsa[i].talker)) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      if (summary.gsaCount >= static_cast<int>(NmeaSummary::kMaxGsa)) {
+        return;  // bounded: extra DISTINCT systems are ignored, never merged
+      }
+      idx = summary.gsaCount++;
+      NmeaSummary::GsaEntry& ne = summary.gsa[idx];
+      ne.talker[0] = key.size() > 0 ? key[0] : '\0';
+      ne.talker[1] = key.size() > 1 ? key[1] : '\0';
+      ne.talker[2] = '\0';
+      ne.systemId = -1;
+      ne.fixTypeValid = false;
+      ne.fixType = -1;
+      ne.pdopValid = false; ne.pdop = 0.0;
+      ne.hdopValid = false; ne.hdop = 0.0;
+      ne.vdopValid = false; ne.vdop = 0.0;
+    }
+    NmeaSummary::GsaEntry& g = summary.gsa[idx];
+
+    if (fields.size() > 2) {
+      const std::string ft = trim(fields[2]);
+      if (ft.size() == 1 && ft[0] >= '1' && ft[0] <= '3') {
+        g.fixTypeValid = true;
+        g.fixType = ft[0] - '0';
+      }
+    }
+    double v = 0.0;
+    if (fields.size() > 15) {
+      const std::string pd = trim(fields[15]);
+      if (parseBoundedDouble(pd, v) && v > 0.0 && v <= 50.0) {
+        g.pdopValid = true; g.pdop = v;
+      }
+    }
+    if (fields.size() > 16) {
+      const std::string hd = trim(fields[16]);
+      if (parseBoundedDouble(hd, v) && v > 0.0 && v <= 50.0) {
+        g.hdopValid = true; g.hdop = v;
+      }
+    }
+    if (fields.size() > 17) {
+      const std::string vd = trim(fields[17]);
+      if (parseBoundedDouble(vd, v) && v > 0.0 && v <= 50.0) {
+        g.vdopValid = true; g.vdop = v;
+      }
+    }
+    // OPTIONAL NMEA 4.1 system-ID is the LAST field, AFTER VDOP.
+    if (fields.size() > 18) {
+      const std::string sid = trim(fields[18]);
+      if (sid.size() == 1 && sid[0] >= '1' && sid[0] <= '6') {
+        g.systemId = sid[0] - '0';
       }
     }
     return;

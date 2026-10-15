@@ -918,6 +918,109 @@ parsers::GnssCmdOutcome commandOutcome(bool ok, at::Status status) {
 // wait is bounded by appcfg limits AND by the shared 10-minute GNSS deadline,
 // so this can never block. The READY wait uses waitForLine(), which never
 // latches a desync -- a missed URC is NOT a lost AT channel.
+// ===========================================================================
+// 6h) CGNSSINFO vs NMEA DOP -- SAME session, monotonic gap (coordinate-free).
+// The AT+CGNSSINFO DOP and the NMEA GGA(HDOP)/GSA(PDOP,HDOP,VDOP) are taken in
+// the same run and printed SEPARATELY (they are NEVER averaged). The single UART
+// is owned by one command at a time: NMEA is STOPPED before each CGNSSINFO
+// query. GSA carries no time-of-day, so NO "identical epoch" is claimed -- only
+// the monotonic gap between the AT query and the NMEA window is reported.
+void compareCgnssNmeaDop(AtClient& at, Report& report) {
+  logger::section("6h) CGNSSINFO vs NMEA DOP (same session)");
+  logger::note("Values are printed SEPARATELY and never averaged; GSA carries no");
+  logger::note("time-of-day, so only the monotonic gap is reported (no epoch claim).");
+  const int rounds = 3;
+  for (int r = 1; r <= rounds; ++r) {
+    if (at.desynchronized()) {
+      logger::note("AT channel desynchronised -> DOP comparison stopped.");
+      return;
+    }
+    // 1) AT+CGNSSINFO with NMEA OFF (single UART owner).
+    std::string resp;
+    parsers::CgnssInfo ci;
+    if (at.send("AT+CGNSSINFO", resp, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+      ci = parsers::parseCgnssInfo(resp);
+    }
+    const uint32_t t0 = millis();
+    if (at.desynchronized()) {
+      logger::note("AT channel desynchronised -> DOP comparison stopped.");
+      return;
+    }
+    // 2) Short bounded NMEA window, then stop again.
+    if (!at.send("AT+CGNSSTST=1", resp, appcfg::AT_TIMEOUT_CMD_MS, 1)) {
+      logger::note("NMEA start failed -> DOP comparison stopped.");
+      (void)stopNmeaStream(at);
+      return;
+    }
+    NmeaContext ctx;
+    (void)at.listen(appcfg::GNSS_DOP_LISTEN_MS, nmeaOnLine, &ctx);
+    const bool stopped = stopNmeaStream(at);
+    const uint32_t t1 = millis();
+    const parsers::NmeaSummary& s = ctx.summary;
+
+    report.dop_cmp_rounds = r;
+    if (s.sawGsa) {
+      report.nmea_saw_gsa = true;
+    }
+    if (s.ggaHdopValid) {
+      report.cmp_gga_hdop = s.ggaHdop;
+    }
+    report.cmp_gap_ms = t1 - t0;
+
+    Serial.print(F("  [cmp "));
+    Serial.print(r);
+    Serial.print(F("] cgnss: fixMode="));
+    Serial.print(ci.fixMode);
+    Serial.print(F(" sats="));
+    Serial.print(ci.satsUsed);
+    Serial.print(F(" pdop="));
+    Serial.print(ci.dopParsed ? ci.pdop : -1.0, 1);
+    Serial.print(F(" hdop="));
+    Serial.print(ci.dopParsed ? ci.hdop : -1.0, 1);
+    Serial.print(F(" | ggaHdop="));
+    Serial.print(s.ggaHdopValid ? s.ggaHdop : -1.0, 1);
+    Serial.print(F(" | gsaSent="));
+    Serial.print(s.gsaSentenceCount);
+    Serial.print(F(" badCs="));
+    Serial.print(s.badChecksumCount);
+    Serial.print(F(" gap="));
+    Serial.print(t1 - t0);
+    Serial.print(F(" ms streamOff="));
+    Serial.println(stopped ? F("yes") : F("no"));
+
+    if (s.gsaCount == 0) {
+      Serial.println(F("    (no GSA entry in this window)"));
+    }
+    for (int i = 0; i < s.gsaCount; ++i) {
+      const parsers::NmeaSummary::GsaEntry& g = s.gsa[i];
+      Serial.print(F("    GSA "));
+      Serial.print(g.talker);
+      Serial.print(F(" systemId="));
+      Serial.print(g.systemId);
+      Serial.print(F(" fixType="));
+      Serial.print(g.fixTypeValid ? g.fixType : -1);
+      Serial.print(F(" pdop="));
+      Serial.print(g.pdopValid ? g.pdop : -1.0, 1);
+      Serial.print(F(" hdop="));
+      Serial.print(g.hdopValid ? g.hdop : -1.0, 1);
+      Serial.print(F(" vdop="));
+      Serial.println(g.vdopValid ? g.vdop : -1.0, 1);
+      // Agreement (report ONLY; no threshold is changed here).
+      if (g.pdopValid && g.hdopValid && ci.dopParsed) {
+        const double dp = ci.pdop > g.pdop ? ci.pdop - g.pdop : g.pdop - ci.pdop;
+        const double dh = ci.hdop > g.hdop ? ci.hdop - g.hdop : g.hdop - ci.hdop;
+        if (dp <= 0.5 * (1.0 + g.pdop) && dh <= 0.5 * (1.0 + g.hdop)) {
+          ++report.dop_cmp_agree;
+        }
+      }
+    }
+    if (at.desynchronized()) {
+      logger::note("AT channel desynchronised after the NMEA window -> stopping.");
+      return;
+    }
+  }
+}
+
 void runGnssReadyFlow(AtClient& at, Report& report, uint32_t gnssStartMs) {
   parsers::GnssReadyPlan plan;
   plan.readyWaitMs = appcfg::GNSS_READY_WAIT_MS;
@@ -1296,6 +1399,33 @@ void runGnss(AtClient& at, Report& report) {
       Serial.println(summary.fix ? F("yes")
                                  : F("no (sentences flow, but no position fix)"));
 
+      // GSA: fix type + PDOP/HDOP/VDOP, EACH talker/system on its own line (never
+      // merged or averaged). GSA has no time-of-day, so it is never tied to an epoch.
+      report.nmea_saw_gsa = summary.sawGsa;
+      if (summary.sawGsa) {
+        Serial.print(F("    GGA HDOP: "));
+        if (summary.ggaHdopValid) {
+          Serial.println(summary.ggaHdop, 1);
+        } else {
+          Serial.println(F("n/a"));
+        }
+        for (int i = 0; i < summary.gsaCount; ++i) {
+          const parsers::NmeaSummary::GsaEntry& g = summary.gsa[i];
+          Serial.print(F("    GSA "));
+          Serial.print(g.talker);
+          Serial.print(F(" systemId="));
+          Serial.print(g.systemId);
+          Serial.print(F(" fixType="));
+          Serial.print(g.fixTypeValid ? g.fixType : -1);
+          Serial.print(F(" pdop="));
+          Serial.print(g.pdopValid ? g.pdop : -1.0, 1);
+          Serial.print(F(" hdop="));
+          Serial.print(g.hdopValid ? g.hdop : -1.0, 1);
+          Serial.print(F(" vdop="));
+          Serial.println(g.vdopValid ? g.vdop : -1.0, 1);
+        }
+      }
+
       if (!summary.hasSignalData) {
         if (summary.sawGsv) {
           logger::note("GSV sentences were seen but NO satellite reported a signal");
@@ -1355,6 +1485,13 @@ void runGnss(AtClient& at, Report& report) {
     if (nmeaStopConfirmed) {
       Serial.println(F("  NMEA stream verified OFF (AT+CGNSSTST=0)."));
     }
+  }
+
+  // --- 6h) CGNSSINFO vs NMEA DOP, SAME session (sync required) --------------
+  if (!at.desynchronized()) {
+    compareCgnssNmeaDop(at, report);
+  } else {
+    logger::note("AT channel desynchronised -> DOP comparison skipped.");
   }
 
   if (report.cgpsinfo_fix == Tri::Yes || report.cgnssinfo_fix == Tri::Yes ||
@@ -2262,6 +2399,8 @@ void printSummary(const Report& report) {
   nmeaEvidence += shortYesNo(report.nmea_saw_gsv);
   nmeaEvidence += " RMC=";
   nmeaEvidence += shortYesNo(report.nmea_saw_rmc);
+  nmeaEvidence += " GSA=";
+  nmeaEvidence += shortYesNo(report.nmea_saw_gsa);
   if (report.nmea_satellites_in_view >= 0) {
     nmeaEvidence += "  in-view=" + std::to_string(report.nmea_satellites_in_view);
   }
@@ -2274,6 +2413,11 @@ void printSummary(const Report& report) {
   if (report.nmea_max_snr >= 0) {
     nmeaEvidence += "  C/N0 max=" + std::to_string(report.nmea_max_snr) +
                     " avg=" + std::to_string(report.nmea_avg_snr);
+  }
+  if (report.dop_cmp_rounds > 0) {
+    nmeaEvidence += "  dopCmp=" + std::to_string(report.dop_cmp_agree) + "/" +
+                    std::to_string(report.dop_cmp_rounds) + " gap=" +
+                    std::to_string(report.cmp_gap_ms) + "ms";
   }
   if (report.nmea_gps_in_view_valid) {
     nmeaEvidence += "  GPS=" + std::to_string(report.nmea_gps_in_view);

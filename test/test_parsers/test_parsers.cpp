@@ -1039,7 +1039,7 @@ static void test_cgnssinfo_broken_decimal_degrees_are_rejected() {
 static void test_nmea_gga_reports_fix_and_satellites_used() {
   parsers::NmeaSummary summary;
   parsers::parseNmeaLine(
-      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47", summary);
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,", summary);
   TEST_ASSERT_TRUE(summary.sawGga);
   TEST_ASSERT_FALSE(summary.sawGsv);
   TEST_ASSERT_FALSE(summary.sawRmc);
@@ -1052,7 +1052,7 @@ static void test_nmea_gga_reports_fix_and_satellites_used() {
 static void test_nmea_gga_zero_quality_is_no_fix() {
   parsers::NmeaSummary summary;
   parsers::parseNmeaLine(
-      "$GPGGA,123519,4807.038,N,01131.000,E,0,00,0.9,545.4,M,46.9,M,,*47", summary);
+      "$GPGGA,123519,4807.038,N,01131.000,E,0,00,0.9,545.4,M,46.9,M,,", summary);
   TEST_ASSERT_TRUE(summary.sawGga);
   TEST_ASSERT_FALSE(summary.fix);
   TEST_ASSERT_TRUE(summary.satellitesUsedValid);
@@ -1062,9 +1062,9 @@ static void test_nmea_gga_zero_quality_is_no_fix() {
 static void test_nmea_gsv_counts_unique_in_view_satellites() {
   parsers::NmeaSummary summary;
   parsers::parseNmeaLine(
-      "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00*74",
+      "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00",
       summary);
-  parsers::parseNmeaLine("$GPGSV,3,2,09,15,10,200,00*7C", summary);
+  parsers::parseNmeaLine("$GPGSV,3,2,09,15,10,200,00", summary);
   TEST_ASSERT_TRUE(summary.sawGsv);
   TEST_ASSERT_TRUE(summary.satellitesInViewValid);
   // Unique PRNs 03, 04, 06, 13 and 15 -> 5, NOT the largest header (11).
@@ -1075,13 +1075,13 @@ static void test_nmea_gsv_counts_unique_in_view_satellites() {
 static void test_nmea_rmc_active_is_fix_and_void_is_not() {
   parsers::NmeaSummary active;
   parsers::parseNmeaLine(
-      "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A", active);
+      "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W", active);
   TEST_ASSERT_TRUE(active.sawRmc);
   TEST_ASSERT_TRUE(active.fix);
 
   parsers::NmeaSummary voidFix;
   parsers::parseNmeaLine(
-      "$GPRMC,123519,V,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A", voidFix);
+      "$GPRMC,123519,V,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W", voidFix);
   TEST_ASSERT_TRUE(voidFix.sawRmc);
   TEST_ASSERT_FALSE(voidFix.fix);
 }
@@ -1089,18 +1089,20 @@ static void test_nmea_rmc_active_is_fix_and_void_is_not() {
 static void test_nmea_ignores_non_nmea_and_unknown_sentence_types() {
   parsers::NmeaSummary summary;
   parsers::parseNmeaLine("hello world", summary);
-  parsers::parseNmeaLine("$GPGSA,A,3,04,05,,09,12,,,,,,,,1.8,1.0,1.5*33", summary);
+  parsers::parseNmeaLine("$GPTXT,01,01,02,hello", summary);  // unknown TYPE
   parsers::parseNmeaLine("+CGPSINFO: ,,,,,,,,", summary);
   TEST_ASSERT_EQUAL_INT(0, summary.sentenceCount);
   TEST_ASSERT_FALSE(summary.sawGga);
   TEST_ASSERT_FALSE(summary.sawGsv);
   TEST_ASSERT_FALSE(summary.sawRmc);
+  TEST_ASSERT_FALSE(summary.sawGsa);
   TEST_ASSERT_FALSE(summary.fix);
 }
 
 static void test_nmea_over_long_satellite_field_is_not_wrapped() {
   parsers::NmeaSummary summary;
-  parsers::parseNmeaLine("$GPGSV,1,1,99999999999999999999,x*00", summary);
+  // No checksum: the sentence is processed and only the FIELD is rejected.
+  parsers::parseNmeaLine("$GPGSV,1,1,99999999999999999999,x", summary);
   TEST_ASSERT_TRUE(summary.sawGsv);
   TEST_ASSERT_FALSE(summary.satellitesInViewValid);  // rejected, never wrapped
   TEST_ASSERT_EQUAL_INT(-1, summary.satellitesInView);
@@ -1108,9 +1110,9 @@ static void test_nmea_over_long_satellite_field_is_not_wrapped() {
 
 static void test_nmea_multiline_combines_gga_gsv_rmc() {
   const std::string block =
-      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n"
-      "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00*74\r\n"
-      "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,\r\n"
+      "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00\r\n"
+      "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W\r\n";
   const parsers::NmeaSummary summary = parsers::parseNmea(block);
   TEST_ASSERT_TRUE(summary.sawGga);
   TEST_ASSERT_TRUE(summary.sawGsv);
@@ -1122,6 +1124,114 @@ static void test_nmea_multiline_combines_gga_gsv_rmc() {
   TEST_ASSERT_EQUAL_INT(4, summary.satellitesInView);
   TEST_ASSERT_TRUE(summary.satellitesUsedValid);
   TEST_ASSERT_EQUAL_INT(8, summary.satellitesUsed);
+}
+
+// GGA carries its own HDOP (field 8): kept as a value, never averaged.
+static void test_nmea_gga_hdop_and_time_are_recorded() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine(
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,", s);
+  TEST_ASSERT_TRUE(s.sawGga);
+  TEST_ASSERT_TRUE(s.fix);
+  TEST_ASSERT_TRUE(s.ggaHasUtc);
+  TEST_ASSERT_TRUE(s.ggaHdopValid);
+  TEST_ASSERT_TRUE(nearlyEqual(s.ggaHdop, 0.9, 1e-9));
+  TEST_ASSERT_EQUAL_INT(8, s.satellitesUsed);
+}
+
+static void test_nmea_gga_empty_hdop_is_not_a_value() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine(
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,,545.4,M,46.9,M,,", s);
+  TEST_ASSERT_TRUE(s.sawGga);
+  TEST_ASSERT_FALSE(s.ggaHdopValid);  // empty HDOP is NOT a value
+}
+
+// GSA: fix type + PDOP/HDOP/VDOP, parsed from the documented field positions.
+static void test_nmea_gsa_parses_fixtype_and_dop() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSA,A,3,04,05,,09,12,,,,,,,,1.8,1.0,1.5", s);
+  TEST_ASSERT_TRUE(s.sawGsa);
+  TEST_ASSERT_EQUAL_INT(1, s.gsaCount);
+  const parsers::NmeaSummary::GsaEntry& g = s.gsa[0];
+  TEST_ASSERT_EQUAL_STRING("GP", g.talker);
+  TEST_ASSERT_TRUE(g.fixTypeValid);
+  TEST_ASSERT_EQUAL_INT(3, g.fixType);
+  TEST_ASSERT_TRUE(g.pdopValid);
+  TEST_ASSERT_TRUE(nearlyEqual(g.pdop, 1.8, 1e-9));
+  TEST_ASSERT_TRUE(g.hdopValid);
+  TEST_ASSERT_TRUE(nearlyEqual(g.hdop, 1.0, 1e-9));
+  TEST_ASSERT_TRUE(g.vdopValid);
+  TEST_ASSERT_TRUE(nearlyEqual(g.vdop, 1.5, 1e-9));
+  TEST_ASSERT_EQUAL_INT(-1, g.systemId);  // no NMEA 4.1 system-ID field
+}
+
+// NMEA 4.1: the OPTIONAL system-ID is the LAST field, AFTER VDOP.
+static void test_nmea_gsa_reads_the_optional_system_id() {
+  parsers::NmeaSummary gps;
+  parsers::parseNmeaLine("$GPGSA,A,3,04,05,,09,12,,,,,,,,1.8,1.0,1.5,1", gps);
+  TEST_ASSERT_EQUAL_INT(1, gps.gsaCount);
+  TEST_ASSERT_EQUAL_INT(1, gps.gsa[0].systemId);
+
+  parsers::NmeaSummary gal;
+  parsers::parseNmeaLine("$GAGSA,A,3,04,05,,09,12,,,,,,,,1.8,1.0,1.5,3", gal);
+  TEST_ASSERT_EQUAL_STRING("GA", gal.gsa[0].talker);
+  TEST_ASSERT_EQUAL_INT(3, gal.gsa[0].systemId);
+}
+
+// Different systems are kept SEPARATE (never merged/averaged); a repeat for the
+// SAME talker UPDATES its own entry.
+static void test_nmea_gsa_systems_are_kept_separate_and_never_averaged() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSA,A,3,04,05,,09,12,,,,,,,,5.0,2.0,4.0", s);
+  parsers::parseNmeaLine("$GLGSA,A,3,01,02,,03,04,,,,,,,,15.0,13.0,16.0", s);
+  TEST_ASSERT_EQUAL_INT(2, s.gsaCount);
+  TEST_ASSERT_EQUAL_STRING("GP", s.gsa[0].talker);
+  TEST_ASSERT_TRUE(nearlyEqual(s.gsa[0].pdop, 5.0, 1e-9));
+  TEST_ASSERT_EQUAL_STRING("GL", s.gsa[1].talker);
+  TEST_ASSERT_TRUE(nearlyEqual(s.gsa[1].pdop, 15.0, 1e-9));
+
+  parsers::parseNmeaLine("$GPGSA,A,3,04,05,,09,12,,,,,,,,6.0,2.5,5.0", s);
+  TEST_ASSERT_EQUAL_INT(2, s.gsaCount);  // still 2 DISTINCT systems
+  TEST_ASSERT_TRUE(nearlyEqual(s.gsa[0].pdop, 6.0, 1e-9));  // updated in place
+}
+
+static void test_nmea_gsa_empty_and_invalid_fields_leave_flags_false() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSA,A,1,04,05,,09,12,,,,,,,,,,,", s);
+  TEST_ASSERT_EQUAL_INT(1, s.gsaCount);
+  TEST_ASSERT_TRUE(s.gsa[0].fixTypeValid);
+  TEST_ASSERT_EQUAL_INT(1, s.gsa[0].fixType);  // '1' = no fix
+  TEST_ASSERT_FALSE(s.gsa[0].pdopValid);
+  TEST_ASSERT_FALSE(s.gsa[0].hdopValid);
+  TEST_ASSERT_FALSE(s.gsa[0].vdopValid);
+}
+
+// A checksum that is PRESENT and CORRECT is accepted.
+static void test_nmea_correct_checksum_is_accepted() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine(
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47", s);
+  TEST_ASSERT_TRUE(s.sawGga);
+  TEST_ASSERT_EQUAL_INT(0, s.badChecksumCount);
+}
+
+// A checksum that is PRESENT but WRONG rejects the whole sentence.
+static void test_nmea_bad_checksum_rejects_the_sentence() {
+  parsers::NmeaSummary s;
+  // The correct checksum for this GGA is 47; 48 is deliberately WRONG.
+  parsers::parseNmeaLine(
+      "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*48", s);
+  TEST_ASSERT_FALSE(s.sawGga);  // rejected
+  TEST_ASSERT_EQUAL_INT(1, s.badChecksumCount);
+  TEST_ASSERT_EQUAL_INT(0, s.sentenceCount);
+}
+
+static void test_nmea_absent_checksum_is_still_processed() {
+  parsers::NmeaSummary s;
+  parsers::parseNmeaLine("$GPGSA,A,3,04,05,,09,12,,,,,,,,1.8,1.0,1.5", s);
+  TEST_ASSERT_TRUE(s.sawGsa);
+  TEST_ASSERT_EQUAL_INT(0, s.badChecksumCount);
 }
 
 // ===========================================================================
@@ -1841,7 +1951,7 @@ static void test_urc_text_parses_payload_and_strips_quotes() {
 static void test_gsv_signal_strength_is_measured() {
   parsers::NmeaSummary s;
   parsers::parseNmeaLine(
-      "$GPGSV,3,1,11,03,03,111,40,04,15,270,35,06,01,010,00,13,06,292,22*7A", s);
+      "$GPGSV,3,1,11,03,03,111,40,04,15,270,35,06,01,010,00,13,06,292,22", s);
   TEST_ASSERT_TRUE(s.sawGsv);
   TEST_ASSERT_TRUE(s.hasSignalData);
   TEST_ASSERT_EQUAL_INT(3, s.satellitesWithSignal);  // 40, 35, 22 (00 ignored)
@@ -1858,7 +1968,7 @@ static void test_gsv_signal_strength_is_measured() {
 
 static void test_gsv_all_zero_signal_reports_no_signal_data() {
   parsers::NmeaSummary s;
-  parsers::parseNmeaLine("$GPGSV,1,1,09,01,10,100,00,02,20,200,00*7A", s);
+  parsers::parseNmeaLine("$GPGSV,1,1,09,01,10,100,00,02,20,200,00", s);
   TEST_ASSERT_TRUE(s.sawGsv);
   TEST_ASSERT_FALSE(s.hasSignalData);
   TEST_ASSERT_EQUAL_INT(0, s.satellitesWithSignal);
@@ -1870,10 +1980,10 @@ static void test_gsv_all_zero_signal_reports_no_signal_data() {
 
 static void test_gsv_per_constellation_counts() {
   parsers::NmeaSummary s;
-  parsers::parseNmeaLine("$GPGSV,1,1,05,01,10,100,20*7A", s);
-  parsers::parseNmeaLine("$GLGSV,1,1,07,02,20,200,30*7A", s);
-  parsers::parseNmeaLine("$GBGSV,1,1,03,03,30,300,25*7A", s);
-  parsers::parseNmeaLine("$GAGSV,1,1,04,04,40,400,35*7A", s);
+  parsers::parseNmeaLine("$GPGSV,1,1,05,01,10,100,20", s);
+  parsers::parseNmeaLine("$GLGSV,1,1,07,02,20,200,30", s);
+  parsers::parseNmeaLine("$GBGSV,1,1,03,03,30,300,25", s);
+  parsers::parseNmeaLine("$GAGSV,1,1,04,04,40,400,35", s);
   // Each sentence lists exactly ONE unique PRN; the counts come from the table,
   // not from the (larger) per-constellation headers.
   TEST_ASSERT_TRUE(s.gpsInViewValid);
@@ -1963,7 +2073,7 @@ static void test_resolve_skips_only_checks_never_reached() {
 static void test_gsv_repeated_cycle_does_not_double_count() {
   parsers::NmeaSummary s;
   const char* cycle =
-      "$GPGSV,3,1,08,01,10,100,30,02,20,200,25,03,30,300,20,04,40,400,15*7A";
+      "$GPGSV,3,1,08,01,10,100,30,02,20,200,25,03,30,300,20,04,40,400,15";
   parsers::parseNmeaLine(cycle, s);
   parsers::parseNmeaLine(cycle, s);
   parsers::parseNmeaLine(cycle, s);
@@ -1974,24 +2084,24 @@ static void test_gsv_repeated_cycle_does_not_double_count() {
 
 static void test_gsv_higher_cn0_updates_the_same_satellite() {
   parsers::NmeaSummary s;
-  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,12*7A", s);
+  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,12", s);
   TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);
   TEST_ASSERT_EQUAL_INT(12, s.maxSnr);
   // A repeat with a HIGHER C/N0 updates the stored maximum...
-  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,41*7A", s);
+  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,41", s);
   TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);  // still one unique satellite
   TEST_ASSERT_EQUAL_INT(41, s.maxSnr);
   TEST_ASSERT_EQUAL_INT(41, s.avgSnr);
   // ...and a later LOWER value must not lower it.
-  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,05*7A", s);
+  parsers::parseNmeaLine("$GPGSV,1,1,01,07,10,100,05", s);
   TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);
   TEST_ASSERT_EQUAL_INT(41, s.maxSnr);
 }
 
 static void test_gsv_same_prn_in_different_constellations_is_separate() {
   parsers::NmeaSummary s;
-  parsers::parseNmeaLine("$GPGSV,1,1,01,05,10,100,30*7A", s);  // GPS PRN 05
-  parsers::parseNmeaLine("$GLGSV,1,1,01,05,10,100,40*7A", s);  // GLONASS PRN 05
+  parsers::parseNmeaLine("$GPGSV,1,1,01,05,10,100,30", s);  // GPS PRN 05
+  parsers::parseNmeaLine("$GLGSV,1,1,01,05,10,100,40", s);  // GLONASS PRN 05
   TEST_ASSERT_EQUAL_INT(2, s.satellitesWithSignal);  // two DIFFERENT satellites
   TEST_ASSERT_EQUAL_INT(40, s.maxSnr);
   TEST_ASSERT_EQUAL_INT(35, s.avgSnr);  // (30+40)/2
@@ -2000,7 +2110,7 @@ static void test_gsv_same_prn_in_different_constellations_is_separate() {
 static void test_gsv_empty_or_zero_cn0_is_not_a_signal() {
   parsers::NmeaSummary s;
   // PRN 01: empty C/N0; PRN 02: 00; PRN 03: 25 (the only real signal).
-  parsers::parseNmeaLine("$GPGSV,1,1,03,01,10,100,,02,20,200,00,03,30,300,25*7A", s);
+  parsers::parseNmeaLine("$GPGSV,1,1,03,01,10,100,,02,20,200,00,03,30,300,25", s);
   TEST_ASSERT_TRUE(s.sawGsv);
   TEST_ASSERT_TRUE(s.hasSignalData);
   TEST_ASSERT_EQUAL_INT(1, s.satellitesWithSignal);
@@ -2010,14 +2120,14 @@ static void test_gsv_empty_or_zero_cn0_is_not_a_signal() {
 static void test_gsv_multi_sentence_repeated_unique_count_and_stats() {
   parsers::NmeaSummary s;
   // Cycle 1: two sentences, four satellites (PRN 04 has no signal yet).
-  parsers::parseNmeaLine("$GPGSV,2,1,04,01,10,100,40,02,20,200,30*7A", s);
-  parsers::parseNmeaLine("$GPGSV,2,2,04,03,30,300,20,04,40,400,00*7A", s);
+  parsers::parseNmeaLine("$GPGSV,2,1,04,01,10,100,40,02,20,200,30", s);
+  parsers::parseNmeaLine("$GPGSV,2,2,04,03,30,300,20,04,40,400,00", s);
   TEST_ASSERT_EQUAL_INT(3, s.satellitesWithSignal);  // 01, 02, 03
   TEST_ASSERT_EQUAL_INT(40, s.maxSnr);
   TEST_ASSERT_EQUAL_INT(30, s.avgSnr);  // (40+30+20)/3
   // Cycle 2: same satellites again (PRN 04 now carries a signal).
-  parsers::parseNmeaLine("$GPGSV,2,1,04,01,10,100,45,02,20,200,35*7A", s);
-  parsers::parseNmeaLine("$GPGSV,2,2,04,03,30,300,25,04,40,400,50*7A", s);
+  parsers::parseNmeaLine("$GPGSV,2,1,04,01,10,100,45,02,20,200,35", s);
+  parsers::parseNmeaLine("$GPGSV,2,2,04,03,30,300,25,04,40,400,50", s);
   TEST_ASSERT_EQUAL_INT(4, s.satellitesWithSignal);  // still 4 unique
   TEST_ASSERT_EQUAL_INT(50, s.maxSnr);  // PRN 04 now carries 50 (highest)
   TEST_ASSERT_EQUAL_INT(38, s.avgSnr);  // (45+35+25+50)/4 = 155/4 = 38
@@ -2027,9 +2137,9 @@ static void test_gsv_signal_count_never_exceeds_satellites_in_view() {
   parsers::NmeaSummary s;
   // 8 satellites in view, reported over two sentences and repeated twice.
   const char* s1 =
-      "$GPGSV,2,1,08,01,10,100,30,02,20,200,31,03,30,300,32,04,40,400,33*7A";
+      "$GPGSV,2,1,08,01,10,100,30,02,20,200,31,03,30,300,32,04,40,400,33";
   const char* s2 =
-      "$GPGSV,2,2,08,05,10,100,34,06,20,200,35,07,30,300,36,08,40,400,37*7A";
+      "$GPGSV,2,2,08,05,10,100,34,06,20,200,35,07,30,300,36,08,40,400,37";
   parsers::parseNmeaLine(s1, s);
   parsers::parseNmeaLine(s2, s);
   parsers::parseNmeaLine(s1, s);
@@ -2052,11 +2162,11 @@ static void test_nmea_in_view_total_sums_across_constellations() {
   parsers::NmeaSummary s;
   // GPS: five unique PRNs (01..05) over two sentences.
   parsers::parseNmeaLine(
-      "$GPGSV,2,1,05,01,10,100,30,02,20,200,31,03,30,300,32,04,40,400,33*7A", s);
-  parsers::parseNmeaLine("$GPGSV,2,2,05,05,50,500,34*7A", s);
+      "$GPGSV,2,1,05,01,10,100,30,02,20,200,31,03,30,300,32,04,40,400,33", s);
+  parsers::parseNmeaLine("$GPGSV,2,2,05,05,50,500,34", s);
   // GLONASS: three unique PRNs (11..13).
   parsers::parseNmeaLine(
-      "$GLGSV,1,1,03,11,10,100,35,12,20,200,36,13,30,300,37*7A", s);
+      "$GLGSV,1,1,03,11,10,100,35,12,20,200,36,13,30,300,37", s);
   TEST_ASSERT_TRUE(s.satellitesInViewValid);
   TEST_ASSERT_EQUAL_INT(8, s.satellitesInView);  // 5 + 3, NOT the max header
   TEST_ASSERT_EQUAL_INT(5, s.gpsInView);
@@ -2068,8 +2178,8 @@ static void test_nmea_in_view_total_sums_across_constellations() {
 static void test_nmea_gb_and_bd_share_one_beidou_key() {
   parsers::NmeaSummary s;
   // The same BeiDou PRN 07 arriving as GB and as BD must be ONE satellite.
-  parsers::parseNmeaLine("$GBGSV,1,1,01,07,10,100,30*7A", s);
-  parsers::parseNmeaLine("$BDGSV,1,1,01,07,10,100,40*7A", s);
+  parsers::parseNmeaLine("$GBGSV,1,1,01,07,10,100,30", s);
+  parsers::parseNmeaLine("$BDGSV,1,1,01,07,10,100,40", s);
   TEST_ASSERT_EQUAL_INT(1, s.beidouInView);
   TEST_ASSERT_EQUAL_INT(1, s.satellitesInView);
   TEST_ASSERT_EQUAL_INT(40, s.maxSnr);  // highest C/N0 kept across the aliases
@@ -2078,7 +2188,7 @@ static void test_nmea_gb_and_bd_share_one_beidou_key() {
 static void test_nmea_repeated_gsv_cycle_does_not_inflate_in_view() {
   parsers::NmeaSummary s;
   const char* cycle =
-      "$GPGSV,1,1,05,01,10,100,30,02,20,200,31,03,30,300,00,04,40,400,33,05,50,500,00*7A";
+      "$GPGSV,1,1,05,01,10,100,30,02,20,200,31,03,30,300,00,04,40,400,33,05,50,500,00";
   parsers::parseNmeaLine(cycle, s);
   parsers::parseNmeaLine(cycle, s);
   parsers::parseNmeaLine(cycle, s);
@@ -2090,7 +2200,7 @@ static void test_nmea_signal_less_prn_is_in_view_but_not_with_signal() {
   parsers::NmeaSummary s;
   // PRN 01 has an EMPTY C/N0 and PRN 02 has C/N0 00: both are in view, neither
   // carries a usable signal.
-  parsers::parseNmeaLine("$GPGSV,1,1,02,01,10,100,,02,20,200,00*7A", s);
+  parsers::parseNmeaLine("$GPGSV,1,1,02,01,10,100,,02,20,200,00", s);
   TEST_ASSERT_TRUE(s.satellitesInViewValid);
   TEST_ASSERT_EQUAL_INT(2, s.satellitesInView);
   TEST_ASSERT_EQUAL_INT(0, s.satellitesWithSignal);
@@ -2100,7 +2210,7 @@ static void test_nmea_signal_less_prn_is_in_view_but_not_with_signal() {
 static void test_nmea_with_signal_never_exceeds_in_view() {
   parsers::NmeaSummary s;
   parsers::parseNmeaLine(
-      "$GPGSV,1,1,04,01,10,100,30,02,20,200,00,03,30,300,,04,40,400,45*7A", s);
+      "$GPGSV,1,1,04,01,10,100,30,02,20,200,00,03,30,300,,04,40,400,45", s);
   TEST_ASSERT_EQUAL_INT(4, s.satellitesInView);
   TEST_ASSERT_EQUAL_INT(2, s.satellitesWithSignal);  // only PRN 01 and PRN 04
   TEST_ASSERT_TRUE(s.satellitesWithSignal <= s.satellitesInView);
@@ -2359,6 +2469,15 @@ int main(int, char**) {
   RUN_TEST(test_nmea_ignores_non_nmea_and_unknown_sentence_types);
   RUN_TEST(test_nmea_over_long_satellite_field_is_not_wrapped);
   RUN_TEST(test_nmea_multiline_combines_gga_gsv_rmc);
+  RUN_TEST(test_nmea_gga_hdop_and_time_are_recorded);
+  RUN_TEST(test_nmea_gga_empty_hdop_is_not_a_value);
+  RUN_TEST(test_nmea_gsa_parses_fixtype_and_dop);
+  RUN_TEST(test_nmea_gsa_reads_the_optional_system_id);
+  RUN_TEST(test_nmea_gsa_systems_are_kept_separate_and_never_averaged);
+  RUN_TEST(test_nmea_gsa_empty_and_invalid_fields_leave_flags_false);
+  RUN_TEST(test_nmea_correct_checksum_is_accepted);
+  RUN_TEST(test_nmea_bad_checksum_rejects_the_sentence);
+  RUN_TEST(test_nmea_absent_checksum_is_still_processed);
 
   RUN_TEST(test_registration_home_network_is_registered);
   RUN_TEST(test_registration_roaming_counts_as_registered);

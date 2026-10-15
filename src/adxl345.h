@@ -31,7 +31,10 @@
 //     hardware here: the scale used below is the one implied by the DATA_FORMAT
 //     THIS core writes (documented in configure()), not a measured value;
 //   * the HW-614 supply voltage, its level shifting and its I2C pull-ups are NOT
-//     verified by this code and are NOT assumed.
+//     verified by this code and are NOT assumed. In particular this code makes
+//     NO claim that an EXTERNAL pull-up resistor is required: whether the
+//     module already carries the pull-ups must be read from the HW-614
+//     documentation and measured on the part first.
 // ---------------------------------------------------------------------------
 
 namespace adxl345 {

@@ -236,7 +236,14 @@ struct CgnssInfo {
   std::string coordDiag;    // EXACT coordinate rule that failed (no values)
 
   // Position QUALITY (parsed only when the firmware-specific layout is known).
-  bool qualityParsed = false;  // fix mode + satellite counts were recognised
+  // `countsParsed` records that the MODE and the leading constellation COUNTS
+  // were recognised, INDEPENDENTLY of the DOP trio. It lets a caller tell a
+  // "recognised layout with a missing DOP" apart from an "unrecognised layout" --
+  // and it keeps the parsed mode/count available in BOTH cases. `qualityParsed`
+  // additionally requires the DOP trio and is what the accept/reject gate uses;
+  // this split therefore NEVER changes the gate decision.
+  bool countsParsed = false;   // fix mode + satellite counts were recognised
+  bool qualityParsed = false;  // ... AND the DOP trio was recognised
   int fixMode = -1;            // 0/1 no fix, 2 = 2D, 3 = 3D (documented)
   int satsUsed = -1;           // reported SV total (empty counts ignored)
   bool dopParsed = false;      // PDOP/HDOP/VDOP were recognised

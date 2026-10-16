@@ -181,6 +181,25 @@ struct FixSnapshot {
   int qualityClass = -1;
 };
 
+// The LAST PARSED CGNSSINFO measurement's diagnostics (coordinate-free), carried
+// so a later REJECTION can be explained. Every field keeps its OWN validity: a
+// value is meaningful ONLY when its flag is true. Nothing here is a coordinate,
+// a raw answer, a date/time string or a secret. `reason` is a STABLE code
+// (trackpolicy::QualityReason). The measurement TIME is a SEPARATE concept: it is
+// kept only when THIS answer validated its own UTC, never inferred otherwise.
+struct MeasDiag {
+  bool     attempted = false;   // the CGNSSINFO query actually ran
+  uint8_t  parseStatus = 3;     // 0 layout recognised (mode+counts), 1 no-line,
+                                // 2 layout NOT recognised, 3 n/a
+  bool     fixModeValid = false; int fixMode = -1;
+  bool     satsValid = false;    int sats = -1;
+  bool     hdopValid = false;    double hdop = -1.0;
+  bool     pdopValid = false;    double pdop = -1.0;
+  uint8_t  reason = 0;          // trackpolicy::QualityReason code
+  bool     measTimeValid = false;// THIS answer carried a VALIDATED UTC
+  uint32_t measEpoch = 0;       // that UTC (meaningful only when measTimeValid)
+};
+
 struct Result {
   bool ran = false;
   bool handshakeOk = false;
@@ -205,6 +224,7 @@ struct Result {
   double lastPdop = -1.0;             // -1 = not recognised
   double lastHdop = -1.0;             // -1 = not recognised
   std::string lastQualityReason;      // short, coordinate-free reason
+  MeasDiag lastMeas;                  // diagnostics of the LAST parsed measurement
 
   // --- MATCHED quality samples (opt-in: Plan::qualitySampleGoal > 1) --------
   // Each entry carries the position AND the quality AND the GNSS time of ONE

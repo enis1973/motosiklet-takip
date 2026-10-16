@@ -5,6 +5,7 @@
 #include <string>
 
 #include "at_client.h"
+#include "event_log.h"
 #include "gnss_time.h"
 #include "net_recovery.h"
 #include "track_policy.h"
@@ -216,6 +217,11 @@ struct Config {
   // the full status block otherwise prints only when run() returns (desync/stop).
   uint32_t statusIntervalMs = 60000;    // <= one status line / minute
 
+  // PERSISTENT event-log SUMMARY interval (separate from the console status
+  // line): a coordinate-free summary is written to the event log only this
+  // often, so the fixed 40-record ring covers HOURS rather than minutes.
+  uint32_t eventLogSummaryIntervalMs = 900000;  // 15 min
+
   // EXPERIMENTAL quality policy. When TRUE a FAIR measurement (inside the fair
   // HDOP/PDOP bounds but outside GOOD) is ALSO accepted. DEFAULT false = the strict
   // original behaviour. A FAIR sample NEVER builds/moves the sensitive park anchor
@@ -223,6 +229,22 @@ struct Config {
   bool   allowFairQuality = false;
   double fairQualityMaxHdop = 3.0;
   double fairQualityMaxPdop = 6.0;
+
+  // OPTIONAL persistent EVENT LOG (see event_log.h). When NON-null the tracker
+  // records coordinate-free transition/summary events (GNSS no-fix, quality
+  // GOOD/FAIR/Rejected transitions, movement/anchor transitions, bounded stage
+  // outcomes + durations, queue/send counters, desync/recovery). nullptr = NO
+  // persistence (host tests / diagnostics), and the tracker's behaviour is
+  // otherwise UNCHANGED. The pointer is non-const, so the const Config still
+  // writes into the log.
+  eventlog::Log* eventLog = nullptr;
+
+  // OPTIONAL per-cycle tick, called at the TOP of every step() BEFORE any AT
+  // traffic. The device uses it for the non-blocking console log-read command
+  // (so reading the log needs neither the tracking loop to end nor a modem AT
+  // command). It MUST return quickly and must never block on the modem.
+  void (*onTick)(void* ctx) = nullptr;
+  void* onTickCtx = nullptr;
 
   // ONE startup web-root check (never repeated per send).
   bool rootCheckAtStartup = true;
@@ -342,6 +364,16 @@ struct Status {
   uint32_t fairSamples = 0;      // accepted measurements labelled FAIR (experimental)
   uint32_t rejectedSamples = 0;  // fixes the quality gate REFUSED
   uint32_t lastStatusMs = 0;     // monotonic time of the last PERIODIC status line
+  uint32_t lastLogSummaryMs = 0; // monotonic time of the last event-log summary
+
+  // --- PERSISTENT EVENT-LOG transition tracking (coordinate-free) -------------
+  // The log records STATE TRANSITIONS and coalesced summaries, never a line per
+  // poll. These fields remember the LAST emitted state so a transition is emitted
+  // exactly once (a repeated no-fix/rejected state is still re-emitted so the log
+  // can COALESCE it into a summary with a repeat count).
+  int    lastEventFixState = -2;  // -2 none, -1 no-fix, 0 Good, 1 Fair, 2 Rejected
+  std::string lastEventMovement;  // last movement decision pushed to the log
+  std::string lastEventAnchor;    // last anchor outcome pushed to the log
 
   // --- Sampling / recording metrics (coordinate-free) ------------------------
   bool     gnssReadyCached = false;    // the readiness flow was verified this boot
@@ -463,6 +495,14 @@ enum class Step {
 };
 
 using StageFn = void (*)(void* ctx, const char* stage);
+
+// The bounded sleep run() takes AFTER step() returns Sent/NotDue. PURE (no I/O, no
+// clock side effects) so the EXACT wait is host-testable. It is the MINIMUM of
+// "milliseconds until the next send is allowed" and "milliseconds until the next
+// sample is due", clipped to cfg.maxSleepMs. It must NEVER return the no-fix RETRY
+// interval when work is ALREADY due: doing so silently throttled the MOVING/BACKLOG
+// cadence to ~30 s per cycle (MEASURED on the device: ~35.8 s between sends).
+uint32_t nextWakeMs(const Config& cfg, const Status& st, uint32_t nowMs);
 
 // Runs ONE bounded cycle and returns what happened.
 Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,

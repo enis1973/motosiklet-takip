@@ -1075,6 +1075,23 @@ CgnssInfo parseCgnssInfo(const std::string& response, bool keepFix) {
     // malformed/over-long fields, so only a genuine positive DOP survives.
     double pd = 0.0, hd = 0.0, vd = 0.0;
     const bool dopOk = asDop(fields[q + 9], pd) && asDop(fields[q + 10], hd);
+    // The MODE + satellite COUNTS are recognised INDEPENDENTLY of the DOP trio:
+    // record them (and flag `countsParsed`) even when the DOPs are missing, so a
+    // caller can report DopMissing while STILL preserving the parsed mode/count --
+    // and so a missing DOP is never confused with an UNRECOGNISED layout. This
+    // does NOT set `qualityParsed`, so the accept/reject gate is unchanged.
+    if (countsOk) {
+      int satsUsedCounts = satsVisible;
+      if (q == 3 && fields.size() > q + 12) {
+        int valid = 0;
+        if (asInt(fields[q + 12], valid) && valid > 0) {
+          satsUsedCounts = valid;
+        }
+      }
+      out.countsParsed = true;
+      out.fixMode = mode;
+      out.satsUsed = satsUsedCounts;
+    }
     if (countsOk && dopOk) {
       // Domestic layout: the trailing <valid-SVs> is the number actually USED.
       // Trust it ONLY when it is a sane positive integer; otherwise fall back to

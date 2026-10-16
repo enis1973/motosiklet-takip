@@ -453,6 +453,28 @@ MovementResult evaluateMovement(const MovementFix& fix,
       r.reportAnchor = true;
       return r;
     }
+    // While MOVING is CONFIRMED, a sample BEYOND the anchor radius can NEVER be
+    // "still at the anchor": the device has displaced further than the radius. The
+    // anchor therefore FOLLOWS it and the CURRENT position is reported. Reporting the
+    // stale anchor here gave that OLD coordinate a NEW timestamp and FROZE the map
+    // coordinate although the device had moved past the radius (MEASURED on the
+    // device: an ~84 m step across a ~289 s fix gap was reported at the old anchor).
+    // Only a WITHIN-radius sample may report the anchor, matching the documented
+    // meaning of StationaryAnchored ("within the radius").
+    if (step > th.anchorRadiusM) {
+      state.lastLat = fix.lat;
+      state.lastLon = fix.lon;
+      state.lastEpoch = fix.epoch;
+      state.anchorLat = fix.lat;
+      state.anchorLon = fix.lon;
+      state.moveCount = 0;
+      state.relocCount = 0;
+      state.dispCount = 0;
+      state.calmCount = 0;
+      r.decision = MovementDecision::Moving;
+      r.reportFix = true;
+      return r;
+    }
     r.decision = MovementDecision::StationaryAnchored;
     r.reportAnchor = true;
     return r;
@@ -994,23 +1016,65 @@ AnchorEstimate feedAnchorSample(const AnchorSample& sample, uint32_t nowMs,
   return est;
 }
 
-QualityClass classifyQuality(int fixMode, int sats, double hdop, double pdop,
-                             const QualityThresholds& th) {
-  // A non-3D mode or too few satellites can never be Good or Fair.
-  if (fixMode < th.minFixMode || sats < th.minSats) {
+QualityClass classifyMeasurementWithReason(bool present, bool countsParsed,
+                                           bool dopParsed, int fixMode, int sats,
+                                           double hdop, double pdop,
+                                           const QualityThresholds& th,
+                                           QualityReason& reason) {
+  // PARSE / FIELD VALIDITY FIRST -- a field that was never parsed is NOT a
+  // measured value and must never be reported as one.
+  if (!present) {
+    reason = QualityReason::NoLine;
+    return QualityClass::Rejected;
+  }
+  if (!countsParsed) {
+    reason = QualityReason::ParseFailed;  // the layout was not recognised
+    return QualityClass::Rejected;
+  }
+  if (!dopParsed) {
+    reason = QualityReason::DopMissing;  // recognised layout, DOP trio missing
+    return QualityClass::Rejected;
+  }
+  return classifyQualityWithReason(fixMode, sats, hdop, pdop, th, reason);
+}
+
+QualityClass classifyQualityWithReason(int fixMode, int sats, double hdop,
+                                       double pdop, const QualityThresholds& th,
+                                       QualityReason& reason) {
+  // A non-3D mode can never be Good or Fair.
+  if (fixMode < th.minFixMode) {
+    reason = QualityReason::Not3d;
+    return QualityClass::Rejected;
+  }
+  // Too few satellites can never be Good or Fair.
+  if (sats < th.minSats) {
+    reason = QualityReason::FewSats;
     return QualityClass::Rejected;
   }
   // A missing/zero DOP is not a quality; NaN also fails this test (NaN>0 == false).
   if (!(hdop > 0.0) || !(pdop > 0.0)) {
+    reason = QualityReason::DopMissing;
     return QualityClass::Rejected;
   }
   if (hdop <= th.goodMaxHdop && pdop <= th.goodMaxPdop) {
+    reason = QualityReason::None;
     return QualityClass::Good;
   }
   if (hdop <= th.fairMaxHdop && pdop <= th.fairMaxPdop) {
+    reason = QualityReason::None;
     return QualityClass::Fair;
   }
+  // Rejected by the DOP bounds: NAME which bound failed (HDOP takes precedence
+  // when both are out). The DECISION is unchanged.
+  reason = (hdop > th.fairMaxHdop) ? QualityReason::HdopAbove
+                                    : QualityReason::PdopAbove;
   return QualityClass::Rejected;
+}
+
+QualityClass classifyQuality(int fixMode, int sats, double hdop, double pdop,
+                             const QualityThresholds& th) {
+  QualityReason r = QualityReason::None;
+  return classifyQualityWithReason(fixMode, sats, hdop, pdop, th, r);
 }
 
 bool qualityAccept(QualityClass cls, const QualityThresholds& th) {

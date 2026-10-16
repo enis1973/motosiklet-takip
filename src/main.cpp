@@ -57,6 +57,7 @@
 #include "isrg_root_x1_pem.h"
 #include "isrg_root_x2_pem.h"
 #include "logger.h"
+#include "event_log.h"
 #include "net_recovery.h"
 #include "parsers.h"
 #include "position_report.h"
@@ -757,6 +758,146 @@ static runstate::Record g_record;
 static uint32_t g_lastStateWriteMs = 0;        // 0 = nothing written this boot
 static const tracker::Status* g_status = nullptr;  // live state while run() runs
 
+// ---------------------------------------------------------------------------
+// PERSISTENT EVENT LOG (see event_log.h).
+//
+// Fixed-capacity ring in the EXISTING NVS partition (namespace "evlog", keys
+// "e0".."eN"): no partition change, no flash erase. The store below is the ONLY
+// device-side part; the ring/coalescing/integrity logic is host-tested.
+// ---------------------------------------------------------------------------
+class NvsEventStore : public eventlog::Store {
+ public:
+  bool begin() {
+    ok_ = prefs_.begin("evlog", /*readOnly=*/false);
+    return ok_;
+  }
+  uint16_t capacity() const override { return eventlog::kCapacity; }
+  eventlog::ReadResult read(uint16_t slot, std::string& out) override {
+    if (!ok_) {
+      return eventlog::ReadResult::Error;
+    }
+    char key[12];
+    std::snprintf(key, sizeof(key), "e%u", static_cast<unsigned>(slot));
+    if (!prefs_.isKey(key)) {
+      return eventlog::ReadResult::Empty;
+    }
+    // The value is stored as a STRING, so its length MUST come from getString().
+    // DEVICE-ONLY TRAP: Preferences::getBytesLength() is a BLOB-only call -- on a
+    // string key it returns 0, which would make every slot look EMPTY (a bug the
+    // host tests cannot observe, because they use a fake store).
+    const String v = prefs_.getString(key, String());
+    if (v.length() == 0) {
+      return eventlog::ReadResult::Empty;
+    }
+    if (v.length() > 512) {  // a bounded read: never trust an oversized value
+      return eventlog::ReadResult::Error;
+    }
+    out.assign(v.c_str(), v.length());
+    return eventlog::ReadResult::Ok;
+  }
+  bool write(uint16_t slot, const std::string& data) override {
+    if (!ok_) {
+      return false;
+    }
+    char key[12];
+    std::snprintf(key, sizeof(key), "e%u", static_cast<unsigned>(slot));
+    return prefs_.putString(key, data.c_str()) > 0;
+  }
+
+ private:
+  Preferences prefs_;
+  bool ok_ = false;
+};
+
+static NvsEventStore g_nvsEvents;
+static eventlog::Log g_eventLog;
+static bool g_evOk = false;
+static uint32_t evNowMs() { return static_cast<uint32_t>(millis()); }
+static uint32_t evNowUs() { return static_cast<uint32_t>(micros()); }
+
+// Reads and prints the persistent event log. It NEVER erases, NEVER changes a
+// modem setting and NEVER needs the tracking loop to finish. `includeCurrent`
+// false prints ONLY the previous session.
+static void printEventLog(bool includeCurrent) {
+  if (!g_evOk) {
+    Serial.println(F("  [log] NVS unavailable; no event log is persisted"));
+    return;
+  }
+  std::vector<eventlog::RecordView> recs;
+  g_eventLog.readAll(recs);
+  const eventlog::Stats& st = g_eventLog.stats();
+  Serial.println(F("  -- persistent EVENT LOG (oldest first; coordinate-free) --"));
+  Serial.print(F("  log stats: writes="));
+  Serial.print(static_cast<unsigned long>(st.writes));
+  Serial.print(F(" writeErrors="));
+  Serial.print(static_cast<unsigned long>(st.writeErrors));
+  Serial.print(F(" readErrors="));
+  Serial.print(static_cast<unsigned long>(st.readErrors));
+  Serial.print(F(" corrupt="));
+  Serial.print(static_cast<unsigned long>(st.corruptSkipped));
+  Serial.print(F(" coalesced="));
+  Serial.print(static_cast<unsigned long>(st.coalesced));
+  Serial.print(F(" summaries="));
+  Serial.print(static_cast<unsigned long>(st.summariesFlushed));
+  Serial.print(F(" overwritten="));
+  Serial.print(static_cast<unsigned long>(st.overwritten));
+  Serial.print(F(" evictions="));
+  Serial.println(static_cast<unsigned long>(st.pendingEvictions));
+  Serial.print(F("  write us last/max: "));
+  Serial.print(static_cast<unsigned long>(st.lastWriteUs));
+  Serial.print(F(" / "));
+  Serial.print(static_cast<unsigned long>(st.maxWriteUs));
+  Serial.print(F("   capacity="));
+  Serial.print(static_cast<unsigned>(eventlog::kCapacity));
+  Serial.print(F("   records="));
+  Serial.println(static_cast<unsigned>(g_eventLog.count()));
+  if (recs.empty()) {
+    Serial.println(F("  (empty)"));
+    return;
+  }
+  for (const eventlog::RecordView& r : recs) {
+    if (!includeCurrent && r.boot == g_record.bootCount) {
+      continue;
+    }
+    // ONE shared formatter (eventlog::formatRecord) is used by the console dump
+    // AND by exportLines(), so a diagnostic field written to flash can NEVER be
+    // lost in the dump. Old (v1) records format identically.
+    Serial.print(F("  "));
+    Serial.println(eventlog::formatRecord(r, g_record.bootCount).c_str());
+  }
+}
+
+// The ONLY console command this firmware accepts while running: LOG_DUMP (the
+// whole ring) or LOG_PREV (the previous session). Any other console input is
+// IGNORED: it is NEVER executed and NEVER forwarded to the modem UART.
+static void handleLogConsoleLine(const std::string& line) {
+  if (line == "LOG_DUMP") {
+    printEventLog(/*includeCurrent=*/true);
+  } else if (line == "LOG_PREV") {
+    printEventLog(/*includeCurrent=*/false);
+  }
+}
+
+static void pollLogConsole() {
+  static std::string line;
+  while (Serial.available() > 0) {
+    const int raw = Serial.read();
+    if (raw < 0) {
+      break;
+    }
+    const char c = static_cast<char>(raw);
+    if (c == '\r') {
+      continue;
+    }
+    if (c == '\n') {
+      handleLogConsoleLine(line);
+      line.clear();
+    } else if (line.size() < appcfg::TIME_FEED_MAX_LINE) {
+      line += c;  // bounded: extra characters are dropped
+    }
+  }
+}
+
 // Compile-time build stamp: a SHORT identity for the RUNNING image. Offline there
 // is no git hash to read at runtime, so the compiler-provided date/time is used
 // and printed AS-IS (never presented as a source revision).
@@ -1331,6 +1472,12 @@ static void runTrackLoop() {
   cfg.fairQualityMaxPdop = appcfg::TRACK_LOOP_FAIR_MAX_PDOP;
   // PERIODIC STATUS: keep the policy/counters/stack observable while RUNNING.
   cfg.statusIntervalMs = appcfg::TRACK_LOOP_STATUS_INTERVAL_MS;
+  // PERSISTENT event-log SUMMARY: MUCH rarer than the console status line. The
+  // actual RETENTION COVERAGE is whatever the measured write rate yields on the
+  // device -- it is NOT assumed here and no hours estimate is derived from the
+  // ring capacity alone (see the class-aware overflow policy in event_log.h).
+  cfg.eventLogSummaryIntervalMs =
+      appcfg::TRACK_LOOP_EVENTLOG_SUMMARY_INTERVAL_MS;
   // A queued record is history, not an unlimited claim of freshness.
   cfg.maxQueuedAgeSec = appcfg::TRACK_MAX_QUEUED_AGE_SEC;
   // Bounded NETWORK recovery: standard 3GPP commands on the EXISTING context; NO
@@ -1405,6 +1552,7 @@ static void runTrackLoop() {
     g_record.lastError = runstate::ErrorClass::Storage;
     Serial.println(F("  [state] NVS unavailable: the run record cannot be persisted"));
   }
+  const uint32_t previousBoot = g_record.bootCount;  // the boot BEFORE this one
   ++g_record.bootCount;
   g_record.lastResetReason = static_cast<int>(esp_reset_reason());
   std::snprintf(g_record.firmware, sizeof(g_record.firmware), "%s", kBuildStamp);
@@ -1439,6 +1587,80 @@ static void runTrackLoop() {
   Serial.println(F("  per minute -- never per poll and never per stage (no NVS wear)."));
   persistRunState("boot");
 
+  // --- PERSISTENT EVENT LOG: open the ring and record the BOOT transition ----
+  // A fixed-capacity ring in the EXISTING NVS partition (no partition change, no
+  // erase). It carries a SHORT history so a later reader can attribute an outage
+  // the run-state record alone cannot explain. The previous/current sessions are
+  // separated by the fixed boot index carried in EVERY record.
+  g_evOk = g_nvsEvents.begin();
+  if (g_evOk) {
+    (void)previousBoot;
+    g_eventLog.begin(g_nvsEvents, evNowMs, evNowUs, g_record.bootCount);
+    // The log OWNS the SPARSE cadence: a repeated state is persisted at most once
+    // per this interval, so a steady no-fix/acquire loop does NOT write a summary
+    // every cycle. (setOptions AFTER begin so it is not reset.)
+    {
+      eventlog::Log::Options lopts;
+      lopts.minWriteGapMs = 250;
+      lopts.summaryIntervalMs = appcfg::TRACK_LOOP_EVENTLOG_SUMMARY_INTERVAL_MS;
+      lopts.summaryIntervalEnabled = true;
+      g_eventLog.setOptions(lopts);
+    }
+    {
+      eventlog::Event be;
+      be.kind = eventlog::Kind::Boot;
+      be.uptimeMs = nowMs();
+      be.coalescable = false;
+      std::snprintf(be.detail, sizeof(be.detail), "rst=%d fw=%s",
+                    g_record.lastResetReason, kBuildStamp);
+      g_eventLog.append(be);
+
+      eventlog::Event pe;
+      pe.kind = eventlog::Kind::Policy;
+      pe.uptimeMs = nowMs();
+      pe.coalescable = false;
+      std::snprintf(pe.detail, sizeof(pe.detail), "quality=%s",
+                    appcfg::TRACK_LOOP_ALLOW_FAIR_QUALITY ? "EXPERIMENTAL"
+                                                          : "STRICT");
+      g_eventLog.append(pe);
+    }
+    Serial.println(F("  -- PERSISTENT event log (NVS ring; coordinate-free) --"));
+    Serial.print(F("  ring capacity     : "));
+    Serial.println(static_cast<unsigned>(eventlog::kCapacity));
+    Serial.print(F("  records carried   : "));
+    Serial.println(static_cast<unsigned>(g_eventLog.count()));
+    // CLASS-AWARE OVERFLOW: state how many records of each class are held, so the
+    // (summary / event / critical) split is observable on a running device.
+    Serial.print(F("  by class          : critical "));
+    Serial.print(static_cast<unsigned>(
+        g_eventLog.classCount(eventlog::RecordClass::Critical)));
+    Serial.print(F(" / event "));
+    Serial.print(static_cast<unsigned>(
+        g_eventLog.classCount(eventlog::RecordClass::Event)));
+    Serial.print(F(" / summary "));
+    Serial.println(static_cast<unsigned>(
+        g_eventLog.classCount(eventlog::RecordClass::Summary)));
+    const std::string prev = g_eventLog.previousSessionSummary(g_record.bootCount);
+    if (!prev.empty()) {
+      Serial.print(F("  previous session  : "));
+      Serial.println(prev.c_str());
+    } else {
+      Serial.println(F("  previous session  : (none recorded)"));
+    }
+    Serial.print(F("  this boot index   : "));
+    Serial.println(static_cast<unsigned long>(g_eventLog.bootIndex()));
+    Serial.println(F("  read the full log with the console command LOG_DUMP"));
+    Serial.println(F("  (never forwarded to the modem; reading never erases)."));
+    cfg.eventLog = &g_eventLog;
+    // Per-cycle hook: poll the console AND advance the log's sparse cadence.
+    cfg.onTick = [](void*) {
+      pollLogConsole();
+      g_eventLog.tick();
+    };
+  } else {
+    Serial.println(F("  [log] NVS unavailable: the event log cannot be persisted"));
+  }
+
   // run() loops FOREVER and returns ONLY when the bounded desync recovery is
   // exhausted (no reboot loop).
   // `st` is the STATIC tracker state declared at the top of this function.
@@ -1446,6 +1668,55 @@ static void runTrackLoop() {
   tracker::run(atModem, nowMs, delayMs, cfg, st, trackStage, nullptr);
   g_status = nullptr;
   persistRunState("tracking stopped (waiting for a restart)");
+
+  // Close the event log: record a STORAGE event ONLY if the persistent store
+  // itself ever failed, then flush the pending summary. Both are best-effort and
+  // NEVER fatal (a storage failure must not stop tracking or reboot anything).
+  if (g_evOk) {
+    const eventlog::Stats& es = g_eventLog.stats();
+    if (es.writeErrors > 0) {
+      eventlog::Event se;
+      se.kind = eventlog::Kind::Storage;
+      se.uptimeMs = nowMs();
+      se.coalescable = false;
+      std::snprintf(se.detail, sizeof(se.detail), "writeErrors=%lu",
+                    static_cast<unsigned long>(es.writeErrors));
+      g_eventLog.append(se);
+    }
+    g_eventLog.flush();
+    Serial.print(F("  event-log writes/errors/overwritten: "));
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().writes));
+    Serial.print(F(" / "));
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().writeErrors));
+    Serial.print(F(" / "));
+    Serial.println(static_cast<unsigned long>(g_eventLog.stats().overwritten));
+    // SPARSE-RATE + LOSS counters: how many summary windows were persisted (not
+    // one per repeat), and how the evictions broke down by class.
+    Serial.print(F("  event-log summaryWrites/evicted(c/e/s)/poolDropped: "));
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().summaryWrites));
+    Serial.print(F(" / "));
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().criticalEvicted));
+    Serial.print('c');
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().eventEvicted));
+    Serial.print('e');
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().summaryEvicted));
+    Serial.print('s');
+    Serial.print(F(" / "));
+    Serial.println(static_cast<unsigned long>(g_eventLog.stats().summaryDropped));
+    // PENDING LOSS BOUND visibility: the oldest still-unpersisted window and the
+    // counters that widen it (a failed write, or an incoming record with no
+    // allowed victim). The "<= summary interval" bound is a TARGET, not a promise.
+    Serial.print(F("  event-log oldestPendingAgeMs/writeErrors/dropped: "));
+    Serial.print(static_cast<unsigned long>(g_eventLog.oldestPendingAgeMs()));
+    Serial.print(F(" / "));
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().writeErrors));
+    Serial.print(F(" / "));
+    Serial.println(static_cast<unsigned long>(g_eventLog.stats().dropped));
+    Serial.print(F("  event-log last/max write us: "));
+    Serial.print(static_cast<unsigned long>(g_eventLog.stats().lastWriteUs));
+    Serial.print(F(" / "));
+    Serial.println(static_cast<unsigned long>(g_eventLog.stats().maxWriteUs));
+  }
   printTrackStatus(st, tracker::Step::Desynced);
   if (st.desyncRecoveryExhausted) {
     logger::note("Tracking stopped: the AT channel could NOT be re-verified by the "

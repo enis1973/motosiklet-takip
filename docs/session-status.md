@@ -3,6 +3,294 @@
 Bu dosya, çalışmanın geçici durum kaydıdır. Amaç, mevcut teşhis iyileştirmelerinin
 son incelemeye kadar korunması ve doğrulanmamış noktaların açıkça işaretlenmesidir.
 
+## OTURUM (2026-10-16) — KALICI OLAY GÜNLÜĞÜ (event log), sabit kapasiteli NVS ring
+
+> Durum: KOD + HOST TESTİ + DERLEME + **TEK KONTROLLÜ CİHAZ YÜKLEMESİ ve TEK 300 s
+> GÖZLEM**. Commit/push YOK. Gerçek koordinat/IMEI/sır yazılmadı. Bu bölüm,
+> **cihazda bulunan bir kusuru** ve **kaynakta uygulanan düzeltmeyi** açıkça ayırır.
+> ARDINDAN kullanıcı onayıyla **bir EK kontrollü yükleme + kalıcılık doğrulaması**
+> yapıldı (aşağıdaki "EK KONTROLLÜ YÜKLEME + KALICILIK DOĞRULAMASI").
+
+### EK KONTROLLÜ YÜKLEME + KALICILIK DOĞRULAMASI (2026-10-16, devam)
+
+- **NVS arka ucu sertleştirildi** ([`src/main.cpp`](src/main.cpp:814)): yazma ve okuma
+  AYNI veri türünü (string) kullanır; okuma `getString` uzunluğundan gelir. **Kayıp
+  anahtar** ve **sıfır uzunluklu değer** → EMPTY; **yanlış/bozuk baytlar** → CRC ile
+  CORRUPT (atlanır, `corruptSkipped`); **gerçek okuma hatası** → ERROR (`readErrors`).
+- **Yazma bütçesi DÜZELTİLDİ** ([`src/event_log.cpp`](src/event_log.cpp:182)): tek
+  "pending" yerine **küçük bir HAVUZ** (4 ayrı anahtar). Böylece her turda değişen
+  GNSS/AT stage olayları **flash yazımı ÜRETMEZ**; yalnız GEÇİŞLER kirli havuz
+  girdilerini yazar. 250 ms artık YALNIZ teknik alt sınırdır, kadans DEĞİL.
+  Kanıt: `test_alternating_repeats_do_not_write_per_cycle` → 100 turda (2 olay/tur)
+  **0 yazım**; flush sonrası **2 kayıt** (anahtar başına 1, her biri `count=100`).
+- **Seyrek özet** ([`src/config.h`](src/config.h:323)): kalıcı Summary artık **15 dk**
+  (`TRACK_LOOP_EVENTLOG_SUMMARY_INTERVAL_MS`), konsol status satırından (60 s) AYRI.
+  Ölçüm: `test_sparse_summary_bounds_the_steady_write_rate` → 100 dk no-fix benzeri
+  akışta **≤24 yazım (≤0.3/dk)**. **Kapsama TAHMİNİ:** 40 kayıt ⇒ parkta ~5 saat,
+  no-fix kesintide ~3–5 saat (sabit ring taşınca **en eski ezilir**). **Uzun dönem
+  flash ömrü GARANTİSİ VERİLMEZ.**
+- **Cihaz kanıtı (yazdı → okundu → yeniden başlatmadan sonra korundu):**
+  - Düzeltilmiş `-track-fair` **bir kez** yüklendi; **dört flash bölgesinde
+    `Hash of data verified.`** (15104 / 3072 / 8192 / **424816** B).
+  - `LOG_DUMP` (boot 16) → `log stats: writes=4 writeErrors=0 readErrors=0 corrupt=0
+    coalesced=0 summaries=3 overwritten=4 evictions=0`; GERÇEK kayıtlar okundu:
+    `[cur] #217 b=16 Boot rst=1 fw=Oct 16 2026 09:59:28`, `#218 Policy
+    quality=EXPERIMENTAL`, `#219 GnssNoFix no-fix`, `#220 Stage gnss_acquire`.
+  - **Okuma tekrar edildi** (6/15/40 s `LOG_DUMP`): aynı sıra numaraları; okuma
+    **hiçbir kaydı silmedi** (okuma, yazım sayacını artırmadı).
+  - **Kontrollü yeniden başlatma** (YALNIZ RTS darbesi; **flash silme/pil kesme YOK**):
+    `boot count 16 → 17`; açılış banner'ı okundu.
+  - **Önceki boot KORUNDU:** `previous session : previous boot 16: 4 event(s) kept`;
+    `[prev]` satırlarında **boot 15 (40 kayıt)** ve **boot 16 (#217-220)** kayıtları
+    AYNI sıra numaralarıyla duruyor; `records carried : 40`, `this boot index : 17`.
+  - `corrupt=0`, `evictions=0`, `readErrors=0` ⇒ **`getString` düzeltmesi cihazda
+    ÇALIŞIYOR**; `RESET_PANIC_MATCHES = 0`.
+- **Eski (kusurlu ilk) imajın kanıtı:** `[prev]` boot-15 kayıtları Summary'leri ~60 s
+  aralıkla yazmıştı (aralıklar 65.6/101.9/65.6/65.6 s) ⇒ ring ~40 dk doluyordu; yeni
+  15 dk özeti TAM bu sorunu giderir.
+- **`stackFree` BİRİMİ DOĞRULANDI:** kullanılan ESP-IDF/FreeRTOS başlığı
+  ([`task.h`](C:/Users/Enis/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32s3/include/freertos/include/freertos/task.h:1760))
+  `uxTaskGetStackHighWaterMark()`'ın **BYTE** döndürdüğünü yazar (vanilla FreeRTOS'un
+  aksine, word DEĞİL). Bu pencerede gözlenen minimum **1548 B** (8192 B loopTask
+  yığını; ~%19 pay) ve YALNIZ **no-fix** yolu çalıştı ⇒ **TLS/HTTP yığın güvenliği bu
+  pencereyle doğrulanmış SAYILMAZ.**
+
+### OLAY İNCELEMESİ (2026-10-16, mevcut konum kesintisi; YALNIZ OKUMA)
+
+> Yeni upload/reset/modem ayarı/güç döngüsü/commit YOK. Cihaz: COM3
+> (`VID_1A86&PID_55D3`, `SER=5B90154829`). TEK ≤300 s oturum (285 s), 115200 8N1,
+> DTR/RTS kapalı, TX YALNIZ `LOG_DUMP`. Port `finally` ile kapandı. **Açılışta reset
+> GÖRÜLMEDİ** (`BOOT_BANNER_LINES=0`) ⇒ kayıtlar KOŞAN boot 17 + önceki boot 15/16;
+> mevcut oturumla karıştırılmadı.
+
+**Gerçek kayıt (baştan `LOG_DUMP`, oturum t≈11 s):**
+`log stats: writes=7 writeErrors=0 readErrors=0 corrupt=0 coalesced=100 summaries=6 overwritten=7 evictions=0`;
+`[cur] #221 b=17 up=2270 Boot rst=1 fw=Oct 16 2026 09:59:28`, `#222 Policy quality=EXPERIMENTAL`,
+`#223 GnssNoFix no-fix`, `#224 Stage gnss_acquire`, `#225 GnssNoFix x42 t0=19495 up=930250`,
+`#226 Stage x42 t0=19495 up=930250`, `#227 Summary up=19495 good=0 fair=0 rej=0 q=0 sent=0`;
+`[prev] #217-220 b=16`; `[prev] #188-216 b=15`.
+
+**Yorum (kanıtla sınırlı):**
+- **Son başarılı GNSS ölçümü ve HTTP kabulü: YOK / bilinmiyor** — ring'in tamamında
+  (b15+b16+b17) hiç `GnssFix`/`Quality`/`Send` kaydı yok; tüm GNSS kayıtları
+  `GnssNoFix`, hepsi `t=0` (UTC yok).
+- **Şu an gerçekten NO-FIX (kalite reddi DEĞİL):** `health=GNSS_NO_FIX`,
+  `cgnss no-fix cross-check: cgps=no-fix cgnssSend=OK line=yes allEmpty=yes fix=no
+  fixMode=-1 sats=-1` → CGNSSINFO bile BOŞ (hiç uydu/fix raporlanmıyor).
+- **Dilimler İLERLİYOR:** `acquire GNSS fix + UTC (bounded slice)` ~22 s'de bir; boot
+  17'de `Stage gnss_acquire x42` (42 dilim); `polls=3/dilim nofix=3`.
+- **Kurtarma ÇALIŞMADI:** `Recovery`/`Desync` kaydı yok, `resyncs=0`,
+  `health=GNSS_NO_FIX` (RECOVERY değil).
+- **Kuyruk BOŞ** (`queue=0 attempts=0 sent=0`): fix yok → kayıt üretilmiyor → kuyruk
+  boş; gönderim yolu HİÇ ulaşılmıyor. Engelin aşaması: **GNSS_NO_FIX**.
+- **Reset/panic/desync/storage: YOK** (`RESET_PANIC_DESYNC_MATCHES=0`,
+  `writeErrors=0 readErrors=0 corrupt=0`).
+- **stackFree = 1552 B** (birim: ESP-IDF `uxTaskGetStackHighWaterMark` = BYTE; oturum
+  boyunca sabit). Çalışan yollar: AT handshake, GNSS readiness (cached), +CGPSINFO
+  poll, +CGNSSINFO no-fix cross-check, periodic status, olay-günlüğü append/read.
+  **SINANMAYAN yollar:** TLS provisioning, web-root check, HTTP gönderim, kuyruk,
+  hareket/anchor, şebeke kurtarma ⇒ yığın güvenlikleri SINANMADI.
+
+**Zaman çizelgesi (seq/boot/monotonik; duvar saati UYDURULMADI):**
+`b15 #188 up=1800210 … #216 up=2077012` (4.6 dk) · `b16 #217 up=2223 Boot … #220 up=19453` ·
+`b17 #221 up=2270 Boot → #223/224 up=19495 → #225/226 x42 t0=19495 last up=930250
+(~910.8 s ≈ 15.2 dk kesintisiz no-fix) → #227 Summary up=19495`.
+
+**Kapsama (GERÇEK en eski/en yeni kayıttan; "3–5 saat" VARSAYILMADI):**
+- Farklı boot'ların monotonik saatleri karşılaştırılamaz (UTC yok) ⇒ mutlak süre
+  hesaplanamaz. Kayıt-içi gözlem: b15 görünür pencere **~4.6 dk** (b15'in önceki
+  slotları b16/b17 ile EZİLDİ), b16 **~17 s**, b17 **~15.5 dk**.
+- Bu örnekte ring **~20 dk'lık** (3 boot) aktivite tutuyor; **3–5 saat DEĞİL**. Sakin
+  boot 17'de ölçülen sürekli hız **~0.2 yazım/dk** (15 dk'lık flush'ta 3 yazım) ⇒
+  UZUN, yeniden-başlatmasız koşuda ~3 saat TAHMİNİ; her yeniden başlatma
+  Boot+Policy+ilk-flush (≈4 kayıt) ekleyip kapsamı KISALTIR. **Sabit 40 kaydın gerçek
+  kapsaması restart sıklığına bağlıdır; garanti/kesin süre YOK.**
+
+**LOG_PREV çok-boot sorusu:** [`printEventLog()`](src/main.cpp:859) filtresi
+`if (!includeCurrent && r.boot == g_record.bootCount) continue;` — "prev" = **mevcut
+boot DIŞINDAKİ TÜM kayıtlar** (ring'de duran her eski boot). Bu bir **FİLTRE KUSURU
+DEĞİL, tasarımdır**; "önceki" etiketi tek-session gibi okunduğu için **rapor/etiket
+karışıklığıdır**. Bu tur kod DEĞİŞTİRİLMEDİ.
+
+**Bu incelemenin 4 çıktısı:**
+1. **Kanıtlanan engel:** gönderim yolu HİÇ çalışmıyor çünkü **hiç geçerli GNSS
+   ölçümü yok** (GNSS_NO_FIX); kuyruk boş, engel aşaması GNSS edinimi.
+2. **Dışlanan / hiç sınanmayan aşamalar:** kalite reddi (fix olmadığı için İMKÂNSIZ),
+   desync/kurtarma (0), storage hatası (0), reset/panic (0). **SINANMAYAN:** TLS,
+   web-root, HTTP gönderim, kuyruk gönderimi, hareket/anchor, şebeke kurtarma.
+3. **En küçük düzeltme:** bu kanıtla **kod düzeltmesi GEREKLİ DEĞİL ve UYGUN DEĞİL**
+   (günlük çalışıyor; engel çevresel). Bulunan tek "karışıklık" `LOG_PREV` etiketi
+   olup **davranış doğru** ⇒ yalnız **belge/etiket** netleştirmesi (kod değişikliği
+   yok). Kapsama kısaysa çözüm bir **kapasite/kadans ödünleşimidir**, ölçülmeden
+   değiştirilmemeli (bu turda YAPILMADI).
+4. **Gerekecek yeni ölçüm:** AYNI 300 s testi tekrarı YETERSİZ. Ayrıştırılacak
+   bilinmeyen: **"no-fix" çevresel/RF mi (açık gökyüzünde uydu yok) yoksa
+   motor/yapılandırma mı**? Bunu ayırmak için **açık gökyüzü / dış ortam** oturumunda
+   CGNSSINFO'nun uydu sayısı/DOP raporlayıp raporlamadığı ve fix oluşup oluşmadığı
+   ölçülmeli (önceki pencere İÇ MEKÂNDI ve hiç satır bile doldurulamadı).
+
+### TRACCAR PENCERESİ 10:30–10:50 EŞLEŞTİRME DENEMESİ (2026-10-16) — CİHAZ BAĞLI DEĞİL
+
+> Yeni upload/reset/ayar değişikliği/uzun izleme YOK. **Cihaz şu an BAĞLI DEĞİL:**
+> `Win32_SerialPort` yalnız **COM1** (ACPI `PNP0501`) gösterir; `VID_1A86&PID_55D3`
+> (CH343) **YOK**, COM3 **YOK**. Bu yüzden **yeni `LOG_DUMP` ALINAMADI** (port
+> "boş" değil, cihaz yok). Hiçbir port açılmadı; süreç öldürülmedi.
+
+- **Elimdeki SON cihaz kaydı 10:19 oturumudur ve pencereyi KAPSAMAZ.** O oturumda
+  (boot 17) TÜM GNSS kayıtları `GnssNoFix`, `good/fair/rej = 0/0/0`,
+  `queue=0 attempts=0 sent=0`, `health=GNSS_NO_FIX`; hiç `GnssFix`/`Quality`/`Send`
+  kaydı yoktu. Yani **10:30–10:50 penceresi (ve 278 s boşluk) HİÇBİR OKUNMUŞ KAYITTA
+  yoktur** ⇒ boşluğun nedeni mevcut kanıtla **BELİRLENEMEZ**.
+- **Zaman eşleştirme sınırı (saat UYDURULMADI):** kayıtlarda UTC YOK (`t=0`). Güvenilir
+  oturum bilgisi olarak **boot 17'nin başlangıcı ≈ 10:00:56** (10:00:31 oturumunda
+  t=25 s'te yapılan KONTROLLÜ RTS reseti) ve **10:19:48 dökümü** var; ancak **taze
+  döküm olmadığı için** 10:30–10:50 aralığı monotonik `up=` değerlerine
+  BAĞLANAMAZ ⇒ eşleştirme YAPILAMADI.
+- **Soruların cevabı (mevcut kanıtla):** No-fix/GOOD/FAIR/kalite reddi → **pencere
+  okunmadı**; bilinen tek gerçek, pencere ÖNCESİ (≤10:19) tamamen **no-fix** ve
+  kalite kararı HİÇ üretilmemiş olmasıdır. Kayıt seçimi/kuyruk → pencere öncesi
+  `selected=0 / queue=0`. HTTP denemeleri/sonuçları/süreleri → pencere öncesi
+  `attempts=0` (hiç deneme yok). Hareket/anchor geçişi → pencere öncesi **yok**
+  (fix olmadığı için anchor kurulmadı).
+- **Traccar yorumu (uyarıya uyularak):** Traccar'a kayıt GELMESİ "tüm örnekler
+  kaliteli" veya "60 s kadans sağlandı" anlamına GELMEZ; görünen **278 s boşluk**
+  zaten 60 s kadansın TUTMADIĞINI gösterir. HTTP 200 yalnız TAŞIMA kabulüdür
+  (DB/harita kaydı ayrı kanıttır).
+- **Eksik bilgi (açıkça):** 10:30–10:50 için (i) cihaz günlüğü OKUNAMADI (cihaz bağlı
+  değil), (ii) kayıtlarda UTC yok. Bu iki nedenle **278 s boşluğun nedeni bu oturumda
+  kanıtlanamadı**; no-fix/kalite/HTTP/hareket ayrımı pencere için YAPILAMADI.
+
+### Amaç ve yaklaşım
+- USB bağlı değilken oluşan konum/gönderim kesintisini **sonradan okunabilen
+  koordinatsız kalıcı olay günlüğüyle** ayırmak. Yeni SD kart/sensör YOK; partition
+  değişikliği veya flash silme YOK; mevcut takip/kalite politikası DEĞİŞMEDİ.
+- Mevcut `runstate` kaydı yalnız SON geçişi tutar; bu iş onun YANINA sabit
+  kapasiteli bir RING ekler (aynı işi yapan ikinci sistem kurulmadı).
+
+### Doğrulanan flash bölümü (partition) ve kapasite
+- Mevcut bölüm tablosu (`.pio/build/esp32-s3-a7670e-4g-track/partitions.bin`
+  ayrıştırıldı): **nvs** `0x9000..0xE000` = **20480 B (20 KB)**, `app0` 3342336 B,
+  `spiffs` 1572864 B, `coredump` 65536 B. **Partition değişikliği GEREKMEDİ.**
+- Ring kapasitesi **40 kayıt**, her kayıt ≤ **160 B** ⇒ ≤ 40×(160/32+1)=240 NVS
+  girdisi; 20 KB partition'a + mevcut `tracker` kaydına rahat sığar.
+
+### Uygulanan kod (dosya:satır)
+- **Yeni saf modül** [`src/event_log.h`](src/event_log.h:1) + [`src/event_log.cpp`](src/event_log.cpp:1)
+  (Arduino'suz, host-test edilebilir): `Store` soyutlaması, `Log` ring'i,
+  `Kind` sınıfları, `Stats`.
+- **NVS arka ucu (yalnız cihaz)** [`src/main.cpp`](src/main.cpp:760) `NvsEventStore`
+  (namespace `evlog`, anahtarlar `e0..eN`); `Preferences` ile OKU/YAZ; `begin` başarısızsa
+  yazma/okuma sayılır ve ATILMAZ.
+- **Tracker olay yayılımı** [`src/tracker.cpp`](src/tracker.cpp:60) `emitEvent(...)` ve
+  [`src/tracker.h`](src/tracker.h:227) `Config::eventLog` + `Config::onTick`:
+  Boot/Policy yanında GNSS no-fix/fix, **kalite GOOD/FAIR/Rejected GEÇİŞİ**, hareket
+  kararı geçişi, anchor sonucu geçişi, **GNSS edinim süresi** (stage), şebeke/TLS/HTTP
+  sonuçları, desync ve sınırlı kurtarma sonucu, seyrek periyodik özet.
+- **Güvenli okuma** [`src/main.cpp`](src/main.cpp:845) `printEventLog()`: yalnız OKUR;
+  silmez; modem ayarı değiştirmez; döngü bitmeden çalışır (`onTick` içinde).
+
+### Günlüğe kaydedilenler (koordinatsız)
+Boot sayacı + reset nedeni + **firmware/build damgası** + **etkin kalite politikası**;
+monotonik çalışma süresi (**UTC bilinmiyorsa utc=0; sahte tarih ÜRETİLMEZ**);
+GNSS no-fix ve GOOD/FAIR/Rejected **geçişleri**; fix mode, **bildirilen** uydu sayısı
+("kullanılan" denmez), HDOP/PDOP ve red nedeni; hareket/anchor durumu; etkin örnekleme/
+gönderim aralığı; kuyruk derinliği + kaydedilen/gönderilen/elenen/düşen sayaçlar;
+AT/GNSS edinim/şebeke kurtarma/TLS/HTTP **başlangıç-bitiş-sonuç-süre** (stage);
+son başarılı ölçüm/gönderimden beri geçen süre (özet); desync/kurtarma/storage hataları.
+**Kaydedilmeyenler:** koordinat, ham AT/NMEA, URL, IMEI, APN değeri, sır.
+
+### Dayanıklılık kuralları (uygulandı)
+- Her poll'da flash YAZILMAZ: tekrarlanan olaylar **COALESCE** edilir (ilk/son zaman,
+  tekrar sayısı, gerekiyorsa min/max kalite) ve yazımlar arası **sınırlı minimum
+  aralık** (250 ms) uygulanır ⇒ geçişler ve seyrek özetler için sınırlı bütçe.
+- Sabit kapasite dolunca **en eski kayıt üzerine yazılır** (`overwritten` sayılır).
+- Her kayıtta **sürüm (`v1`) + sıra numarası + boot indeksi + CRC-16 bütünlük**.
+- **Yarım/bozuk son kayıt** CRC'de takılır ve **ATLANIR**; yazma her zaman en yeni
+  kaydın SONRAKİ gözüne gittiği için önceki sağlam kayıtlar korunur.
+- **Depolama arızası** sayılır (`writeErrors`), takibi DURDURMAZ ve reboot ÜRETMEZ.
+- Flash **yazma süresi ölçülür** (`lastWriteUs`/`maxWriteUs`).
+- Büyük tampon yok: `Log`/`Store` STATİK ömürde; loopTask yığınına konmadı.
+
+### Anlamlı testler (host; `pio test -e native`)
+- Yeni paket [`test/test_eventlog/test_eventlog.cpp`](test/test_eventlog/test_eventlog.cpp:1): kayıt
+  round-trip + sürüm + CRC; **bozuk/yarım kayıt sonrası sağlam geçmiş**; **yazma
+  hatasında sıra boşluğu YOK**; **ring en eskiyi ezer**; **coalesce + min/max + CPU
+  yazım sınırı**; **UTC yokken monotonik zaman**; **depolama hatası ölümcül değil**;
+  **okuma silmez/yazmaz**; **boot ayrımı** (export/summary); **kayıt boyut bütçesi**;
+  kind adları round-trip.
+- [`test/test_track/test_track.cpp`](test/test_track/test_track.cpp:4380) yeni:
+  **tracker sınıflandırması** — no-fix → `GnssNoFix`, yüksek DOP → `Quality`,
+  HTTP 500 → `Send (http=500)`; **desync + kurtarma** → `Desync`/`Recovery`.
+- Mevcut zaman/FIFO/TLS/kalite/hareket regresyonları KORUNDU.
+
+### Gerçek çıktı
+- `pio test -e native`: **393/393 PASS** (test_adxl345, test_at_client, test_eventlog,
+  test_https_test, test_parsers, test_track).
+- **Altı firmware derlemesi SUCCESS**: `-4g` 363625 B, `-httpstest` 326013 B,
+  `-tracktest` 351713 B, `-track` **423089 B**, `-track-fair` **423121 B**,
+  `-adxl345` 303281 B (RAM -track/-fair %7.9 = 25928 B).
+- `git diff --check`: **temiz**.
+
+### TEK KONTROLLÜ CİHAZ YÜKLEMESİ
+- Cihaz yeniden kimliklendirildi (ad VARSAYILMADI): `USB\VID_1A86&PID_55D3\5B90154829`
+  → **USB-Enhanced-SERIAL CH343 (COM3)**.
+- `esp32-s3-a7670e-4g-track-fair` **BİR KEZ** yüklendi; **dört flash bölgesinin
+  dördünde** `Hash of data verified.` (bootloader 15104 B, partitions 3072 B,
+  boot_app0 8192 B, uygulama **423488 B**), sonra RTS hard reset. Sensör/ayrı GNSS
+  imajı YÜKLENMEDİ; yinelenen yükleme döngüsü YOK.
+
+### TEK 300 s GÖZLEM (DTR/RTS kapalı; TX yalnız belgelenmiş konsol komutu)
+- Araç: `_tmp_obs_300s.ps1` (gitignore'lu); tek yazılan şey **`LOG_DUMP`** konsol
+  komutudur (modem AT komutu GÖNDERİLMEDİ); port `finally` ile kapandı.
+- **Doğrulananlar:** koşan imaj **`-track-fair`** (banner + `[status] policy=EXPERIMENTAL`);
+  `[stage] periodic status` görüldü ⇒ **periyodik raporlama YÜKLÜ**; **reset/panic = 0**;
+  loopTask **stackFree=1548** (>0, ölçülmüş headroom). Gönderimi engelleyen aşama:
+  **GNSS_NO_FIX** (`samples=0/1 … last=no-fix`, `fix=no fixMode=-1`).
+- **Günlük okuma:** `LOG_DUMP` komutuna cihaz YANIT VERDİ (okuma yolu çalışıyor,
+  modem'e gitmiyor) ancak **`(empty)`** döndü ⇒ **kalıcı kayıt cihazda OKUNAMADI**.
+
+### CİHAZDA BULUNAN KUSUR (kök neden + düzeltme) — KAYNAKTA DÜZELTİLDİ
+- **Kök neden (framework kaynağıyla doğrulandı):** [`NvsEventStore::read()`](src/main.cpp:814)
+  değer uzunluğunu `Preferences::getBytesLength()` ile alıyordu; bu çağrı
+  `nvs_get_blob`'dur ([`Preferences.cpp`](C:/Users/Enis/.platformio/packages/framework-arduinoespressif32/libraries/Preferences/src/Preferences.cpp:496)
+  satır 501) ve bir **string** anahtarda `0` döner ⇒ **her göz EMPTY okundu** ve
+  `readAll()` boş liste verdi. Host testleri sahte `Store` kullandığı için bu
+  **cihaz-özel** tuzağı GÖREMEZ.
+- **Düzeltme:** okuma artık `getString()` uzunluğunu kullanır ([`src/main.cpp`](src/main.cpp:820)).
+- **Dürüstlük:** düzeltme **kaynakta + derlemede var**; söz konusu KUSURLU imaj
+  cihazda KALDI. Talimat gereği (**tek yükleme / yinelenen yükleme-izleme döngüsü
+  yok**) **ikinci yükleme YAPILMADI** ⇒ **kalıcılığın yeniden başlatmada cihazda
+  doğrulanması HENÜZ YAPILMADI.**
+- Not: gözlem başlarken cihazın açılış banner'ı (boot sayacı / "records carried")
+  pencere DIŞINDAYDI; bu pencere **önceki boot ile mevcut boot kayıtlarının
+  ayrımını** cihazda gösteremedi (cihazda ZATEN kayıt okunamadığı için).
+
+### AÇIK MADDELER
+- **Kalıcılık cihazda DOĞRULANDI** (bkz. "EK KONTROLLÜ YÜKLEME + KALICILIK
+  DOĞRULAMASI"): gerçek olay yazıldı → okundu → kontrollü yeniden başlatmadan sonra
+  önceki boot kaydı korundu (`getString` düzeltmesi cihazda teyit edildi).
+  Kalan belirsizlik: **birkaç saatten uzun** kesintide ring döner; kapsama TAHMİNİ
+  ölçülen yazım kadansından gelir, garanti değildir.
+- Pencerede **fix ELDE EDİLEMEDİ** (iç mekân) ⇒ kalite/kalite-geçişi, hareket/anchor,
+  kuyruk ve gönderim olayları cihazda ÜRETİLMEDİ; bunların sınıflandırması yalnız
+  **host testinde** doğrulandı.
+- Commit/push, sunucu değişikliği, sensör entegrasyonu, reset/clean/revert YAPILMADI.
+
+### BU OTURUMUN KISA YANITLARI
+- **Günlük neyi kaydediyor?** Boot/reset/firmware/politika; monotonik çalışma süresi
+  (± güvenilir UTC); GNSS no-fix ve kalite GOOD/FAIR/Rejected **geçişleri** (fix mode,
+  bildirilen uydu, HDOP/PDOP, red nedeni); hareket/anchor geçişleri; AT/GNSS/şebeke/
+  TLS/HTTP stage süreleri+sonuçları; kuyruk/sayaçlar; desync/kurtarma/storage.
+  **Koordinat/URL/IMEI/APN/sır YOK.**
+- **Cihazdan nasıl okunuyor?** USB konsolda (UART0) **`LOG_DUMP`** (tam ring) /
+  **`LOG_PREV`** (yalnız önceki oturum) — AT'ye AKTARILMAZ, silmesiz, döngü bitmeden.
+- **Bu pencerede gönderimi engelleyen aşama?** **GNSS_NO_FIX** (fix yok → kuyruk boş
+  → gönderim yok); reset/panic yok.
+- **Yalnız host testinde doğrulanan kalıcılık özellikleri?** Ring taşması, coalesce/
+  min-max, bozuk-son-kayıt toleransı, yazma-hatası sonrası sıra, okumanın silmemesi,
+  boot ayrımı, storage hatasının ölümcül olmaması — hepsi `test_eventlog` ile; **cihaz
+  üzerinde kalıcılık doğrulanmadı**.
+
 ## OTURUM (2026-10-15) — NMEA GSA/DOP parser, dilim durum satırı, anchor kapısı
 
 > Durum: KOD + TEST + DERLEME + KONTROLLÜ CİHAZ. Commit/push YOK. Gerçek

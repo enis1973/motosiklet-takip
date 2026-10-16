@@ -26,6 +26,7 @@
 #include "at_client.h"
 #include "at_stream.h"
 #include "isrg_root_x1_pem.h"
+#include "event_log.h"
 #include "net_recovery.h"
 #include "run_state.h"
 #include "track_policy.h"
@@ -1692,6 +1693,43 @@ static void test_movement_moving_mode_exits_after_two_calm() {
   TEST_ASSERT_EQUAL_DOUBLE(41.0 + 400.0 / 111320.0, st.anchorLat);
 }
 
+// REGRESSION: while MOVING mode is ACTIVE, a sample BEYOND the anchor radius can
+// never be "still at the anchor" -- the device has displaced further than the
+// radius. The old code fell through to STATIONARY-ANCHORED and reported the STALE
+// anchor (given a NEW timestamp), so the map coordinate froze although the device
+// had moved past the radius while movement was confirmed. The anchor must FOLLOW.
+static void test_movement_moving_beyond_radius_follows_not_stale_anchor() {
+  trackpolicy::MovementThresholds th;  // defaults: radius 35, moveMin 2, exit 1.5
+  trackpolicy::MovementState st;
+  (void)trackpolicy::evaluateMovement(mvFix(41.0, 29.0, true, 0.0, 1000u), th, st);
+  // Confirm MOVING with THREE consistent samples (10 km/h, 100 m steps).
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 100.0, true, 10.0, 1060u), th, st);
+  (void)trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 200.0, true, 10.0, 1120u), th, st);
+  const trackpolicy::MovementResult rc = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 300.0, true, 10.0, 1180u), th, st);
+  TEST_ASSERT_EQUAL_INT((int)trackpolicy::MovementDecision::MovingConfirmed,
+                        (int)rc.decision);
+  TEST_ASSERT_TRUE(st.moving);
+  const double anchorBeforeLat = st.anchorLat;
+
+  // A LONG-GAP sample 84 m BEYOND the last position: the AVERAGE derived speed is
+  // LOW (a slow displacement), so it is neither "fast" nor a calm EXIT -- but it is
+  // well beyond the 35 m radius, so the device is NOT at the old anchor.
+  const trackpolicy::MovementResult r = trackpolicy::evaluateMovement(
+      mvOffset(41.0, 29.0, 0.0, 384.0, true, 0.0, 1600u), th, st);
+  TEST_ASSERT_TRUE(st.moving);  // movement is still confirmed
+  // The CURRENT position must be reported and the anchor must FOLLOW the sample.
+  TEST_ASSERT_EQUAL_INT_MESSAGE((int)trackpolicy::MovementDecision::Moving,
+                                (int)r.decision,
+                                "a >radius step was reported as the stale anchor");
+  TEST_ASSERT_TRUE(r.reportFix);
+  TEST_ASSERT_FALSE(r.reportAnchor);
+  TEST_ASSERT_TRUE(st.anchorLat > anchorBeforeLat);  // the anchor advanced
+  TEST_ASSERT_EQUAL_DOUBLE(41.0 + 384.0 / 111320.0, st.anchorLat);
+}
+
 // ===========================================================================
 // Stationary filtering end-to-end (tracker): anchor + advancing timestamp
 // ===========================================================================
@@ -2561,6 +2599,238 @@ static void test_send_cadence_is_split_by_mode_and_drains_a_backlog() {
   addLoadCycleRules(s3, 0.0, 50.0, 25, 20.0, "+HTTPACTION: 0,200,42\r\nOK\r\n");
   (void)runStep(s3, cfg, st);
   TEST_ASSERT_EQUAL_UINT32(1u, st.lastEffectiveSendIntervalSec);
+}
+
+// ---------------------------------------------------------------------------
+// REGRESSION (MEASURED on the device): in the MOVING + BACKLOG case run()'s
+// "never spin" fallback used to substitute the FULL no-fix RETRY interval (30 s)
+// whenever BOTH the send gate and the sample timer were already satisfied -- which
+// is ROUTINE once a BACKLOG exists (the drain gate is 1 s) or when the HTTP takes
+// at least the gate. That silently throttled the achieved send cadence to ~30 s
+// PLUS one cycle: the device showed ~35.8 s between sends (30.0 s + ~5.8 s of GNSS
+// acquisition + HTTP), far from the 5 s MOVING route target. When work is ALREADY
+// due the wake computation must return PROMPTLY -- never the retry interval.
+static void test_moving_backlog_wake_is_not_throttled_to_the_retry_interval() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.cadence.sendIntervalSec = 60;
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.cadence.backlogSendIntervalSec = 1;
+  cfg.backlogSendThreshold = 2;
+  cfg.fixRetryIntervalMs = 30000;
+  cfg.maxSleepMs = 300000;  // the DEVICE value: the retry interval must survive
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.movement.moving = true;
+
+  // A BACKLOG is waiting -> the drain gate is 1 s. The send STARTED 4.7 s ago (a
+  // realistic HTTP duration) and the sample was taken 5.5 s ago (>= the 5 s target),
+  // so min(toSend,toSample)==0: AT LEAST ONE gate is ALREADY ready (here both are,
+  // but the rule is "at least one").
+  const uint32_t nowMs = 100000u;
+  st.hasSent = true;
+  st.lastSendMs = nowMs - 4700u;
+  st.hasSampled = true;
+  st.lastSampleMs = nowMs - 5500u;
+  trackpolicy::TrackPoint p;
+  p.lat = 41.0;
+  p.lon = 29.0;
+  p.epoch = kFixEpoch + 60u;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p));
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p));
+  TEST_ASSERT_TRUE(st.queue.count >= cfg.backlogSendThreshold);
+
+  const uint32_t w = tracker::nextWakeMs(cfg, st, nowMs);
+  // A gate is OPEN: the loop must return PROMPTLY, NOT sleep the 30 s retry.
+  TEST_ASSERT_TRUE_MESSAGE(
+      w < cfg.fixRetryIntervalMs,
+      "wake was throttled to the 30 s no-fix retry interval while work was due");
+  TEST_ASSERT_TRUE_MESSAGE(w <= 50u,
+                           "wake must be a SHORT breath when work is already due");
+
+  // Sanity: with NO backlog the MOVING gate (5 s) leaves a SMALL remainder after a
+  // 4.7 s HTTP (5 s - 4.7 s) -- never the 30 s retry. (This held before the fix too,
+  // because a nonzero remainder already bypassed the fallback.)
+  tracker::Status st2;
+  seedLoadStatus(st2);
+  st2.movement.moving = true;
+  st2.hasSent = true;
+  st2.lastSendMs = nowMs - 4700u;
+  st2.hasSampled = true;
+  st2.lastSampleMs = nowMs - 4700u;
+  const uint32_t w2 = tracker::nextWakeMs(cfg, st2, nowMs);
+  TEST_ASSERT_TRUE(w2 < cfg.fixRetryIntervalMs);
+  TEST_ASSERT_TRUE(w2 <= 1000u);
+}
+
+// The remaining GATE cases for nextWakeMs: a due SAMPLE (send not due), the PARK /
+// MOVING send gates never firing early, and an IDLE loop that must NOT spin at 1 ms.
+static void test_next_wake_gate_coverage() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.cadence.sendIntervalSec = 60;
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.cadence.backlogSendIntervalSec = 1;
+  cfg.backlogSendThreshold = 2;
+  cfg.fixRetryIntervalMs = 30000;
+  cfg.maxSleepMs = 300000;
+
+  // (2) SAMPLE due, SEND not due (MOVING 5 s, only 2 s since the send): the wake
+  //     comes from the SAMPLE side and is never the 30 s retry.
+  {
+    tracker::Status st;
+    seedLoadStatus(st);
+    st.movement.moving = true;
+    const uint32_t nowMs = 200000u;
+    st.hasSent = true;
+    st.lastSendMs = nowMs - 2000u;    // moving gate 5 s -> toSend = 3000
+    st.hasSampled = true;
+    st.lastSampleMs = nowMs - 6000u;  // sample target passed -> toSample = 0
+    const uint32_t w = tracker::nextWakeMs(cfg, st, nowMs);
+    TEST_ASSERT_TRUE(w <= 50u);  // the sample is due now
+    TEST_ASSERT_TRUE(w < cfg.fixRetryIntervalMs);
+  }
+
+  // (3) The PARK (60 s) and MOVING (5 s) gates never SEND early.
+  TEST_ASSERT_FALSE(trackpolicy::sendAllowed(30000u, 0u, true, 60u));  // park: 30 s < 60 s
+  TEST_ASSERT_FALSE(trackpolicy::sendAllowed(2000u, 0u, true, 5u));    // moving: 2 s < 5 s
+  TEST_ASSERT_TRUE(trackpolicy::sendAllowed(60000u, 0u, true, 60u));   // park: due
+  TEST_ASSERT_TRUE(trackpolicy::sendAllowed(5000u, 0u, true, 5u));     // moving: due
+
+  // (4) EMPTY queue, SEND not due, SAMPLE not yet due: the wake is the SAMPLE
+  //     remainder (> 50 ms), NOT a 1 ms empty spin.
+  {
+    tracker::Status st;
+    seedLoadStatus(st);
+    st.movement.moving = false;  // PARKED
+    const uint32_t nowMs = 300000u;
+    st.hasSent = true;
+    st.lastSendMs = nowMs - 10000u;   // park gate 60 s -> toSend = 50000
+    st.hasSampled = true;
+    st.lastSampleMs = nowMs - 1000u;  // parked sample 5 s -> toSample = 4000
+    TEST_ASSERT_EQUAL_UINT32(0u, st.queue.count);
+    const uint32_t w = tracker::nextWakeMs(cfg, st, nowMs);
+    TEST_ASSERT_TRUE_MESSAGE(w > 50u, "an idle loop must NOT spin at 1 ms");
+    TEST_ASSERT_EQUAL_UINT32(4000u, w);
+  }
+}
+
+// Recording wrapper: captures the EXACT sleeps run() itself asks for. The AtClient
+// keeps its own mockDelay, so this records ONLY run()'s loop wait -- never an
+// internal AT timeout.
+std::vector<uint32_t> g_runWaits;
+void recordRunWait(uint32_t ms) {
+  g_runWaits.push_back(ms);
+  g_now += ms;
+}
+
+// run() must actually USE nextWakeMs (the pure helper alone is not enough): draining
+// a BACKLOG must NOT park for the 30 s no-fix retry.
+static void test_run_uses_next_wake_and_never_parks_a_backlog() {
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 0;  // a desync stops run() immediately
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.cadence.movingSendIntervalSec = 5;
+  cfg.cadence.backlogSendIntervalSec = 1;
+  cfg.backlogSendThreshold = 2;
+  cfg.fixRetryIntervalMs = 30000;
+  cfg.maxSleepMs = 300000;
+  cfg.urcTimeoutMs = 6000;
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.handshakeOk = true;
+  st.netReady = true;
+  st.movement.moving = true;
+  st.hasSent = true;
+  st.lastSendMs = 0;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  for (int i = 0; i < 3; ++i) {  // a BACKLOG
+    trackpolicy::TrackPoint p;
+    p.lat = 41.0;
+    p.lon = 29.0;
+    p.epoch = kFixEpoch + 60u + static_cast<uint32_t>(i);
+    TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p));
+  }
+
+  ScriptedStream s;
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO", kCgnssQuality2024());
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  // A realistic 4.7 s answer, ONCE: the SECOND send has NO answer -> a desync stops
+  // run() with 0 recovery rounds.
+  s.addRule("AT+HTTPACTION", "OK\r\n", 4700, "+HTTPACTION: 0,200,42\r\nOK\r\n",
+            false, /*once=*/true);
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+
+  g_now = 0;
+  g_runWaits.clear();
+  AtClient client(s, mockNow, mockDelay, slowLinkLimits());
+  tracker::run(client, mockNow, recordRunWait, cfg, st);
+
+  TEST_ASSERT_TRUE(g_runWaits.size() > 0u);
+  TEST_ASSERT_TRUE(st.queueSent >= 1u);  // the backlog drained at least one record
+  for (size_t i = 0; i < g_runWaits.size(); ++i) {
+    TEST_ASSERT_TRUE_MESSAGE(
+        g_runWaits[i] != cfg.fixRetryIntervalMs,
+        "run() parked for the 30 s retry while a backlog was draining");
+  }
+}
+
+// The FIX must NOT weaken the GENUINE waits: a real NO-FIX attempt keeps its
+// documented retry interval (run() delays fixRetryIntervalMs). The no-fix answer
+// REPEATS, so run() would loop forever; the recorder THROWS as soon as the retry
+// interval is requested, which bounds the test.
+struct StopRunTest {};
+void recordRunWaitUntilRetry(uint32_t ms) {
+  g_runWaits.push_back(ms);
+  g_now += ms;
+  if (ms == 30000u) {
+    throw StopRunTest();
+  }
+}
+
+static void test_run_preserves_the_no_fix_retry_interval() {
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 0;
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  cfg.gnssMaxWaitMs = 20000;
+  cfg.gnssSliceMs = 20000;  // the ONE slice spends the whole attempt
+  cfg.fixRetryIntervalMs = 30000;
+  cfg.maxSleepMs = 300000;
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.handshakeOk = true;
+
+  ScriptedStream s;
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  s.addRule("AT+CGPSINFO", "+CGPSINFO: ,,,,,,,,\r\nOK\r\n");  // no fix, REPEATING
+  s.addRule("AT+CGNSSINFO", "+CGNSSINFO: \r\nOK\r\n");
+
+  g_now = 0;
+  g_runWaits.clear();
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  bool stoppedAsExpected = false;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilRetry, cfg, st);
+  } catch (const StopRunTest&) {
+    stoppedAsExpected = true;
+  }
+
+  TEST_ASSERT_TRUE_MESSAGE(stoppedAsExpected,
+                           "run() never asked for the no-fix retry interval");
+  TEST_ASSERT_EQUAL_UINT32(30000u, g_runWaits.back());
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
 }
 
 static void test_speed_is_never_taken_from_a_different_command() {
@@ -4373,6 +4643,402 @@ static void test_periodic_status_and_quality_counters() {
   TEST_ASSERT_EQUAL_UINT32(1u, countStageLines(g_stages, "periodic status"));
 }
 
+// ---------------------------------------------------------------------------
+// PERSISTENT EVENT LOG at the TRACKER level: the tracker's transitions are
+// classified into the right event KINDS (no-fix / quality rejection / HTTP
+// failure / desync / recovery). A small NVS stand-in backs the log.
+// ---------------------------------------------------------------------------
+namespace evstore {
+class MemStore : public eventlog::Store {
+ public:
+  explicit MemStore(uint16_t cap) : cap_(cap), slot_(cap), has_(cap, false) {}
+  uint16_t capacity() const override { return cap_; }
+  eventlog::ReadResult read(uint16_t s, std::string& out) override {
+    if (s >= cap_) {
+      return eventlog::ReadResult::Error;
+    }
+    if (!has_[s]) {
+      return eventlog::ReadResult::Empty;
+    }
+    out = slot_[s];
+    return eventlog::ReadResult::Ok;
+  }
+  bool write(uint16_t s, const std::string& d) override {
+    if (s >= cap_) {
+      return false;
+    }
+    slot_[s] = d;
+    has_[s] = true;
+    ++writes_;
+    return true;
+  }
+  uint32_t writes() const { return writes_; }
+
+ private:
+  uint16_t cap_;
+  std::vector<std::string> slot_;
+  std::vector<bool> has_;
+  uint32_t writes_ = 0;
+};
+}  // namespace evstore
+
+uint32_t g_evMs = 0;
+uint32_t evNowMs() {
+  g_evMs += 1000;
+  return g_evMs;
+}
+uint32_t evNowUs() {
+  static uint32_t u = 0;
+  u += 7;
+  return u;
+}
+size_t evCount(const std::vector<eventlog::RecordView>& r, eventlog::Kind k) {
+  size_t n = 0;
+  for (const auto& v : r) {
+    if (v.kind == k) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+static void test_event_log_classifies_tracker_transitions() {
+  evstore::MemStore store(eventlog::kCapacity);
+  eventlog::Log log;
+  g_evMs = 0;
+  log.begin(store, evNowMs, evNowUs, 1);
+
+  // (1) NO FIX -> a GnssNoFix event.
+  {
+    tracker::Config cfg = testCfg();
+    cfg.eventLog = &log;
+    tracker::Status st;
+    seedAnchor(st);
+    ScriptedStream s;
+    addNoFixRules(s);
+    const tracker::Step r = runStep(s, cfg, st);
+    TEST_ASSERT_EQUAL_INT((int)tracker::Step::FixUnavailable, (int)r);
+  }
+  log.flush();
+  {
+    std::vector<eventlog::RecordView> recs;
+    log.readAll(recs);
+    TEST_ASSERT_TRUE(evCount(recs, eventlog::Kind::GnssNoFix) >= 1u);
+  }
+
+  // (2) QUALITY REJECTION (HDOP=24 / PDOP=27) -> a Quality event.
+  {
+    tracker::Config cfg = testCfg();
+    cfg.eventLog = &log;
+    tracker::Status st;
+    seedAnchor(st);
+    ScriptedStream s;
+    s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+    s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+    s.addRule("AT+CGNSSINFO",
+              "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,"
+              "50.0,0.0,0.0,27.0,24.0,25.0\r\nOK\r\n");
+    s.addRule("ATE0", "OK\r\n");
+    s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+    (void)runStep(s, cfg, st);
+  }
+  log.flush();
+  {
+    std::vector<eventlog::RecordView> recs;
+    log.readAll(recs);
+    TEST_ASSERT_TRUE(evCount(recs, eventlog::Kind::Quality) >= 1u);
+  }
+
+  // (3) HTTP failure (500) -> a Send event carrying the status.
+  {
+    tracker::Config cfg = testCfg();
+    cfg.eventLog = &log;
+    // The startup web-root check is a SEPARATE HTTP transaction that would also
+    // consume the scripted 500; the point here is the INGEST result, so the root
+    // check is skipped (the send path does not require it).
+    cfg.rootCheckAtStartup = false;
+    tracker::Status st;
+    seedAnchor(st);
+    ScriptedStream s;
+    s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,500,0\r\nOK\r\n");
+    addSuccessRules(s);
+    (void)runStep(s, cfg, st);
+  }
+  log.flush();
+  {
+    std::vector<eventlog::RecordView> recs;
+    log.readAll(recs);
+    TEST_ASSERT_TRUE(evCount(recs, eventlog::Kind::Send) >= 1u);
+    bool found500 = false;
+    for (const auto& v : recs) {
+      if (v.kind == eventlog::Kind::Send &&
+          v.detail.find("http=500") != std::string::npos) {
+        found500 = true;
+      }
+    }
+    TEST_ASSERT_TRUE(found500);
+  }
+
+  // (4) HTTP 200 (ACCEPTED) -> a Send event carrying the status AND a Queue event
+  //     (the record was QUEUED and then popped on acceptance). This proves the
+  //     Queue/HTTP events are actually PRODUCED by the tracker.
+  {
+    tracker::Config cfg = testCfg();
+    cfg.eventLog = &log;
+    cfg.rootCheckAtStartup = false;  // the root check is a separate transaction
+    tracker::Status st;
+    seedAnchor(st);
+    ScriptedStream s;
+    s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,42\r\nOK\r\n");  // wins (first)
+    addSuccessRules(s);
+    (void)runStep(s, cfg, st);
+  }
+  log.flush();
+  {
+    std::vector<eventlog::RecordView> recs;
+    log.readAll(recs);
+    bool found200 = false;
+    for (const auto& v : recs) {
+      if (v.kind == eventlog::Kind::Send &&
+          v.detail.find("http=200") != std::string::npos) {
+        found200 = true;
+      }
+    }
+    TEST_ASSERT_TRUE(found200);
+    TEST_ASSERT_TRUE(evCount(recs, eventlog::Kind::Queue) >= 1u);
+  }
+}
+
+static void test_event_log_classifies_a_desync_and_recovery() {
+  evstore::MemStore store(eventlog::kCapacity);
+  eventlog::Log log;
+  g_evMs = 0;
+  log.begin(store, evNowMs, evNowUs, 1);
+
+  tracker::Config cfg = testCfg();
+  cfg.eventLog = &log;
+  cfg.desyncRecoveryRounds = 2;
+  cfg.desyncRecoveryBackoffMs = 100u;
+  tracker::Status st;
+  seedLoadStatus(st);
+
+  ScriptedStream s;  // nothing is answered: the channel never comes back
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  client.begin();
+  std::string resp;
+  (void)client.send("AT+CGPSINFO", resp, 50, 0);
+  TEST_ASSERT_TRUE(client.desynchronized());
+  g_now += 1000u;
+
+  tracker::run(client, mockNow, mockDelay, cfg, st);
+
+  log.flush();
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+  TEST_ASSERT_TRUE(evCount(recs, eventlog::Kind::Desync) >= 1u);
+  TEST_ASSERT_TRUE(evCount(recs, eventlog::Kind::Recovery) >= 1u);
+}
+
+// ===========================================================================
+// QUALITY-REJECTION DIAGNOSTICS end to end: parse -> tracker result -> PERSISTENT
+// record -> the SAME formatted line the device LOG_DUMP prints. Drives the REAL
+// tracker::step() (NOT a hand-fed log event) for HDOP reject, PDOP reject, 2D fix,
+// missing DOP and an unrecognised layout. It also asserts NO send is produced.
+// ===========================================================================
+static std::string runQualityScenario(const std::string& cgnssPayload,
+                                      tracker::Step* outStep,
+                                      unsigned* outQueued) {
+  evstore::MemStore store(eventlog::kCapacity);
+  eventlog::Log log;
+  g_evMs = 0;
+  log.begin(store, evNowMs, evNowUs, 1);
+  tracker::Config cfg = testCfg();
+  cfg.eventLog = &log;
+  cfg.rootCheckAtStartup = false;  // isolate the GNSS quality path
+  tracker::Status st;
+  seedAnchor(st);
+  ScriptedStream s;
+  s.addRule("AT+CGNSSPWR?", "+CGNSSPWR: 1\r\nOK\r\n");
+  s.addRule("AT+CGPSINFO", kCgpsFixed2024());
+  s.addRule("AT+CGNSSINFO", cgnssPayload);
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  const tracker::Step r = runStep(s, cfg, st);
+  if (outStep != nullptr) {
+    *outStep = r;
+  }
+  if (outQueued != nullptr) {
+    *outQueued = st.queue.count;
+  }
+  log.flush();
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+  for (const auto& rr : recs) {
+    if (rr.kind == eventlog::Kind::Quality) {
+      return eventlog::formatRecord(rr, 1);
+    }
+  }
+  return std::string();
+}
+
+static void test_quality_rejection_diagnostics_end_to_end() {
+  tracker::Step step = tracker::Step::NotDue;
+  unsigned queued = 99u;
+
+  // (1) HDOP reject: 3D, 26 sats, a PHYSICALLY CONSISTENT DOP pair with HDOP
+  // (3.1) above the fair bound (3.0) and PDOP (4.5) >= HDOP => HdopAbove (4).
+  {
+    const std::string ln = runQualityScenario(
+        "+CGNSSINFO: 3,12,12,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,"
+        "0.0,0.0,4.5,3.1,1.2\r\nOK\r\n",
+        &step, &queued);
+    TEST_ASSERT_TRUE(ln.find("Quality") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("fm=3") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("sats=unknown") == std::string::npos);  // sats VALID
+    TEST_ASSERT_TRUE(ln.find(" sats=") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("hdop=3.10") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("pdop=4.50") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("hdop[min/max]=3.10/3.10") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("parse=0") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("reason=4") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find(" hdop fm=") != std::string::npos);  // short token
+    // UTC concepts kept APART: event time UNKNOWN, measurement time carried.
+    TEST_ASSERT_TRUE(ln.find("t=unknown") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("mu=1704067200") != std::string::npos);
+    TEST_ASSERT_TRUE(step != tracker::Step::Sent);
+    TEST_ASSERT_EQUAL_UINT32(0u, queued);
+    std::printf("HDOP_REJ  :: %s\n", ln.c_str());
+  }
+
+  // (2) PDOP reject: 3D, 26 sats, HDOP ok (1.0) but PDOP 20.0 (> fair 6.0) => 5.
+  {
+    const std::string ln = runQualityScenario(
+        "+CGNSSINFO: 3,12,12,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,"
+        "0.0,0.0,20.0,1.0,1.2\r\nOK\r\n",
+        &step, &queued);
+    TEST_ASSERT_TRUE(ln.find("hdop=1.00") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("pdop=20.00") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("parse=0") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("reason=5") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find(" pdop fm=") != std::string::npos);
+    TEST_ASSERT_TRUE(step != tracker::Step::Sent);
+    TEST_ASSERT_EQUAL_UINT32(0u, queued);
+    std::printf("PDOP_REJ  :: %s\n", ln.c_str());
+  }
+
+  // (3) 2D fix: a MEASURED fixMode field = 2 (< 3) => Not3d (1).
+  {
+    const std::string ln = runQualityScenario(
+        "+CGNSSINFO: 2,12,12,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,"
+        "0.0,0.0,1.5,1.0,1.2\r\nOK\r\n",
+        &step, &queued);
+    TEST_ASSERT_TRUE(ln.find("fm=2") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("parse=0") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("reason=1") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find(" not3d fm=") != std::string::npos);
+    TEST_ASSERT_TRUE(step != tracker::Step::Sent);
+    std::printf("TWO_D_FIX :: %s\n", ln.c_str());
+  }
+
+  // (4) Missing DOP: the LAYOUT is RECOGNISED (mode + counts parse) but the DOP
+  // trio is empty => DopMissing (3), NOT a fabricated Not3d. The parsed mode and
+  // satellite total are PRESERVED; only hdop/pdop show "unknown".
+  {
+    const std::string ln = runQualityScenario(
+        "+CGNSSINFO: 3,12,12,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,"
+        "0.0,0.0,,,\r\nOK\r\n",
+        &step, &queued);
+    TEST_ASSERT_TRUE_MESSAGE(ln.find("fm=3") != std::string::npos, ln.c_str());
+    TEST_ASSERT_TRUE(ln.find("sats=unknown") == std::string::npos);  // sats VALID
+    TEST_ASSERT_TRUE(ln.find("hdop=unknown") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("pdop=unknown") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("parse=0") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("reason=3") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find(" dop-missing fm=") != std::string::npos);
+    TEST_ASSERT_TRUE(step != tracker::Step::Sent);
+    std::printf("NO_DOP    :: %s\n", ln.c_str());
+  }
+
+  // (5) Unrecognised layout: a line is present but the mode/quartet layout is
+  // NOT recognised => ParseFailed (7), never Not3d (the fix mode is UNKNOWN).
+  {
+    const std::string ln = runQualityScenario("+CGNSSINFO: 0,0\r\nOK\r\n", &step,
+                                              &queued);
+    TEST_ASSERT_TRUE_MESSAGE(ln.find("parse=2") != std::string::npos, ln.c_str());
+    TEST_ASSERT_TRUE(ln.find("fm=unknown") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("reason=7") != std::string::npos);
+    TEST_ASSERT_TRUE(ln.find("parse-failed fm=") != std::string::npos);
+    TEST_ASSERT_TRUE(step != tracker::Step::Sent);
+    std::printf("BAD_LAYOUT:: %s\n", ln.c_str());
+  }
+}
+
+// ===========================================================================
+// END-TO-END (tracker -> queue -> REAL HTTP request): while MOVING, an accepted
+// measurement BEYOND the radius that arrives after a LONG quality-REJECT gap must
+// be sent with its OWN coordinate and OWN time -- NEVER the old park anchor. The
+// sensitive GOOD park anchor and the MOVEMENT reference stay SEPARATE.
+// ===========================================================================
+static void test_moving_beyond_radius_after_reject_gap_sends_its_own_point() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 5000;
+  cfg.movingSampleIntervalMs = 5000;
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.handshakeOk = true;
+  st.netReady = true;
+
+  // The GOOD park anchor at the base point; a CONFIRMED-MOVING reference whose last
+  // position is 300 m NORTH of it (already beyond the 35 m radius).
+  st.anchor.hasAnchor = true;
+  st.anchor.anchorLat = kBaseLat;
+  st.anchor.anchorLon = kBaseLon;
+  st.movement.hasAnchor = true;
+  st.movement.moving = true;
+  st.movement.anchorLat = kBaseLat + 300.0 / 111320.0;
+  st.movement.anchorLon = kBaseLon;
+  st.movement.lastLat = kBaseLat + 300.0 / 111320.0;
+  st.movement.lastLon = kBaseLon;
+  st.movement.lastEpoch = kFixEpoch;
+
+  // The next ACCEPTED fix arrives AFTER a 400 s quality-reject gap (the epoch
+  // jump), 500 m north: a 200 m step, well beyond the radius, with a LOW average
+  // derived speed (200 m / 400 s = 1.8 km/h < the 2 km/h move threshold), so it is
+  // neither "fast" nor a calm exit.
+  const int secondOfDay = 400;  // epoch = kFixEpoch + 400
+  g_now = 400000u;
+
+  ScriptedStream s;
+  addLoadCycleRules(s, 0.0, 500.0, secondOfDay, 0.0,
+                    "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  const tracker::Step step = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT_MESSAGE((int)tracker::Step::Sent, (int)step,
+                                "the accepted beyond-radius fix was not sent");
+  TEST_ASSERT_TRUE(st.movement.moving);  // movement is still confirmed
+
+  // The request must carry the NEW measurement's OWN coordinate and OWN time.
+  char wantLat[40];
+  std::snprintf(wantLat, sizeof(wantLat), "lat=%.6f", kBaseLat + 500.0 / 111320.0);
+  char oldLat[40];
+  std::snprintf(oldLat, sizeof(oldLat), "lat=%.6f", kBaseLat + 300.0 / 111320.0);
+  TEST_ASSERT_TRUE_MESSAGE(
+      s.tx().find(wantLat) != std::string::npos,
+      (std::string("the NEW measurement coordinate was missing (") + wantLat +
+       ")")
+          .c_str());
+  TEST_ASSERT_TRUE_MESSAGE(
+      s.tx().find(oldLat) == std::string::npos,
+      "the OLD (stale) moving-anchor coordinate was sent instead");
+  TEST_ASSERT_TRUE(s.tx().find("timestamp=" + std::to_string(kFixEpoch + 400u)) !=
+                   std::string::npos);
+
+  // The MOVEMENT reference FOLLOWED the new sample; the GOOD PARK anchor did NOT.
+  TEST_ASSERT_EQUAL_DOUBLE(kBaseLat + 500.0 / 111320.0, st.movement.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(kBaseLat, st.anchor.anchorLat);
+  TEST_ASSERT_EQUAL_DOUBLE(kBaseLon, st.anchor.anchorLon);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -4417,6 +5083,8 @@ int main(int, char**) {
   RUN_TEST(test_anchor_estimator_caps_one_samples_weight);
   RUN_TEST(test_movement_three_clustered_low_speed_relocates);
   RUN_TEST(test_movement_moving_mode_exits_after_two_calm);
+  RUN_TEST(test_movement_moving_beyond_radius_follows_not_stale_anchor);
+  RUN_TEST(test_moving_beyond_radius_after_reject_gap_sends_its_own_point);
   RUN_TEST(test_movement_hardware_sequence_never_moves_anchor);
   RUN_TEST(test_movement_candidate_not_confirmed_by_a_single_high_speed);
   RUN_TEST(test_tracker_anchor_uses_the_matched_cgnss_position);
@@ -4450,6 +5118,10 @@ int main(int, char**) {
   RUN_TEST(test_load_15_min_moving_route_resolution_fast_http);
   RUN_TEST(test_load_multi_turn_route_preserves_turn_points);
   RUN_TEST(test_send_cadence_is_split_by_mode_and_drains_a_backlog);
+  RUN_TEST(test_moving_backlog_wake_is_not_throttled_to_the_retry_interval);
+  RUN_TEST(test_next_wake_gate_coverage);
+  RUN_TEST(test_run_uses_next_wake_and_never_parks_a_backlog);
+  RUN_TEST(test_run_preserves_the_no_fix_retry_interval);
   RUN_TEST(test_speed_is_never_taken_from_a_different_command);
   RUN_TEST(test_load_slow_http_reports_a_missed_route_target);
   RUN_TEST(test_late_http_answer_is_a_bounded_honest_stop);
@@ -4484,6 +5156,9 @@ int main(int, char**) {
   RUN_TEST(test_measurement_quality_reaches_the_http_request);
   RUN_TEST(test_state_object_sizes_and_queue_capacity_are_bounded);
   RUN_TEST(test_periodic_status_and_quality_counters);
+  RUN_TEST(test_event_log_classifies_tracker_transitions);
+  RUN_TEST(test_event_log_classifies_a_desync_and_recovery);
+  RUN_TEST(test_quality_rejection_diagnostics_end_to_end);
 
   return UNITY_END();
 }

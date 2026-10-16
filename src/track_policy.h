@@ -534,10 +534,52 @@ struct QualityThresholds {
   bool   allowFair = false;   // the STRICT policy is the DEFAULT
 };
 
+// FIXED, coordinate-free REJECTION-REASON code. These are STABLE on-flash values:
+// a reader must never re-derive them from free text. `None` also covers an
+// accepted (Good/Fair) or gate-disabled result.
+enum class QualityReason : uint8_t {
+  None = 0,        // accepted, or the gate was disabled
+  Not3d = 1,       // a VALID fixMode < minFixMode (e.g. a measured 2D fix)
+  FewSats = 2,     // reported satellites < minSats
+  DopMissing = 3,  // the layout WAS recognised but HDOP/PDOP were missing
+  HdopAbove = 4,   // HDOP above the accepted bounds (names WHICH bound failed)
+  PdopAbove = 5,   // PDOP above the accepted bounds (HDOP within its bounds)
+  NoLine = 6,      // the answer held no quality line at all
+  ParseFailed = 7, // the quality layout could not be recognised
+};
+
 // Classify a VALIDATED measurement. A non-positive/non-finite DOP, a non-3D mode
 // or too few satellites can NEVER be Good or Fair.
 QualityClass classifyQuality(int fixMode, int sats, double hdop, double pdop,
                              const QualityThresholds& th);
+
+// The SAME decision, but it ALSO reports the FIXED reason code for a rejection.
+// This is the single source of truth: classifyQuality() delegates here so the
+// label and the code can never disagree.
+QualityClass classifyQualityWithReason(int fixMode, int sats, double hdop,
+                                       double pdop, const QualityThresholds& th,
+                                       QualityReason& reason);
+
+// The SAME decision, from a measurement described by its PARSE VALIDITY as well
+// as its fields, applying the requested PRIORITY: parse/field VALIDITY is
+// evaluated BEFORE the thresholds. An UNKNOWN field is NEVER treated as a
+// measured value, so an unrecognised fix mode is NEVER reported as a measured 2D
+// fix:
+//   * no quality line at all                        -> NoLine;
+//   * a line whose layout is not recognised         -> ParseFailed;
+//   * a RECOGNISED layout with a missing DOP trio   -> DopMissing;
+//   * then, and ONLY then, the thresholds: a VALID fixMode < minFixMode -> Not3d,
+//     too few satellites -> FewSats, HDOP/PDOP above the bounds ->
+//     HdopAbove/PdopAbove.
+// `countsParsed` is true when the mode + satellite counts were recognised (the
+// layout was recognised); `dopParsed` is true when the DOP trio was too. The
+// label/decision is IDENTICAL to classifyQualityWithReason for every case: all
+// the parse-failure cases are Rejected, exactly as before.
+QualityClass classifyMeasurementWithReason(bool present, bool countsParsed,
+                                           bool dopParsed, int fixMode, int sats,
+                                           double hdop, double pdop,
+                                           const QualityThresholds& th,
+                                           QualityReason& reason);
 
 // The ACCEPT decision: strict accepts ONLY Good; the experimental policy may also
 // accept Fair. Rejected is NEVER accepted.

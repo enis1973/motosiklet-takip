@@ -636,13 +636,50 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
           qth.fairMaxHdop = plan.qualityFairMaxHdop;
           qth.fairMaxPdop = plan.qualityFairMaxPdop;
           qth.allowFair = plan.qualityAllowFair;
+          // PARSE / FIELD VALIDITY is evaluated BEFORE the thresholds (see
+          // track_policy.h): an UNKNOWN field is never a measured value, so an
+          // unrecognised layout, a missing DOP trio and a MEASURED 2D fix are three
+          // DIFFERENT outcomes -- an unknown fix mode is NEVER reported as a
+          // measured 2D fix. `countsParsed` (mode + satellites) is kept APART from
+          // `qualityParsed` (which also needs the DOP trio). The DECISION is
+          // unchanged: every parse-failure case is still Rejected.
+          const double mHdop = qi.dopParsed ? qi.hdop : -1.0;
+          const double mPdop = qi.dopParsed ? qi.pdop : -1.0;
+          trackpolicy::QualityReason qr = trackpolicy::QualityReason::None;
           const trackpolicy::QualityClass qcls =
               plan.qualityGateEnabled
-                  ? trackpolicy::classifyQuality(
-                        qi.fixMode, qi.satsUsed,
-                        qi.dopParsed ? qi.hdop : -1.0,
-                        qi.dopParsed ? qi.pdop : -1.0, qth)
+                  ? trackpolicy::classifyMeasurementWithReason(
+                        qi.present, qi.countsParsed, qi.dopParsed, qi.fixMode,
+                        qi.satsUsed, mHdop, mPdop, qth, qr)
                   : trackpolicy::QualityClass::Good;
+          // Carry the LAST parsed measurement's diagnostics to the caller so a
+          // rejection can be explained later WITHOUT any coordinate, raw answer or
+          // secret. Each field keeps its OWN validity: the mode and the satellite
+          // total SURVIVE even when only the DOP trio was missing.
+          out.lastMeas.attempted = true;
+          out.lastMeas.parseStatus =
+              !qi.present ? 1u : (qi.countsParsed ? 0u : 2u);
+          out.lastMeas.fixModeValid = qi.countsParsed;
+          out.lastMeas.fixMode = qi.countsParsed ? qi.fixMode : -1;
+          out.lastMeas.satsValid = qi.countsParsed;
+          out.lastMeas.sats = qi.countsParsed ? qi.satsUsed : -1;
+          out.lastMeas.hdopValid = qi.dopParsed;
+          out.lastMeas.hdop = mHdop;
+          out.lastMeas.pdopValid = qi.dopParsed;
+          out.lastMeas.pdop = mPdop;
+          out.lastMeas.reason = static_cast<uint8_t>(qr);
+          // The MEASUREMENT time of THIS answer is SEPARATE from the accepted-fix
+          // time and the event time: kept ONLY when THIS answer validated its own
+          // UTC -- never inferred from another result.
+          out.lastMeas.measTimeValid = false;
+          out.lastMeas.measEpoch = 0;
+          if (qi.timePresent) {
+            uint32_t me = 0;
+            if (gnssUtcToEpoch(qi.utcDate, qi.utcTime, me)) {
+              out.lastMeas.measTimeValid = true;
+              out.lastMeas.measEpoch = me;
+            }
+          }
           const bool qualityOk = !plan.qualityGateEnabled ||
                                  trackpolicy::qualityAccept(qcls, qth);
           std::string qreason;

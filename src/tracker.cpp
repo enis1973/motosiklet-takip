@@ -63,6 +63,80 @@ void reportStage(StageFn fn, void* ctx, const char* name) {
   }
 }
 
+// A SHORT, fixed token for a quality-REJECTION reason code (the numeric code
+// carried on flash is authoritative; this is only for the human dump).
+const char* qualityReasonToken(uint8_t code) {
+  switch (code) {
+    case 1: return "not3d";
+    case 2: return "fewsats";
+    case 3: return "dop-missing";
+    case 4: return "hdop";
+    case 5: return "pdop";
+    case 6: return "no-line";
+    case 7: return "parse-failed";
+    default: return "rejected";
+  }
+}
+
+// PERSISTENT EVENT LOG helper (see event_log.h). A no-op when no log is attached,
+// so behaviour is unchanged for every host test that does not wire one in. The
+// detail is coordinate-free; it is truncated to kMaxDetail by the log itself too.
+//
+// UTC SEMANTICS (see event_log.h): the EVENT utc is the time the event is
+// attributed to. It is NEVER a bare "sticky" value -- a last-known UTC must set
+// eventlog::kUtcLastKnown and carry its age, and a value DERIVED from the
+// monotonic clock through a trusted anchor must set eventlog::kUtcProjected. The
+// MEASUREMENT utc (the fix's OWN time) travels in a SEPARATE field.
+void emitEvent(const Config& cfg, eventlog::Kind kind, uint32_t uptimeMs,
+               uint32_t utcEpoch, bool coalescable, double metric,
+               const std::string& detail, uint32_t measUtcEpoch = 0,
+               uint8_t utcFlags = 0, uint32_t utcAgeMs = 0,
+               uint8_t stateKey = 0,
+               const gnsstime::MeasDiag* diag = nullptr) {
+  if (cfg.eventLog == nullptr) {
+    return;
+  }
+  eventlog::Event e;
+  e.kind = kind;
+  e.uptimeMs = uptimeMs;
+  e.utcEpoch = utcEpoch;
+  e.coalescable = coalescable;
+  e.metric = metric;
+  e.measUtcEpoch = measUtcEpoch;
+  e.utcFlags = utcFlags;
+  e.utcAgeMs = utcAgeMs;
+  // A REPETITIVE state id: no-fix/acquiring share key 1 (they alternate every
+  // cycle but are ONE state), a rejection is key 2. 0 = not a repetitive state.
+  e.stateKey = stateKey;
+  // Carry the LAST parsed measurement's diagnostics (each with its OWN validity).
+  if (diag != nullptr) {
+    e.diagParseStatus = diag->parseStatus;
+    e.diagReason = diag->reason;
+    if (diag->fixModeValid) {
+      e.diagFlags |= eventlog::kDiagFixMode;
+      e.diagFixMode = diag->fixMode;
+    }
+    if (diag->satsValid) {
+      e.diagFlags |= eventlog::kDiagSats;
+      e.diagSats = diag->sats;
+    }
+    if (diag->hdopValid) {
+      e.diagFlags |= eventlog::kDiagHdop;
+      e.diagHdop = diag->hdop;
+    }
+    if (diag->pdopValid) {
+      e.diagFlags |= eventlog::kDiagPdop;
+      e.diagPdop = diag->pdop;
+    }
+    if (diag->measTimeValid) {
+      e.diagFlags |= eventlog::kDiagMeasTime;
+      e.measUtcEpoch = diag->measEpoch;
+    }
+  }
+  std::snprintf(e.detail, sizeof(e.detail), "%s", detail.c_str());
+  cfg.eventLog->append(e);
+}
+
 // Bounded AT handshake (fixed commands only). On success ATE0 is sent. A timeout
 // latches the AtClient desync state; rather than stop on a single timed-out "AT"
 // (a transient condition), ONE bounded, safe resync is attempted and the fixed
@@ -125,12 +199,19 @@ const char* stepText(Step s) {
 Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
           Status& st, StageFn onStage, void* ctx) {
   (void)delay;
+  // OPTIONAL non-blocking tick (console log-read). It runs BEFORE any AT traffic
+  // and must never block on the modem. No-op when not wired.
+  if (cfg.onTick != nullptr) {
+    cfg.onTick(cfg.onTickCtx);
+  }
   st.active = true;
 
   // --- 0) Desync guard: nothing may be sent on a lost channel --------------
   if (at.desynchronized()) {
     st.desynced = true;
     st.lastReason = "AT channel desynchronised; no further commands are sent";
+    emitEvent(cfg, eventlog::Kind::Desync, now(), 0, /*coalescable=*/true, -1.0,
+              "AT channel desynchronised");
     return Step::Desynced;
   }
 
@@ -280,8 +361,11 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     // this flag again (see the Result::readinessInvalid handling below).
     gp.readinessVerified = st.gnssReadyCached;
 
+    const uint32_t gnssAcquireStartMs = now();
     gnsstime::Result gr;
     gnsstime::run(at, now, delay, gp, gr, onStage, ctx);
+    const uint32_t gnssAcquireMs =
+        trackpolicy::elapsedMs(now(), gnssAcquireStartMs);
 
     // Surface the (coordinate-free) acquisition diagnostics on every cycle.
     st.gnssPolls = gr.polls;
@@ -335,6 +419,70 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.fairSamples += gr.fairAcceptedCount;
     st.rejectedSamples += gr.qualityRejected;
 
+    // --- PERSISTENT EVENT LOG: GNSS / QUALITY state --------------------------
+    // A NO-FIX or a REJECTED state is re-emitted EVERY cycle so the log COALESCES
+    // the repeats into ONE summary (first/last time, repeat count, min/max HDOP);
+    // an ACCEPTED (GOOD/FAIR) measurement is emitted ONLY on a class TRANSITION.
+    // Nothing here is a position: fix mode, the satellite COUNT and DOP values
+    // only -- and the satellite count is the REPORTED count, never "used" as an
+    // accuracy claim.
+    {
+      const bool haveFix = (gr.lastFixMode >= 2);
+      int state = -2;  // -2 none, -1 no-fix, 0 Good, 1 Fair, 2 Rejected
+      std::string detail;
+      double metric = -1.0;
+      if (gr.qualityAcceptedCount > 0) {
+        state = (gr.goodAcceptedCount > 0) ? 0 : 1;
+        detail = (state == 0) ? "GOOD" : "FAIR";
+        char b[48];
+        std::snprintf(b, sizeof(b), " fix=%d sats=%d hdop=%.1f pdop=%.1f",
+                      gr.lastFixMode, gr.lastSats, gr.lastHdop, gr.lastPdop);
+        detail += b;
+      } else if (gr.qualityRejected > 0) {
+        state = 2;
+        detail = "REJECTED";
+        metric = gr.lastHdop;  // the gate's HDOP, for the summary min/max
+      } else if (!haveFix) {
+        state = -1;
+        detail = "no-fix";
+      }
+      if (state == -1 || state == 2) {
+        const bool rejected = (state == 2);
+        // THREE SEPARATE time concepts:
+        //   * accepted-fix time  = gr.epochUtc (only when a fix was ACCEPTED);
+        //   * rejected-answer measurement time = gr.lastMeas (kept ONLY when THAT
+        //     answer validated its own UTC -- NEVER inferred from gr.epochUtc);
+        //   * event time         = the time this entry is attributed to.
+        // A rejection does NOT fabricate an event time (stays UNKNOWN, 0); the
+        // measurement time travels SEPARATELY as `mu`. "gr.epochUtc == 0" is NEVER
+        // read as "the module answer had no UTC".
+        uint32_t meas = 0u;
+        uint8_t flags = 0u;
+        uint32_t age = 0u;
+        if (rejected) {
+          detail = qualityReasonToken(gr.lastMeas.reason);
+        } else if (gr.epochUtc != 0u) {
+          // no-fix: the event UTC is a LAST-KNOWN value; its age is recorded.
+          flags |= eventlog::kUtcLastKnown;
+          age = st.haveReference ? trackpolicy::elapsedMs(now(), st.refMs) : 0u;
+        }
+        emitEvent(cfg, rejected ? eventlog::Kind::Quality
+                                : eventlog::Kind::GnssNoFix,
+                  now(), rejected ? 0u : gr.epochUtc, /*coalescable=*/true, metric,
+                  detail, meas, flags, age, rejected ? uint8_t{2} : uint8_t{1},
+                  rejected ? &gr.lastMeas : nullptr);
+        st.lastEventFixState = state;
+      } else if (state >= 0 && state != st.lastEventFixState) {
+        st.lastEventFixState = state;
+        emitEvent(cfg, eventlog::Kind::GnssFix, now(), gr.epochUtc, false, -1.0,
+                  detail, gr.epochUtc);
+      }
+      // The bounded acquisition itself is a STAGE: its MEASURED duration is kept
+      // as a coalesced summary (min/max ms), so a long wait is explainable later.
+      emitEvent(cfg, eventlog::Kind::Stage, now(), 0, /*coalescable=*/true,
+                static_cast<double>(gnssAcquireMs), "gnss_acquire", 0, 0, 0, 1);
+    }
+
     // MEASURED sampling cadence (coordinate-free): the real gap between samples.
     if (st.hasSampled) {
       const uint32_t gap = trackpolicy::elapsedMs(now(), st.lastSampleMs);
@@ -355,6 +503,36 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
           trackpolicy::elapsedMs(sn, st.lastStatusMs) >= cfg.statusIntervalMs) {
         st.lastStatusMs = sn;
         reportStage(onStage, ctx, "periodic status");
+      }
+      // SPARSE PERSISTENT SUMMARY (coordinate-free): MUCH rarer than the console
+      // status line, so the fixed 40-record ring covers HOURS at the current
+      // event frequency instead of minutes. Counters only, never a position.
+      if (st.lastLogSummaryMs == 0 ||
+          trackpolicy::elapsedMs(sn, st.lastLogSummaryMs) >=
+              cfg.eventLogSummaryIntervalMs) {
+        st.lastLogSummaryMs = sn;
+        // The sparse summary ALSO carries the LOG's OWN health, so a later reader can
+        // tell a quiet session from one whose records were DROPPED (ring full) or
+        // whose writes FAILED -- WITHOUT a new record type and WITHOUT an extra
+        // write: these fields ride on the EXISTING sparse cadence.
+        const uint32_t ldr =
+            (cfg.eventLog != nullptr) ? cfg.eventLog->stats().dropped : 0u;
+        const uint32_t lwe =
+            (cfg.eventLog != nullptr) ? cfg.eventLog->stats().writeErrors : 0u;
+        const uint32_t lpa =
+            (cfg.eventLog != nullptr) ? cfg.eventLog->oldestPendingAgeMs() : 0u;
+        char sum[112];
+        std::snprintf(sum, sizeof(sum),
+                      "good=%lu fair=%lu rej=%lu q=%u sent=%lu dr=%lu we=%lu pa=%lu",
+                      static_cast<unsigned long>(st.goodSamples),
+                      static_cast<unsigned long>(st.fairSamples),
+                      static_cast<unsigned long>(st.rejectedSamples),
+                      static_cast<unsigned>(st.queue.count),
+                      static_cast<unsigned long>(st.successCount),
+                      static_cast<unsigned long>(ldr),
+                      static_cast<unsigned long>(lwe),
+                      static_cast<unsigned long>(lpa));
+        emitEvent(cfg, eventlog::Kind::Summary, sn, 0, false, -1.0, sum);
       }
     }
 
@@ -452,10 +630,24 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       }
     }
 
+    // ANCHOR outcome TRANSITION (coordinate-free: kept/outliers/spread only).
+    if (st.lastAnchorOutcome != st.lastEventAnchor) {
+      st.lastEventAnchor = st.lastAnchorOutcome;
+      char ab[48];
+      std::snprintf(ab, sizeof(ab), "%s kept=%u spread=%.1f",
+                    st.lastAnchorOutcome.empty() ? "?"
+                                                 : st.lastAnchorOutcome.c_str(),
+                    static_cast<unsigned>(st.lastAnchorKept),
+                    st.lastAnchorSpreadM);
+      emitEvent(cfg, eventlog::Kind::Anchor, now(), 0, false, -1.0, ab);
+    }
+
     if (at.desynchronized() || gr.desynced) {
       st.desynced = true;
       st.lastReason = "AT channel desynchronised during GNSS acquisition";
       noteHealth("AT_DESYNC", st.lastReason);
+      emitEvent(cfg, eventlog::Kind::Desync, now(), 0, /*coalescable=*/true, -1.0,
+                "AT channel desynchronised during GNSS acquisition");
       return Step::Desynced;
     }
     if (!gr.timeFound || !gr.fix.valid) {
@@ -583,6 +775,18 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.lastMovementStepM = mr.stepDistanceM;
     st.lastMovementGnssKmh = mr.gnssSpeedKmh;
     st.lastMovementComputedKmh = mr.computedSpeedKmh;
+
+    // MOVEMENT decision TRANSITION (coordinate-free: distances in m, speeds in
+    // km/h only). Emitted once per DECISION change, never per sample.
+    if (st.lastMovementDecision != st.lastEventMovement) {
+      st.lastEventMovement = st.lastMovementDecision;
+      char md[48];
+      std::snprintf(md, sizeof(md), "%s d=%.1f step=%.1f",
+                    st.lastMovementDecision.c_str(), st.lastMovementDistanceM,
+                    st.lastMovementStepM);
+      emitEvent(cfg, eventlog::Kind::Movement, now(), gr.epochUtc, false, -1.0,
+                md, gr.epochUtc);
+    }
     st.movementPending =
         (mr.decision == trackpolicy::MovementDecision::MoveCandidate ||
          mr.decision == trackpolicy::MovementDecision::Moving);
@@ -833,6 +1037,11 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       } else {
         (void)trackpolicy::queuePush(st.queue, rp);
         ++st.routeRecords;
+        // QUEUE event: prove a record was actually queued and expose the depth as
+        // a coalesced min/max summary (bounded writes). Constant detail so the
+        // repeats merge into ONE record.
+        emitEvent(cfg, eventlog::Kind::Queue, now(), 0, /*coalescable=*/true,
+                  static_cast<double>(st.queue.count), "queue");
         if (rp.filteredAnchor) {
           ++st.anchorFilteredRecords;
         } else {
@@ -949,6 +1158,8 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                       static_cast<unsigned>(nr.apnWrites),
                       static_cast<unsigned long>(nr.elapsedMs));
         reportStage(onStage, ctx, nl);
+        emitEvent(cfg, eventlog::Kind::Net, now(), 0, false, -1.0,
+                  "data-link ready");
       } else {
         st.lastErrorClass = "NETWORK";
         st.lastReason =
@@ -959,6 +1170,13 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
         // The blocker is stated on the log as well: a silent retry would hide
         // WHICH layer (SIM / registration / attach / PDP) is missing.
         reportStage(onStage, ctx, st.lastReason.c_str());
+        {
+          char nrb[48];
+          std::snprintf(nrb, sizeof(nrb), "not-ready %s",
+                        netrecovery::outcomeText(nr.outcome));
+          emitEvent(cfg, eventlog::Kind::Net, now(), 0, /*coalescable=*/true,
+                    -1.0, nrb);
+        }
         ++st.readyFailures;
         return Step::NotReady;  // bounded backoff; NO modem reset
       }
@@ -998,10 +1216,14 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                             : tr.reason;
         ++st.readyFailures;
         noteHealth("TLS", st.lastReason);
+        emitEvent(cfg, eventlog::Kind::Tls, now(), 0, /*coalescable=*/true, -1.0,
+                  "not_verified");
         return Step::NotReady;
       }
       st.contextVerified = true;
       st.clockReady = true;
+      emitEvent(cfg, eventlog::Kind::Tls, now(), 0, false, -1.0,
+                "context_verified");
     }
 
     // ONE startup web-root check (never repeated per send).
@@ -1120,6 +1342,9 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       // and is never claimed here.
       (void)trackpolicy::queuePop(st.queue, tp);
       st.queueDepth = st.queue.count;
+      // QUEUE event after an ACCEPTED send (the record left the queue).
+      emitEvent(cfg, eventlog::Kind::Queue, now(), 0, /*coalescable=*/true,
+                static_cast<double>(st.queue.count), "queue");
       // MEASURED send cadence + the ROUTE TARGET verdict (while MOVING). A gap
       // longer than the target plus the slack is counted as a MISS: the route
       // target is reported as met / not met, never silently assumed.
@@ -1153,6 +1378,18 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                     static_cast<unsigned long>(st.successCount),
                     static_cast<unsigned>(st.queue.count));
       reportStage(onStage, ctx, sr);
+      {
+        char sev[48];
+        std::snprintf(sev, sizeof(sev), "http=%d ms=%lu accepted",
+                      st.lastHttpStatus,
+                      static_cast<unsigned long>(
+                          trackpolicy::elapsedMs(now(), sendStartMs)));
+        // The send's own event utc is PROJECTED from the trusted reference (it is
+        // not a measured fix time); the MEASUREMENT utc is the queued record's own
+        // time. Both are carried SEPARATELY.
+        emitEvent(cfg, eventlog::Kind::Send, now(), st.lastHttpEpoch, false, -1.0,
+                  sev, tp.epoch, eventlog::kUtcProjected);
+      }
       return Step::Sent;
     }
 
@@ -1186,6 +1423,14 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                   static_cast<unsigned>(st.consecutiveFailures),
                   static_cast<unsigned>(st.queue.count));
     reportStage(onStage, ctx, sr);
+    {
+      char sev[48];
+      std::snprintf(sev, sizeof(sev), "http=%d ms=%lu kept", st.lastHttpStatus,
+                    static_cast<unsigned long>(
+                        trackpolicy::elapsedMs(now(), sendStartMs)));
+      emitEvent(cfg, eventlog::Kind::Send, now(), 0, /*coalescable=*/true, -1.0,
+                sev, tp.epoch);
+    }
     return Step::BackoffWait;
   }
 
@@ -1199,6 +1444,45 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   return Step::NotDue;
 }
 
+uint32_t nextWakeMs(const Config& cfg, const Status& st, uint32_t nowMs) {
+  // The wait uses the SAME effective interval the gate used, so a backlog is
+  // drained promptly instead of being parked for the full park interval.
+  const bool backlogWaiting = st.queue.count >= cfg.backlogSendThreshold;
+  const bool movingNow = st.movement.moving || st.movementPending;
+  const uint32_t gateSec =
+      backlogWaiting ? cfg.cadence.backlogSendIntervalSec
+                     : (movingNow ? cfg.cadence.movingSendIntervalSec
+                                  : cfg.cadence.sendIntervalSec);
+  const uint32_t toSend = trackpolicy::timeUntilNextSendMs(
+      nowMs, st.lastSendMs, st.hasSent, gateSec, cfg.maxSleepMs);
+  const uint32_t si =
+      st.movement.moving ? cfg.movingSampleIntervalMs : cfg.sampleIntervalMs;
+  uint32_t toSample = 0;
+  if (!st.hasSampled || si == 0) {
+    toSample = 0;
+  } else {
+    const uint32_t el = trackpolicy::elapsedMs(nowMs, st.lastSampleMs);
+    toSample = el >= si ? 0u : (si - el);
+  }
+  toSample = trackpolicy::clipWait(toSample, cfg.maxSleepMs);
+  uint32_t waitMs = toSend < toSample ? toSend : toSample;
+  if (waitMs == 0) {
+    // min(toSend, toSample) == 0 means AT LEAST ONE of the two gates is ALREADY
+    // satisfied (send allowed AND/OR sample due) -- NOT that both are. In that case
+    // the NEXT step() has real work (a due send and/or a due sample; a due send with
+    // an EMPTY queue also FORCES a sampling cycle), so the loop must return
+    // PROMPTLY. Do NOT substitute the full no-fix RETRY interval here: that
+    // silently throttled the MOVING/BACKLOG cadence to EXACTLY 30 s PER CYCLE
+    // (MEASURED on the device: ~35.8 s between sends = 30.0 s + ~5.8 s of GNSS
+    // acquisition + HTTP), far from the 5 s route target. A SHORT breath lets the
+    // scheduler/console run without spinning while the next step() does the work.
+    // (See test_next_wake_respects_the_gates_and_never_stalls and
+    // test_run_uses_next_wake_and_never_parks_a_backlog.)
+    waitMs = 1;
+  }
+  return trackpolicy::clipWait(waitMs, cfg.maxSleepMs);
+}
+
 void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
          Status& st, StageFn onStage, void* ctx) {
   for (;;) {
@@ -1210,31 +1494,7 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       case Step::NotDue: {
         // Sleep until EITHER the next sample OR the next send is due (whichever
         // comes first), so sampling is never held back by the send interval.
-        const uint32_t nowMs = now();
-        // The wait uses the SAME effective interval the gate used, so a backlog is
-        // drained promptly instead of being parked for the full park interval.
-        const bool backlogWaiting2 = st.queue.count >= cfg.backlogSendThreshold;
-        const bool movingNow2 = st.movement.moving || st.movementPending;
-        const uint32_t gateSec =
-            backlogWaiting2 ? cfg.cadence.backlogSendIntervalSec
-                            : (movingNow2 ? cfg.cadence.movingSendIntervalSec
-                                          : cfg.cadence.sendIntervalSec);
-        const uint32_t toSend = trackpolicy::timeUntilNextSendMs(
-            nowMs, st.lastSendMs, st.hasSent, gateSec, cfg.maxSleepMs);
-        const uint32_t si =
-            st.movement.moving ? cfg.movingSampleIntervalMs : cfg.sampleIntervalMs;
-        uint32_t toSample = 0;
-        if (!st.hasSampled || si == 0) {
-          toSample = 0;
-        } else {
-          const uint32_t el = trackpolicy::elapsedMs(nowMs, st.lastSampleMs);
-          toSample = el >= si ? 0u : (si - el);
-        }
-        toSample = trackpolicy::clipWait(toSample, cfg.maxSleepMs);
-        waitMs = toSend < toSample ? toSend : toSample;
-        if (waitMs == 0) {
-          waitMs = cfg.fixRetryIntervalMs;  // never spin
-        }
+        waitMs = nextWakeMs(cfg, st, now());
         break;
       }
       case Step::FixUnavailable:
@@ -1273,6 +1533,8 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
               "(drain + verified handshake); tracking STOPPED -- this is an "
               "explicit blocker, not a silent stop";
           reportStage(onStage, ctx, st.lastReason.c_str());
+          emitEvent(cfg, eventlog::Kind::Recovery, now(), 0,
+                    /*coalescable=*/true, -1.0, "desync_recovery_exhausted");
           return;  // no reboot loop, no blind retries
         }
         ++st.desyncRecoveries;
@@ -1292,11 +1554,15 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
               "AT channel re-verified after a desync; the readiness/TLS/data-link "
               "caches are invalidated and will be re-checked";
           reportStage(onStage, ctx, st.lastReason.c_str());
+          emitEvent(cfg, eventlog::Kind::Recovery, now(), 0, false, -1.0,
+                    "desync_reverified");
         } else {
           st.lastReason =
               "desync: the bounded drain/handshake could not re-verify the AT "
               "channel";
           reportStage(onStage, ctx, st.lastReason.c_str());
+          emitEvent(cfg, eventlog::Kind::Recovery, now(), 0,
+                    /*coalescable=*/true, -1.0, "desync_recovery_failed");
         }
         waitMs = trackpolicy::backoffMs(cfg.desyncRecoveryBackoffMs,
                                         cfg.backoffCapMs,

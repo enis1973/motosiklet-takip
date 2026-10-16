@@ -320,6 +320,11 @@ constexpr uint32_t TRACK_LOOP_MOVING_SEND_INTERVAL_SEC = 5;
 // often. Without it the full status block prints ONLY when the loop stops, so a
 // running device's policy/counters are invisible in the serial log.
 constexpr uint32_t TRACK_LOOP_STATUS_INTERVAL_MS = 60000;  // <= 1 line / minute
+// EVENT-LOG SPARSE SUMMARY: the PERSISTENT event log writes a coordinate-free
+// summary only this often (NOT every status line). At the current event
+// frequency this keeps the fixed 40-record ring covering HOURS, so an outage
+// that happened hours ago can still be attributed after the fact.
+constexpr uint32_t TRACK_LOOP_EVENTLOG_SUMMARY_INTERVAL_MS = 900000;  // 15 min
 // A BACKLOG (more than TRACK_LOOP_BACKLOG_SEND_THRESHOLD records waiting) is
 // drained with this SHORT interval instead of the park cadence, so a fast or
 // recovered link is never throttled after an outage. The UART still carries ONE

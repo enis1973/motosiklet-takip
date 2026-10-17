@@ -54,6 +54,7 @@
 #include "config.h"
 #include "diagnostics.h"
 #include "https_test.h"
+#include "userdata_probe.h"
 #include "isrg_root_x1_pem.h"
 #include "isrg_root_x2_pem.h"
 #include "logger.h"
@@ -137,6 +138,8 @@ static void printEnvironment() {
   Serial.println(F("  Scope      : ONE real position report to our server (uniqueId, no IMEI)."));
 #elif defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
   Serial.println(F("  Scope      : bounded HTTPS reachability test (no position/ID sent)."));
+#elif defined(DIAG_USERDATA_PROBE) && DIAG_USERDATA_PROBE
+  Serial.println(F("  Scope      : USERDATA persistence probe (synthetic headers; no tracking)."));
 #else
   Serial.println(F("  Scope      : diagnostics only (no tracking / HTTP / relay)."));
 #endif
@@ -584,6 +587,90 @@ static void runHttpsDiagnostic() {
   Serial.println(F("Certified HTTPS comparison finished. Runs once per boot; the loop does not loop."));
 }
 #endif  // DIAG_HTTPS_TEST || DIAG_TRACK_TEST
+
+#if defined(DIAG_USERDATA_PROBE) && DIAG_USERDATA_PROBE
+// ---------------------------------------------------------------------------
+// DIAGNOSTIC-ONLY USERDATA persistence probe (SEPARATE image).
+//
+// It never runs the tracker, never sends a position and never enables the
+// experimental authorized path of the normal transport. It sends synthetic
+// X-Moto-Probe headers only, and it REFUSES to transmit anything when no probe
+// endpoint is configured (the endpoint/raw-header capture is unverified).
+// AT+HTTPTERM being accepted is NOT evidence that USERDATA was cleared: only the
+// server-side raw-header records can decide that.
+// ---------------------------------------------------------------------------
+static void probeStage(void* /*ctx*/, const char* stageName) {
+  Serial.print(F("  [stage] "));
+  Serial.println(stageName);
+}
+
+static void printProbeExchange(const char* label,
+                               const userdataprobe::Exchange& e) {
+  Serial.print(F("    "));
+  Serial.print(label);
+  Serial.print(F(": url="));
+  Serial.print(e.urlSet ? F("set") : F("not set"));
+  Serial.print(F("  header="));
+  Serial.print(e.headerSet ? F("set") : F("none/failed"));
+  Serial.print(F("  HTTP="));
+  if (!e.actionAccepted) {
+    Serial.println(F("action not accepted"));
+  } else if (!e.parsed) {
+    Serial.println(F("no usable +HTTPACTION"));
+  } else {
+    Serial.println(e.status);
+  }
+}
+
+static void runUserdataProbe() {
+  userdataprobe::Plan plan;
+  plan.baseUrl = appcfg::USERDATA_PROBE_URL;
+  plan.allowedHost = appcfg::USERDATA_PROBE_HOST;
+  plan.sslCfgId = appcfg::TRACK_SSLCFG_ID;
+  plan.runId = appcfg::USERDATA_PROBE_RUN_ID;
+  plan.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  plan.urcTimeoutMs = appcfg::HTTPS_TEST_URC_TIMEOUT_MS;
+
+  if (!userdataprobe::configured(plan)) {
+    logger::section("USERDATA probe NOT CONFIGURED");
+    logger::note("No probe endpoint is configured/verified. The server endpoint and");
+    logger::note("its RAW-HEADER capture are NOT verified in this firmware, so no");
+    logger::note("target is shipped and NO AT/HTTP request is sent (the modem UART");
+    logger::note("is not opened at all).");
+    logger::note("Fill USERDATA_PROBE_URL/HOST/RUN_ID only after server verification.");
+    return;
+  }
+
+  atModem.begin();
+  userdataprobe::Result r;
+  userdataprobe::run(atModem, plan, r, probeStage, nullptr);
+
+  logger::section("USERDATA probe result (synthetic headers only)");
+  Serial.print(F("  AT handshake / preconditions : "));
+  Serial.print(r.handshakeOk ? F("OK") : F("FAILED"));
+  Serial.print(F(" / "));
+  Serial.println(r.preconditionsOk ? F("OK") : F("not verified"));
+  printProbeExchange("R0 baseline (no USERDATA)", r.baseline);
+  printProbeExchange("R1 apply synthetic A", r.appliedA);
+  printProbeExchange("R2 overwrite with B", r.overwrittenB);
+  printProbeExchange("R3 after HTTPTERM (no USERDATA)", r.afterTerm);
+  Serial.print(F("  HTTPTERM / re-init          : "));
+  Serial.print(r.firstTermOk ? F("OK") : F("not confirmed"));
+  Serial.print(F(" / "));
+  Serial.println(r.secondInitOk ? F("OK") : F("not reached"));
+  Serial.print(F("  completed                   : "));
+  Serial.println(r.completed ? F("yes") : F("no"));
+  Serial.print(F("  channel desynchronised      : "));
+  Serial.println(r.desynced ? F("yes (restart required)") : F("no"));
+  Serial.print(F("  reason                      : "));
+  Serial.println(r.reason.c_str());
+  logger::note("INTERPRETATION IS SERVER-SIDE: only raw-header records decide retention,");
+  logger::note("overwrite and post-HTTPTERM behaviour. An HTTPTERM OK is NOT cleanup proof.");
+  logger::note("A USERDATA header may also survive from an earlier boot; R0 shows that.");
+  Serial.println();
+  Serial.println(F("USERDATA probe finished. Runs once per boot; the loop does not loop."));
+}
+#endif  // DIAG_USERDATA_PROBE
 
 #if defined(DIAG_TRACK_TEST) && DIAG_TRACK_TEST
 // Prints the GNSS result WITHOUT any coordinate: fix yes/no, the UTC time and how
@@ -1745,6 +1832,8 @@ void setup() {
   runTrackTest();
 #elif defined(DIAG_HTTPS_TEST) && DIAG_HTTPS_TEST
   runHttpsDiagnostic();
+#elif defined(DIAG_USERDATA_PROBE) && DIAG_USERDATA_PROBE
+  runUserdataProbe();
 #else
   diag::Report report;
   diag::runAll(atModem, report);

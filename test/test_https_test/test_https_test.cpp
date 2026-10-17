@@ -295,7 +295,12 @@ void runPosition(ScriptedStream& s, const posreport::Options& opt,
 
 }  // namespace
 
-void setUp(void) { g_now = 0; }
+void setUp(void) {
+  g_now = 0;
+  // The authorization barrier is process-wide by design; each test starts from
+  // the state a fresh boot has (no header ever applied).
+  httpstest::resetAuthorizationBarrierForTests();
+}
 void tearDown(void) {}
 
 // ===========================================================================
@@ -1418,6 +1423,375 @@ static void test_gnss_time_default_no_fix_does_not_cross_check() {
   TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)countOccurrences(s.tx(), "AT+CGNSSINFO"));
 }
 
+// ===========================================================================
+// OPTIONAL authorized request (A76XX manual §16.2.3: USERDATA, <= 256 chars)
+//
+// A header may be set for a request, but its REMOVAL is undocumented and
+// AT+HTTPTERM's effect on it is unverified. The transport therefore fails
+// closed: after a header was applied (or its send failed), NO later request is
+// sent. All values below are SYNTHETIC. A fake UART proves the byte-level
+// behaviour only -- it is NOT hardware/firmware evidence.
+// ===========================================================================
+namespace {
+
+const char* const kAuthMarker = "SYNTHETIC-TOKEN-9001";
+
+httpstest::Plan authPlan() {
+  httpstest::Plan p = testPlan();
+  p.url = "https://example.test/health";  // an ALLOWED https target
+  p.experimentalAuthorizedRequest = true;
+  p.allowedAuthHost = "example.test";
+  p.authHeader = std::string("Authorization: Bearer ") + kAuthMarker;
+  return p;
+}
+
+void collectStage(void* ctx, const char* stage) {
+  static_cast<std::vector<std::string>*>(ctx)->push_back(stage);
+}
+
+bool anyStageContains(const std::vector<std::string>& stages, const char* needle) {
+  for (const std::string& s : stages) {
+    if (s.find(needle) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+static void test_authorized_request_sets_userdata_and_hides_the_value() {
+  ScriptedStream s;
+  addCommonRules(s);
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  std::vector<std::string> stages;
+  httpstest::Result out;
+  httpstest::run(client, authPlan(), out, collectStage, &stages);
+
+  TEST_ASSERT_TRUE(out.authRequested);
+  TEST_ASSERT_TRUE(out.authApplied);
+  TEST_ASSERT_FALSE(out.authRefused);
+  TEST_ASSERT_EQUAL_INT(200, out.status);
+
+  // The header was set EXPLICITLY, exactly once, with the real value on the wire.
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, (uint32_t)countOccurrences(s.tx(), "AT+HTTPPARA=\"USERDATA\""));
+  const size_t hdrAt = s.tx().find("AT+HTTPPARA=\"USERDATA\"");
+  const size_t hdrEnd = s.tx().find("\r\n", hdrAt);
+  TEST_ASSERT_TRUE(s.tx().substr(hdrAt, hdrEnd - hdrAt).find(kAuthMarker) !=
+                   std::string::npos);
+  // The value is NOT part of the URL line.
+  const size_t urlAt = s.tx().find("AT+HTTPPARA=\"URL\"");
+  const size_t urlEnd = s.tx().find("\r\n", urlAt);
+  TEST_ASSERT_EQUAL_STRING(
+      "AT+HTTPPARA=\"URL\",\"https://example.test/health\"",
+      s.tx().substr(urlAt, urlEnd - urlAt).c_str());
+
+  // It never reaches the reported outputs or a stage name.
+  TEST_ASSERT_TRUE(out.reason.find("SYNTHETIC") == std::string::npos);
+  TEST_ASSERT_TRUE(out.authBlockReason.find("SYNTHETIC") == std::string::npos);
+  TEST_ASSERT_FALSE(anyStageContains(stages, "SYNTHETIC"));
+
+  // And the module does NOT claim the header is gone afterwards.
+  TEST_ASSERT_TRUE(out.headerMayPersist);
+  TEST_ASSERT_TRUE(httpstest::authorizationBarrierActive());
+}
+
+static void test_authorized_request_is_refused_for_a_foreign_target() {
+  ScriptedStream s;
+  addCommonRules(s);
+
+  httpstest::Plan plan = authPlan();
+  plan.url = "https://evil.test/health";  // NOT the allowed host
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  httpstest::Result out;
+  httpstest::run(client, plan, out, nullptr, nullptr);
+
+  TEST_ASSERT_TRUE(out.authRequested);
+  TEST_ASSERT_TRUE(out.authRefused);
+  TEST_ASSERT_FALSE(out.authApplied);
+  TEST_ASSERT_TRUE(s.tx().empty());  // NOTHING was transmitted
+  TEST_ASSERT_FALSE(out.headerMayPersist);
+  TEST_ASSERT_FALSE(httpstest::authorizationBarrierActive());
+}
+
+static void test_authorized_request_is_refused_for_a_non_https_url() {
+  ScriptedStream s;
+  addCommonRules(s);
+
+  httpstest::Plan plan = authPlan();
+  plan.url = "http://example.test/health";  // plain http is never authorized
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  httpstest::Result out;
+  httpstest::run(client, plan, out, nullptr, nullptr);
+
+  TEST_ASSERT_TRUE(out.authRefused);
+  TEST_ASSERT_TRUE(s.tx().empty());
+}
+
+static void test_auth_header_length_limit_is_256_characters() {
+  // Exactly the documented limit: accepted.
+  {
+    ScriptedStream s;
+    addCommonRules(s);
+    httpstest::Plan plan = authPlan();
+    plan.authHeader = "X-Long: " + std::string(248, 'a');  // 8 + 248 = 256
+    TEST_ASSERT_EQUAL_UINT32(256u, (uint32_t)plan.authHeader.size());
+
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    httpstest::Result out;
+    httpstest::run(client, plan, out, nullptr, nullptr);
+    TEST_ASSERT_TRUE(out.authApplied);
+    TEST_ASSERT_EQUAL_UINT32(
+        1u, (uint32_t)countOccurrences(s.tx(), "AT+HTTPPARA=\"USERDATA\""));
+  }
+  httpstest::resetAuthorizationBarrierForTests();
+
+  // One character more: refused BEFORE any transmission.
+  {
+    ScriptedStream s;
+    addCommonRules(s);
+    httpstest::Plan plan = authPlan();
+    plan.authHeader = "X-Long: " + std::string(249, 'a');  // 257
+    TEST_ASSERT_EQUAL_UINT32(257u, (uint32_t)plan.authHeader.size());
+
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    httpstest::Result out;
+    httpstest::run(client, plan, out, nullptr, nullptr);
+    TEST_ASSERT_TRUE(out.authRefused);
+    TEST_ASSERT_TRUE(s.tx().empty());
+    TEST_ASSERT_TRUE(out.authBlockReason.find("256") != std::string::npos);
+  }
+}
+
+static void test_auth_header_command_injection_is_refused() {
+  // CRLF would end the AT command line and could start a new one.
+  {
+    ScriptedStream s;
+    addCommonRules(s);
+    httpstest::Plan plan = authPlan();
+    plan.authHeader = "X-A: ok\r\nAT+HTTPTERM";
+
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    httpstest::Result out;
+    httpstest::run(client, plan, out, nullptr, nullptr);
+    TEST_ASSERT_TRUE(out.authRefused);
+    TEST_ASSERT_TRUE(s.tx().empty());
+  }
+  // A quote would break the quoted USERDATA argument.
+  {
+    ScriptedStream s;
+    addCommonRules(s);
+    httpstest::Plan plan = authPlan();
+    plan.authHeader = "X-A: va\"lue";
+
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    httpstest::Result out;
+    httpstest::run(client, plan, out, nullptr, nullptr);
+    TEST_ASSERT_TRUE(out.authRefused);
+    TEST_ASSERT_TRUE(s.tx().empty());
+  }
+}
+
+static void test_userdata_timeout_latches_the_barrier_and_blocks_the_next_request() {
+  ScriptedStream s;
+  s.addRule("AT+HTTPPARA=\"USERDATA\"", "");  // never answers -> timeout
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,0\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  httpstest::Result out;
+  httpstest::run(client, authPlan(), out, nullptr, nullptr);
+
+  TEST_ASSERT_TRUE(out.desynced);
+  TEST_ASSERT_FALSE(out.authApplied);
+  TEST_ASSERT_TRUE(out.headerMayPersist);  // state is unknown -> unverified
+  TEST_ASSERT_TRUE(httpstest::authorizationBarrierActive());
+  // HTTPACTION was never reached.
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPACTION") == std::string::npos);
+
+  // A plain request afterwards transmits NOTHING.
+  const size_t before = s.tx().size();
+  AtClient client2(s, mockNow, mockDelay, testLimits());
+  httpstest::Result plain;
+  httpstest::run(client2, testPlan(), plain, nullptr, nullptr);
+  TEST_ASSERT_TRUE(plain.blockedByAuthBarrier);
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)(s.tx().size() - before));
+}
+
+static void test_userdata_rejection_latches_the_barrier_and_sends_no_httpaction() {
+  ScriptedStream s;
+  s.addRule("AT+HTTPPARA=\"USERDATA\"", "ERROR\r\n");  // clean terminal error
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", "+HTTPACTION: 0,200,0\r\nOK\r\n");
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n");
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  httpstest::Result out;
+  httpstest::run(client, authPlan(), out, nullptr, nullptr);
+
+  TEST_ASSERT_FALSE(out.desynced);   // a clean ERROR keeps sync
+  TEST_ASSERT_FALSE(out.authApplied);
+  TEST_ASSERT_TRUE(out.headerMayPersist);
+  TEST_ASSERT_TRUE(httpstest::authorizationBarrierActive());
+  TEST_ASSERT_TRUE(out.termSent);    // cleanup still attempted...
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPACTION") == std::string::npos);  // ...but no request
+}
+
+// Fake-UART sequence: authorized health first, then the normal position report.
+// The second request MUST be blocked, so the header can never travel to the
+// ingest target. This is byte-level evidence only, NOT hardware proof.
+static void test_authorized_health_then_position_is_blocked_without_leaking() {
+  ScriptedStream s;
+  addCommonRules(s);
+
+  {
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    httpstest::Result health;
+    httpstest::run(client, authPlan(), health, nullptr, nullptr);
+    TEST_ASSERT_TRUE(health.authApplied);
+    TEST_ASSERT_TRUE(health.headerMayPersist);
+  }
+  const size_t afterHealth = s.tx().size();
+
+  posreport::Options o = testPosOptions();
+  gnsstime::FixSnapshot f;
+  f.valid = true;
+  f.latitude = 41.0;
+  f.longitude = 29.0;
+  posreport::Result pos;
+  AtClient client2(s, mockNow, mockDelay, testLimits());
+  posreport::run(client2, o, f, 1704067200u, pos, nullptr, nullptr);
+
+  TEST_ASSERT_TRUE(pos.blockedByAuthBarrier);
+  TEST_ASSERT_FALSE(pos.sent);
+  TEST_ASSERT_FALSE(pos.reachable);
+  // NOT ONE BYTE was written to the second target.
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)(s.tx().size() - afterHealth));
+  TEST_ASSERT_TRUE(s.tx().substr(afterHealth).find(kAuthMarker) == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("&lat=") == std::string::npos);
+  // The header command exists exactly ONCE in the whole session.
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, (uint32_t)countOccurrences(s.tx(), "AT+HTTPPARA=\"USERDATA\""));
+}
+
+// ---------------------------------------------------------------------------
+// The REAL USERDATA wire format (taken from the transport's own helpers) with an
+// ECHOING modem. A full, a truncated and a prefix/quote-stripped echo must never
+// leave the bare authorization value in the reported response or lastError().
+// ---------------------------------------------------------------------------
+namespace {
+
+const char* const kEchoHeader = "Authorization: Bearer SYNTHETIC-TOKEN-9001";
+
+void runUserDataEcho(const std::string& echoLine, std::string& response,
+                     std::string& lastError, bool& ok) {
+  ScriptedStream s;
+  s.addRule("AT+HTTPPARA=\"USERDATA\"", echoLine + "\r\nOK\r\n");
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  const std::string cmd = httpstest::userDataCommand(kEchoHeader);
+  const std::string pre = httpstest::userDataPrefix();
+  response.clear();
+  ok = client.sendSecret(cmd.c_str(), pre.c_str(), response, 300, 0);
+  lastError = client.lastError();
+}
+
+void assertNoBareAuthValue(const std::string& text) {
+  TEST_ASSERT_TRUE(text.find("SYNTHETIC") == std::string::npos);
+  TEST_ASSERT_TRUE(text.find("Authorization") == std::string::npos);
+  TEST_ASSERT_TRUE(text.find("Bearer") == std::string::npos);
+}
+
+}  // namespace
+
+static void test_userdata_full_echo_is_masked_in_response() {
+  const std::string cmd = httpstest::userDataCommand(kEchoHeader);
+  // WIRE FORMAT: the header argument MUST be quoted (an independent literal, so
+  // a prefix/quote mismatch in the transport cannot hide behind the echo test).
+  const std::string expected =
+      "AT+HTTPPARA=\"USERDATA\",\"" + std::string(kEchoHeader) + "\"";
+  TEST_ASSERT_EQUAL_STRING(expected.c_str(), cmd.c_str());
+  TEST_ASSERT_TRUE(httpstest::userDataPrefix() ==
+                   std::string("AT+HTTPPARA=\"USERDATA\",\""));
+
+  std::string response;
+  std::string lastError;
+  bool ok = false;
+  runUserDataEcho(cmd, response, lastError, ok);
+
+  TEST_ASSERT_TRUE(ok);
+  TEST_ASSERT_TRUE(response.find("***") != std::string::npos);
+  assertNoBareAuthValue(response);
+  assertNoBareAuthValue(lastError);
+}
+
+static void test_userdata_truncated_echo_is_masked_in_response() {
+  const std::string cmd = httpstest::userDataCommand(kEchoHeader);
+  // The echo STOPS in the middle of the secret value.
+  const std::string truncated = cmd.substr(0, cmd.size() - 12);
+  std::string response;
+  std::string lastError;
+  bool ok = false;
+  runUserDataEcho(truncated, response, lastError, ok);
+
+  TEST_ASSERT_TRUE(ok);
+  assertNoBareAuthValue(response);
+  assertNoBareAuthValue(lastError);
+}
+
+static void test_userdata_prefix_and_quote_stripped_echo_is_masked() {
+  // Command name AND the opening quote dropped: only the bare value remains.
+  {
+    std::string response;
+    std::string lastError;
+    bool ok = false;
+    runUserDataEcho(std::string("USERDATA,") + kEchoHeader, response, lastError, ok);
+    TEST_ASSERT_TRUE(ok);
+    assertNoBareAuthValue(response);
+    assertNoBareAuthValue(lastError);
+  }
+  // Nothing but the (unterminated) value.
+  {
+    std::string response;
+    std::string lastError;
+    bool ok = false;
+    runUserDataEcho(kEchoHeader, response, lastError, ok);
+    TEST_ASSERT_TRUE(ok);
+    assertNoBareAuthValue(response);
+    assertNoBareAuthValue(lastError);
+  }
+}
+
+static void test_experimental_authorized_path_is_off_by_default() {
+  ScriptedStream s;
+  addCommonRules(s);
+
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  httpstest::Result out;
+  httpstest::run(client, testPlan(), out, nullptr, nullptr);  // default Plan
+
+  TEST_ASSERT_FALSE(out.authRequested);
+  TEST_ASSERT_FALSE(out.authApplied);
+  TEST_ASSERT_FALSE(out.headerMayPersist);
+  TEST_ASSERT_FALSE(httpstest::authorizationBarrierActive());
+  TEST_ASSERT_TRUE(s.tx().find("USERDATA") == std::string::npos);  // normal path
+  TEST_ASSERT_TRUE(out.parsed);  // and it still works
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -1469,6 +1843,19 @@ int main(int, char**) {
   RUN_TEST(test_gnss_time_repeated_no_fix_answers_end_without_desync);
   RUN_TEST(test_gnss_time_no_fix_cross_check_probes_cgnss_without_using_it);
   RUN_TEST(test_gnss_time_default_no_fix_does_not_cross_check);
+
+  RUN_TEST(test_authorized_request_sets_userdata_and_hides_the_value);
+  RUN_TEST(test_authorized_request_is_refused_for_a_foreign_target);
+  RUN_TEST(test_authorized_request_is_refused_for_a_non_https_url);
+  RUN_TEST(test_auth_header_length_limit_is_256_characters);
+  RUN_TEST(test_auth_header_command_injection_is_refused);
+  RUN_TEST(test_userdata_timeout_latches_the_barrier_and_blocks_the_next_request);
+  RUN_TEST(test_userdata_rejection_latches_the_barrier_and_sends_no_httpaction);
+  RUN_TEST(test_authorized_health_then_position_is_blocked_without_leaking);
+  RUN_TEST(test_userdata_full_echo_is_masked_in_response);
+  RUN_TEST(test_userdata_truncated_echo_is_masked_in_response);
+  RUN_TEST(test_userdata_prefix_and_quote_stripped_echo_is_masked);
+  RUN_TEST(test_experimental_authorized_path_is_off_by_default);
 
   return UNITY_END();
 }

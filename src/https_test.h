@@ -57,6 +57,23 @@ struct Plan {
   uint32_t commandTimeoutMs = 5000;
   uint32_t urcTimeoutMs = 30000;   // bounded wait for the +HTTPACTION URC
   uint8_t retries = 1;             // ADDITIONAL attempts per command (clamped)
+
+  // --- EXPERIMENTAL authorized request (A76XX AT manual §16.2.3, p.355) ----
+  // USERDATA is documented there as the "customized HTTP header information"
+  // field, at most 256 characters. When `experimentalAuthorizedRequest` is true
+  // the header is set EXPLICITLY for THIS request (AT+HTTPPARA="USERDATA","...")
+  // through AtClient::sendSecret(); it is never placed in the URL and never
+  // logged.
+  //
+  // DEFAULT OFF and EXPLICITLY EXPERIMENTAL. The manual does NOT document how to
+  // CLEAR or OVERWRITE USERDATA, and the effect of AT+HTTPTERM on it is NOT
+  // verified on the target firmware. Nothing here assumes it is cleaned up, so
+  // the normal tracking path MUST NOT enable this. Once a header was applied (or
+  // its send failed) the transport latches a fail-closed barrier that blocks
+  // every later HTTP request -- see authorizationBarrierActive().
+  bool experimentalAuthorizedRequest = false;
+  std::string authHeader;       // e.g. "Authorization: Bearer <synthetic>"
+  std::string allowedAuthHost;  // the ONLY host an authorized request may use
 };
 
 // Everything the caller needs to report the test WITHOUT the URL.
@@ -82,6 +99,14 @@ struct Result {
   bool termOk = false;               // and confirmed with a terminal OK
   bool desynced = false;             // the AT channel lost sync (nothing sent after)
 
+  // Authorized-request state (see Plan::experimentalAuthorizedRequest).
+  bool authRequested = false;        // the plan asked for an authorized request
+  bool authApplied = false;          // AT+HTTPPARA="USERDATA" was accepted
+  bool authRefused = false;          // refused locally; NOTHING was transmitted
+  bool headerMayPersist = false;     // the header state cannot be proven clean
+  bool blockedByAuthBarrier = false; // an earlier header blocked this request
+  std::string authBlockReason;       // why it was refused/blocked (never a value)
+
   // Transport reachability ONLY ("a valid HTTP status came back over the https
   // URL"). Certificate verification is a SEPARATE, hardware-confirmed statement
   // and is never inferred from this outcome.
@@ -98,6 +123,44 @@ using StageFn = void (*)(void* ctx, const char* stage);
 // nothing after a desync latch.
 void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage = nullptr,
          void* ctx = nullptr);
+
+// ---------------------------------------------------------------------------
+// Authorized-request policy (all pure, host-testable)
+// ---------------------------------------------------------------------------
+// The EXACT command and its non-secret prefix used for USERDATA. The prefix
+// INCLUDES the opening quote, so the declared secret is the BARE header value:
+// a mangled echo that drops the command name/quotes still leaves a leading
+// fragment of that value, which the scrubber can remove. run() uses these two
+// functions itself, so a test that builds its fake echo from them exercises the
+// REAL wire format (no duplicated literal).
+std::string userDataPrefix();
+std::string userDataCommand(const std::string& header);
+
+// True only when `url` is an https:// URL with NO credentials/fragment/port
+// whose host equals `allowedHost` (case-insensitive). An authorized request is
+// REFUSED unless this holds: the header is never sent to another target.
+bool authTargetAllowed(const std::string& url, const std::string& allowedHost);
+
+// True when `header` can be placed inside AT+HTTPPARA="USERDATA","..." within
+// the documented 256-character limit: printable ASCII only, no '"', no
+// backslash and no control character (so no AT command injection), and a
+// non-empty "Name: value" shape. On failure `reason` explains it (value-free).
+bool authHeaderUsable(const std::string& header, std::string& reason);
+
+// Latched once an EXPERIMENTAL authorized header was applied (or its send
+// failed): the removal/overwrite of USERDATA is NOT documented and AT+HTTPTERM's
+// effect is UNVERIFIED, so every later HTTP request is blocked instead of
+// risking that a secret is carried to a different target. Process-wide and
+// fail-closed; the normal tracking path never sets it.
+bool authorizationBarrierActive();
+
+// TEST/DIAGNOSTIC ONLY. Trips the barrier without a request, so the terminal
+// behaviour of a caller can be exercised; never called by the firmware.
+void latchAuthorizationBarrierForTests();
+
+// Clears the latch. TEST/DIAGNOSTIC ONLY: on a device only a restart (or a
+// firmware-verified clearing command) may justify claiming the header is gone.
+void resetAuthorizationBarrierForTests();
 
 const char* outcomeText(Outcome o);
 

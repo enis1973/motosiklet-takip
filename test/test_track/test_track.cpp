@@ -27,6 +27,7 @@
 #include "at_stream.h"
 #include "isrg_root_x1_pem.h"
 #include "event_log.h"
+#include "https_test.h"
 #include "net_recovery.h"
 #include "run_state.h"
 #include "track_policy.h"
@@ -42,6 +43,9 @@ static void assertDoubleNear(double expected, double actual) {
 #undef TEST_ASSERT_EQUAL_DOUBLE
 #define TEST_ASSERT_EQUAL_DOUBLE(expected, actual) \
   assertDoubleNear((expected), (actual))
+
+// Fake health transport call counter (tests only; defined before setUp).
+int g_healthCalls = 0;
 
 namespace {
 
@@ -542,7 +546,13 @@ void collectStage(void* ctx, const char* stage) {
 
 }  // namespace
 
-void setUp(void) { g_now = 0; }
+void setUp(void) {
+  g_now = 0;
+  // The experimental authorized-HTTP blocker is process-wide; every test starts
+  // from the state a normal boot has (it was never tripped).
+  httpstest::resetAuthorizationBarrierForTests();
+  g_healthCalls = 0;
+}
 void tearDown(void) {}
 
 // ===========================================================================
@@ -3266,6 +3276,82 @@ static void test_tracker_queue_survives_http_failure_and_sends_in_order() {
   TEST_ASSERT_TRUE(s2.tx().find("timestamp=1704067300") == std::string::npos);
 }
 
+// An EXPERIMENTAL authorized HTTP header left an UNVERIFIED modem state: this is
+// NOT a network failure. step() must report a TERMINAL blocker (no retry storm),
+// keep the queued record untouched and never send an HTTP command.
+static void test_tracker_auth_barrier_is_terminal_and_keeps_the_queue() {
+  httpstest::latchAuthorizationBarrierForTests();
+
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  tracker::Status st;
+  seedAnchor(st);
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+
+  trackpolicy::TrackPoint p;
+  p.lat = 41.0;
+  p.lon = 29.0;
+  p.epoch = kFixEpoch;
+  p.filteredAnchor = true;
+  TEST_ASSERT_TRUE(trackpolicy::queuePush(st.queue, p));
+
+  ScriptedStream s;
+  addOnePositionSendRules(s, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  g_now = 1234u;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::AuthBlocked, (int)r);
+  TEST_ASSERT_EQUAL_STRING("AUTH_BLOCKED", tracker::stepText(r));
+  TEST_ASSERT_TRUE(st.authBarrierTripped);
+  TEST_ASSERT_EQUAL_STRING("AUTH_BARRIER", st.lastErrorClass.c_str());
+  TEST_ASSERT_TRUE(st.lastReason.find("UNVERIFIED") != std::string::npos);
+  // Nothing was lost and nothing was counted as an ordinary network failure.
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueDropped);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.httpFailures);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.sendRetries);
+  TEST_ASSERT_FALSE(st.hasSent);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.lastSendMs);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+  // The blocked transport sent NO HTTP command to any target.
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPPARA") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPACTION") == std::string::npos);
+}
+
+// The barrier is process-wide, so an EMPTY queue must not postpone the terminal
+// result until a position becomes sendable. In particular, the startup root
+// check remains unclaimed and no AT/HTTP command is transmitted.
+static void test_tracker_auth_barrier_stops_before_root_with_an_empty_queue() {
+  httpstest::latchAuthorizationBarrierForTests();
+
+  tracker::Config cfg = testCfg();
+  tracker::Status st;
+  ScriptedStream s;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::AuthBlocked, (int)r);
+  TEST_ASSERT_TRUE(st.authBarrierTripped);
+  TEST_ASSERT_EQUAL_STRING("AUTH_BARRIER", st.lastErrorClass.c_str());
+  TEST_ASSERT_FALSE(st.rootChecked);
+  TEST_ASSERT_FALSE(st.rootOk);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  TEST_ASSERT_FALSE(st.hasSent);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.lastSendMs);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+  TEST_ASSERT_TRUE(s.tx().empty());
+}
+
 // Only HTTP 200 is acceptance: a 4xx/5xx answer must NOT delete a queued record
 // (the proven defect was popping on ANY 1xx-5xx status). A 200 is transport
 // acceptance only -- a row in the Traccar database/map is separate evidence.
@@ -5039,6 +5125,321 @@ static void test_moving_beyond_radius_after_reject_gap_sends_its_own_point() {
   TEST_ASSERT_EQUAL_DOUBLE(kBaseLon, st.anchor.anchorLon);
 }
 
+// ===========================================================================
+// P3: health report integration (DEFAULT OFF). Fake UART only.
+// ===========================================================================
+// FAKE transports (tests only). Production passes nullptr, which is Blocked.
+void fakeHealth200(const std::string& url, healthsend::Result& out, void*) {
+  (void)url;
+  ++g_healthCalls;
+  out.handshakeOk = true;
+  out.prepared = true;
+  out.actionAttempted = true;
+  out.parsed = true;
+  out.status = 200;
+}
+
+void fakeHealth503(const std::string& url, healthsend::Result& out, void*) {
+  (void)url;
+  ++g_healthCalls;
+  out.handshakeOk = true;
+  out.prepared = true;
+  out.actionAttempted = true;
+  out.parsed = true;
+  out.status = 503;
+}
+
+healthsend::Plan healthPlanForTest() {
+  healthsend::Plan p;
+  p.url = "https://example.test/health";
+  p.allowedHost = "example.test";
+  p.allowedPort = 443;
+  return p;
+}
+
+void addHealthRules(ScriptedStream& s, const char* actionLine) {
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+HTTPACTION", actionLine);
+  s.addRule("AT+HTTPTERM", "OK\r\n");
+  s.addRule("ATE0", "OK\r\n", /*exact=*/true);
+  s.addRule("AT", "OK\r\n", /*exact=*/true);
+}
+
+void seedHealthReady(tracker::Status& st) {
+  seedAnchor(st);
+  st.handshakeOk = true;
+  st.haveReference = true;
+  st.refEpoch = kFixEpoch;
+  st.refMs = 0;
+  st.contextVerified = true;
+  st.clockReady = true;
+  st.rootChecked = true;
+  st.rootOk = true;
+  st.hasSampled = true;
+  st.lastSampleMs = 0;
+  st.hasSent = true;
+  st.lastSendMs = 0;
+}
+
+tracker::Config healthCfg() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  cfg.healthReportEnabled = true;
+  cfg.healthPlan = healthPlanForTest();
+  cfg.healthFirmware = "test-build";
+  return cfg;
+}
+
+// Disabled must be byte-identical (a configured plan must change NOTHING).
+static void test_health_disabled_keeps_the_tracking_traffic_identical() {
+  tracker::Config cfgA = testCfg();
+  cfgA.sampleIntervalMs = 2000u;
+  cfgA.movingSampleIntervalMs = 2000u;
+  cfgA.gnssMaxWaitMs = 600000u;
+  cfgA.gnssSliceMs = 1000u;
+  cfgA.gnssSlicePauseMs = 5000u;
+
+  tracker::Config cfgB = cfgA;
+  cfgB.healthPlan = healthPlanForTest();  // configured, but the flag stays false
+  cfgB.healthFirmware = "test-build";
+
+  tracker::Status stA;
+  seedOneQueuedRecord(stA);
+  tracker::Status stB;
+  seedOneQueuedRecord(stB);
+
+  ScriptedStream sA;
+  addNoFixSendRules(sA, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  g_now = 100000u;
+  const tracker::Step rA = runStep(sA, cfgA, stA);
+
+  ScriptedStream sB;
+  addNoFixSendRules(sB, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  g_now = 100000u;
+  const tracker::Step rB = runStep(sB, cfgB, stB);
+
+  TEST_ASSERT_EQUAL_INT((int)rA, (int)rB);
+  TEST_ASSERT_EQUAL_STRING(sA.tx().c_str(), sB.tx().c_str());
+  TEST_ASSERT_TRUE(sB.tx().find("health") == std::string::npos);
+  TEST_ASSERT_FALSE(stB.hasHealthReportAttempt);
+}
+
+static void test_health_waits_for_utc_and_tls_before_any_request() {
+  // No trusted UTC: wait_utc, nothing transmitted, no attempt recorded.
+  {
+    tracker::Config cfg = healthCfg();
+    tracker::Status st;
+    seedHealthReady(st);
+    st.haveReference = false;
+    ScriptedStream s;
+    g_now = 0;
+    runStep(s, cfg, st);
+    TEST_ASSERT_EQUAL_STRING("wait_utc", st.healthReportState.c_str());
+    TEST_ASSERT_FALSE(st.hasHealthReportAttempt);
+    TEST_ASSERT_EQUAL_UINT32(0u, st.lastHealthReportAttemptMs);
+    TEST_ASSERT_TRUE(s.tx().find("health") == std::string::npos);
+  }
+  // Trusted UTC but TLS not verified: wait_tls, still no health request.
+  {
+    tracker::Config cfg = healthCfg();
+    cfg.rootCheckAtStartup = false;
+    tracker::Status st;
+    seedHealthReady(st);
+    st.contextVerified = false;
+    ScriptedStream s;
+    addTlsProvisionRules(s);
+    g_now = 0;
+    runStep(s, cfg, st);
+    TEST_ASSERT_EQUAL_STRING("wait_tls", st.healthReportState.c_str());
+    TEST_ASSERT_FALSE(st.hasHealthReportAttempt);
+    TEST_ASSERT_TRUE(s.tx().find("health") == std::string::npos);
+  }
+}
+
+static void test_health_200_is_success_and_updates_only_health_counters() {
+  tracker::Config cfg = healthCfg();
+  cfg.healthTransport = fakeHealth200;
+  tracker::Status st;
+  seedHealthReady(st);
+  ScriptedStream s;
+  g_now = 0;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotDue, (int)r);
+  TEST_ASSERT_EQUAL_INT(1, g_healthCalls);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthReportAttempts);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthReportSuccesses);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.healthReportFailures);
+  TEST_ASSERT_TRUE(st.hasHealthReportAttempt);
+  TEST_ASSERT_TRUE(st.hasHealthReportSuccess);
+  TEST_ASSERT_EQUAL_STRING("ok", st.healthReportState.c_str());
+  TEST_ASSERT_EQUAL_INT(200, st.lastHealthReportHttpStatus);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.healthReportConsecutiveFailures);
+  // Position counters/queue are untouched; the fake writes no AT bytes.
+  TEST_ASSERT_EQUAL_UINT32(0u, st.attemptCount);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.httpFailures);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  TEST_ASSERT_TRUE(s.tx().empty());
+}
+
+static void test_health_503_is_a_failure_then_backs_off() {
+  tracker::Config cfg = healthCfg();
+  cfg.healthTransport = fakeHealth503;
+  tracker::Status st;
+  seedHealthReady(st);
+  ScriptedStream s1;
+  g_now = 0;
+  runStep(s1, cfg, st);
+
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthReportAttempts);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.healthReportSuccesses);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthReportFailures);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.healthReportConsecutiveFailures);
+  TEST_ASSERT_EQUAL_STRING("http", st.healthReportState.c_str());
+  TEST_ASSERT_EQUAL_INT(503, st.lastHealthReportHttpStatus);
+  TEST_ASSERT_FALSE(st.hasHealthReportSuccess);
+
+  // Immediately after a failure the scheduler backs off: no second request.
+  g_now += 1000u;
+  const int callsBefore = g_healthCalls;
+  ScriptedStream s2;
+  runStep(s2, cfg, st);
+  TEST_ASSERT_EQUAL_INT(callsBefore, g_healthCalls);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthReportAttempts);
+  TEST_ASSERT_TRUE(s2.tx().empty());
+}
+
+// No authenticated transport: production is Blocked, records no attempt and the
+// bounded gate prevents a per-cycle retry storm.
+static void test_health_production_transport_is_blocked_without_auth() {
+  tracker::Config cfg = healthCfg();  // healthTransport stays nullptr
+  tracker::Status st;
+  seedHealthReady(st);
+  ScriptedStream s1;
+  g_now = 0;
+  runStep(s1, cfg, st);
+
+  TEST_ASSERT_EQUAL_STRING("blocked", st.healthReportState.c_str());
+  TEST_ASSERT_FALSE(st.hasHealthReportAttempt);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.lastHealthReportAttemptMs);
+  TEST_ASSERT_TRUE(st.healthBlockedUntilMs != 0u);
+  TEST_ASSERT_TRUE(s1.tx().empty());
+
+  g_now += 1000u;
+  ScriptedStream s2;
+  runStep(s2, cfg, st);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.healthReportAttempts);
+  TEST_ASSERT_TRUE(s2.tx().empty());
+}
+
+// A CONTINUOUS position backlog must not starve health forever: after the
+// bounded 2-minute deferral the scheduler overrides and health runs.
+static void test_health_override_after_two_minutes_of_continuous_backlog() {
+  tracker::Config cfg = healthCfg();
+  cfg.healthTransport = fakeHealth200;
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+  for (int i = 1; i <= 2; ++i) {
+    trackpolicy::TrackPoint p;
+    p.lat = 41.0 + 0.0001 * i;
+    p.lon = 29.0;
+    p.epoch = kFixEpoch + static_cast<uint32_t>(100 * i);
+    p.filteredAnchor = true;
+    (void)trackpolicy::queuePush(st.queue, p);
+  }
+  TEST_ASSERT_EQUAL_UINT8(3u, st.queue.count);
+
+  ScriptedStream s1;
+  addNoFixSendRules(s1, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  g_now = 100000u;
+  runStep(s1, cfg, st);
+  TEST_ASSERT_EQUAL_UINT8(2u, st.queue.count);  // position first
+  TEST_ASSERT_EQUAL_UINT32(0u, st.healthReportAttempts);
+  TEST_ASSERT_TRUE(st.healthDeferSinceMs != 0u);
+
+  // 2 min + 1 s later: deferral exceeded -> health runs despite the backlog,
+  // then the position path continues (single UART, sequential).
+  g_now += 121000u;
+  ScriptedStream s2;
+  addNoFixSendRules(s2, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  runStep(s2, cfg, st);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthReportAttempts);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.healthReportSuccesses);
+  TEST_ASSERT_EQUAL_STRING("ok", st.healthReportState.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0u, st.healthDeferSinceMs);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);  // position path still ran
+}
+
+static void test_health_yields_to_a_queued_position_record() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 2000u;
+  cfg.movingSampleIntervalMs = 2000u;
+  cfg.gnssMaxWaitMs = 600000u;
+  cfg.gnssSliceMs = 1000u;
+  cfg.gnssSlicePauseMs = 5000u;
+  cfg.healthReportEnabled = true;
+  cfg.healthPlan = healthPlanForTest();
+  cfg.healthFirmware = "test-build";
+
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+  ScriptedStream s;
+  addNoFixSendRules(s, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  g_now = 100000u;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)r);  // position first
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);              // record was sent
+  TEST_ASSERT_EQUAL_UINT32(0u, st.healthReportAttempts);    // health deferred
+  TEST_ASSERT_TRUE(st.healthDeferSinceMs != 0u);
+  TEST_ASSERT_TRUE(s.tx().find("health") == std::string::npos);
+}
+
+static void test_health_enabled_without_endpoint_reports_not_configured() {
+  tracker::Config cfg = healthCfg();
+  cfg.healthPlan = healthsend::Plan();  // empty URL/host
+  tracker::Status st;
+  seedHealthReady(st);
+  ScriptedStream s;
+  g_now = 0;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::NotDue, (int)r);
+  TEST_ASSERT_EQUAL_STRING("not_configured", st.healthReportState.c_str());
+  TEST_ASSERT_FALSE(st.hasHealthReportAttempt);
+  TEST_ASSERT_TRUE(s.tx().find("health") == std::string::npos);
+}
+
+// The production auth barrier stays terminal even with the health path enabled,
+// and the queued position record is preserved.
+static void test_health_does_not_bypass_the_auth_barrier() {
+  httpstest::resetAuthorizationBarrierForTests();
+  httpstest::latchAuthorizationBarrierForTests();
+  tracker::Config cfg = healthCfg();
+  tracker::Status st;
+  seedHealthReady(st);
+  trackpolicy::TrackPoint p;
+  p.lat = 41.0;
+  p.lon = 29.0;
+  p.epoch = kFixEpoch;
+  p.filteredAnchor = true;
+  (void)trackpolicy::queuePush(st.queue, p);
+
+  ScriptedStream s;
+  g_now = 0;
+  const tracker::Step r = runStep(s, cfg, st);
+
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::AuthBlocked, (int)r);
+  TEST_ASSERT_TRUE(st.authBarrierTripped);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);  // preserved
+  TEST_ASSERT_TRUE(s.tx().empty());             // nothing transmitted
+  httpstest::resetAuthorizationBarrierForTests();
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -5107,6 +5508,8 @@ int main(int, char**) {
   RUN_TEST(test_movement_confirmation_releases_ordered_history);
   RUN_TEST(test_tracker_queue_survives_http_failure_and_sends_in_order);
   RUN_TEST(test_tracker_queue_keeps_the_record_on_a_non_200_answer);
+  RUN_TEST(test_tracker_auth_barrier_is_terminal_and_keeps_the_queue);
+  RUN_TEST(test_tracker_auth_barrier_stops_before_root_with_an_empty_queue);
   RUN_TEST(test_tracker_queue_survives_a_desync);
   RUN_TEST(test_tracker_readiness_cache_skips_the_flow_then_invalidates);
   RUN_TEST(test_tracker_short_carry_rebuilds_the_park_anchor);
@@ -5159,6 +5562,16 @@ int main(int, char**) {
   RUN_TEST(test_event_log_classifies_tracker_transitions);
   RUN_TEST(test_event_log_classifies_a_desync_and_recovery);
   RUN_TEST(test_quality_rejection_diagnostics_end_to_end);
+
+  RUN_TEST(test_health_disabled_keeps_the_tracking_traffic_identical);
+  RUN_TEST(test_health_waits_for_utc_and_tls_before_any_request);
+  RUN_TEST(test_health_200_is_success_and_updates_only_health_counters);
+  RUN_TEST(test_health_503_is_a_failure_then_backs_off);
+  RUN_TEST(test_health_production_transport_is_blocked_without_auth);
+  RUN_TEST(test_health_override_after_two_minutes_of_continuous_backlog);
+  RUN_TEST(test_health_yields_to_a_queued_position_record);
+  RUN_TEST(test_health_enabled_without_endpoint_reports_not_configured);
+  RUN_TEST(test_health_does_not_bypass_the_auth_barrier);
 
   return UNITY_END();
 }

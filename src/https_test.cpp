@@ -54,6 +54,28 @@ constexpr int kA76xxHandshakeFailed = 715;  // "Handshake failed"
 constexpr int kA76xxErrMin = 700;           // module-error range (inclusive)
 constexpr int kA76xxErrMax = 799;           // module-error range (inclusive)
 
+// --- Authorized-request constants (A76XX AT manual §16.2.3, p.355) ---------
+// USERDATA is the documented "customized HTTP header information" field and is
+// limited to 256 characters by the manual.
+constexpr size_t kMaxUserDataChars = 256;
+
+// Fail-closed latch: set as soon as a USERDATA header was applied (or its send
+// failed). Nothing in the manual documents how to CLEAR/OVERWRITE it and the
+// effect of AT+HTTPTERM is unverified, so no later request may be sent.
+bool g_authBarrier = false;
+
+const char* const kAuthBarrierText =
+    "blocked: an HTTP USERDATA header was applied and the A76XX manual documents "
+    "no way to clear or overwrite it; AT+HTTPTERM's effect on it is unverified, "
+    "so no later request (and no other target) is sent";
+
+// Marks the header as unverified and blocks every later HTTP request.
+void latchAuthBarrier(Result& out) {
+  g_authBarrier = true;
+  out.headerMayPersist = true;
+  out.authBlockReason = kAuthBarrierText;
+}
+
 // True when AT+CGACT? reports at least one ACTIVE context (read-only).
 bool anyActiveContext(const std::string& response) {
   parsers::PdpActivations acts;
@@ -111,9 +133,137 @@ bool handshake(AtClient& at, const Plan& plan, StageFn onStage, void* ctx,
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Authorized-request policy (see https_test.h).
+// ---------------------------------------------------------------------------
+bool authTargetAllowed(const std::string& url, const std::string& allowedHost) {
+  const std::string scheme = "https://";
+  if (url.size() <= scheme.size() || url.compare(0, scheme.size(), scheme) != 0) {
+    return false;
+  }
+  if (allowedHost.empty() ||
+      url.find_first_of(" \t\r\n") != std::string::npos) {
+    return false;
+  }
+  const std::string rest = url.substr(scheme.size());
+  const size_t authorityEnd = rest.find_first_of("/?#");
+  const std::string authority = rest.substr(0, authorityEnd);
+  if (authority.empty() || authority.find('@') != std::string::npos) {
+    return false;  // no credentials in the authority
+  }
+  if (authority.find(':') != std::string::npos) {
+    return false;  // no explicit port: the allowlist entry is compared exactly
+  }
+  if (authority.size() != allowedHost.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < authority.size(); ++i) {
+    char a = authority[i];
+    char b = allowedHost[i];
+    if (a >= 'A' && a <= 'Z') {
+      a = static_cast<char>(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = static_cast<char>(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool authHeaderUsable(const std::string& header, std::string& reason) {
+  reason.clear();
+  if (header.empty()) {
+    reason = "the authorized header is empty";
+    return false;
+  }
+  if (header.size() > kMaxUserDataChars) {
+    reason = "the authorized header exceeds the documented 256-character "
+             "USERDATA limit";
+    return false;
+  }
+  for (const char c : header) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u == 0x7F) {
+      // Includes CR/LF: a newline would end the AT command line (injection).
+      reason = "the authorized header contains a control character (CR/LF or "
+               "similar), which would end the AT command line";
+      return false;
+    }
+    if (u > 0x7E) {
+      reason = "the authorized header contains a non-ASCII byte";
+      return false;
+    }
+    if (c == '"') {
+      reason = "the authorized header contains a quote, which would break the "
+               "quoted USERDATA argument";
+      return false;
+    }
+    if (c == '\\') {
+      reason = "the authorized header contains a backslash";
+      return false;
+    }
+  }
+  const size_t colon = header.find(':');
+  if (colon == std::string::npos || colon == 0) {
+    reason = "the authorized header is not a \"Name: value\" header";
+    return false;
+  }
+  return true;
+}
+
+bool authorizationBarrierActive() { return g_authBarrier; }
+
+void latchAuthorizationBarrierForTests() { g_authBarrier = true; }
+
+void resetAuthorizationBarrierForTests() { g_authBarrier = false; }
+
+// The prefix ends at the OPENING QUOTE of the argument, so the declared secret
+// is the bare header value (what a mangled echo leaves behind). Including the
+// quote in the command is also what makes the AT argument well-formed; the two
+// must never drift apart, which is why both come from this one place.
+std::string userDataPrefix() { return "AT+HTTPPARA=\"USERDATA\",\""; }
+
+std::string userDataCommand(const std::string& header) {
+  return userDataPrefix() + header + "\"";
+}
+
 void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx) {
   out = Result();
   out.ran = true;
+
+  // --- 0) Fail closed before ANY transmission ------------------------------
+  if (authorizationBarrierActive()) {
+    out.blockedByAuthBarrier = true;
+    out.authBlockReason = kAuthBarrierText;
+    out.tlsTransport = Outcome::Skip;
+    out.reason = kAuthBarrierText;
+    return;
+  }
+
+  out.authRequested = plan.experimentalAuthorizedRequest;
+  if (plan.experimentalAuthorizedRequest) {
+    // Only the allowed https target may receive a header...
+    if (!authTargetAllowed(plan.url, plan.allowedAuthHost)) {
+      out.authRefused = true;
+      out.tlsTransport = Outcome::Skip;
+      out.authBlockReason =
+          "authorized request refused: the target is not the allowed https host";
+      out.reason = out.authBlockReason;
+      return;  // NOTHING was transmitted
+    }
+    // ...and only a value that cannot break the AT line or the limit.
+    std::string why;
+    if (!authHeaderUsable(plan.authHeader, why)) {
+      out.authRefused = true;
+      out.tlsTransport = Outcome::Skip;
+      out.authBlockReason = "authorized request refused: " + why;
+      out.reason = out.authBlockReason;
+      return;  // NOTHING was transmitted
+    }
+  }
 
   // --- 1) Bounded AT handshake (fixed commands only) -----------------------
   {
@@ -236,6 +386,39 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
     out.desynced = true;
     out.reason = "channel desynchronised after AT+HTTPPARA";
     return;
+  }
+
+  if (plan.experimentalAuthorizedRequest) {
+    reportStage(onStage, ctx, "HTTPPARA USERDATA (experimental header)");
+    // The header is set EXPLICITLY for THIS request: nothing is cached and no
+    // earlier value is assumed to have been cleared. sendSecret() keeps the
+    // value out of the response/lastError paths (echo included). Command and
+    // prefix come from the SAME helpers the tests use, so the declared secret
+    // is exactly the bare header value.
+    const std::string command = userDataCommand(plan.authHeader);
+    const std::string prefix = userDataPrefix();
+    std::string response;
+    if (!at.sendSecret(command.c_str(), prefix.c_str(), response,
+                       plan.commandTimeoutMs, 0)) {
+      out.desynced = at.desynchronized();
+      out.reason = out.desynced
+                       ? "channel desynchronised at AT+HTTPPARA USERDATA"
+                       : "AT+HTTPPARA=\"USERDATA\" was rejected or failed";
+      // Even a clean ERROR leaves the module's header state unknown, so the
+      // cleanup claim stays unverified and every later request is blocked.
+      latchAuthBarrier(out);
+      if (!out.desynced) {
+        (void)releaseHttp(at, plan, out);
+      }
+      return;
+    }
+    out.authApplied = true;
+    latchAuthBarrier(out);
+    if (at.desynchronized()) {
+      out.desynced = true;
+      out.reason = "channel desynchronised after AT+HTTPPARA USERDATA";
+      return;
+    }
   }
 
   reportStage(onStage, ctx, "HTTPACTION=0 (GET)");

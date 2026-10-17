@@ -1,5 +1,7 @@
 #include "tracker.h"
 
+#include "health_snapshot.h"
+
 #include <cstdio>
 #include <string>
 
@@ -192,8 +194,168 @@ const char* stepText(Step s) {
       return "NOT_READY";
     case Step::Desynced:
       return "DESYNCED";
+    case Step::AuthBlocked:
+      return "AUTH_BLOCKED";
   }
   return "UNKNOWN";
+}
+
+// ---------------------------------------------------------------------------
+// HEALTH REPORT tick (P3) -- DEFAULT OFF (the caller checks the master switch).
+//
+// It only decides/sends; it never touches the position queue, the position
+// counters, the quality/TLS policy or the auth barrier. A REAL transmission is
+// the only thing counted as an attempt; a wait/blocked decision changes nothing
+// but the health state string.
+// ---------------------------------------------------------------------------
+enum class HealthTickOutcome { NoAction, Desynced };
+
+HealthTickOutcome healthTick(AtClient& at, at::NowFn now, const Config& cfg,
+                             Status& st, bool positionBusy, StageFn onStage,
+                             void* ctx) {
+  // MEANINGFUL state change only (real values, never a fabricated one).
+  const std::string sig =
+      st.healthClass + "|" + st.lastErrorClass + "|" +
+      (st.lastQualityValid ? std::to_string(st.lastQualityClass)
+                           : std::string("q?")) + "|" +
+      std::to_string(st.netReady ? 1 : 0) + "|" +
+      std::to_string(st.contextVerified ? 1 : 0);
+  if (sig != st.healthChangeKey) {
+    st.healthChangeKey = sig;
+    st.healthLastChangeMs = now();
+    st.healthHasChange = true;  // time 0 is a valid event time
+  }
+
+  // Bounded retry gate for a BLOCKED/unprepared path: no request was attempted,
+  // so the attempt-based backoff must not be charged -- but the caller must not
+  // spin either. Wrap-safe comparison.
+  constexpr uint32_t kHealthBlockedRetryMs = 60000;
+  if (st.healthBlockedUntilMs != 0 &&
+      static_cast<int32_t>(now() - st.healthBlockedUntilMs) < 0) {
+    return HealthTickOutcome::NoAction;
+  }
+
+  healthschedule::Input in;
+  in.nowMs = now();
+  in.lastAttemptMs = st.hasHealthReportAttempt ? st.lastHealthReportAttemptMs : 0;
+  in.lastSuccessMs = st.hasHealthReportSuccess ? st.lastHealthReportSuccessMs : 0;
+  in.lastChangeMs = st.healthLastChangeMs;
+  in.deferSinceMs = st.healthDeferSinceMs;
+  in.hasAttempt = st.hasHealthReportAttempt;
+  in.hasSuccess = st.hasHealthReportSuccess;
+  in.hasChange = st.healthHasChange;
+  in.hasDefer = st.healthHasDefer;
+  in.utcReady = st.haveReference;
+  in.tlsReady = st.contextVerified;
+  in.positionBusy = positionBusy;
+  in.consecutiveFailures = st.healthReportConsecutiveFailures;
+  const healthschedule::Decision d = healthschedule::decide(in);
+  st.healthDeferSinceMs = d.nextDeferSinceMs;
+  st.healthHasDefer = d.nextDeferValid;
+
+  if (d.action == healthschedule::Action::Wait) {
+    if (d.reason == healthschedule::WaitReason::WaitUtc) {
+      st.healthReportState = "wait_utc";
+    } else if (d.reason == healthschedule::WaitReason::WaitTls) {
+      st.healthReportState = "wait_tls";
+    }
+    return HealthTickOutcome::NoAction;  // no AT byte, no counter change
+  }
+
+  healthreport::SourceIdentity src;
+  src.id = cfg.uniqueId;
+  src.firmware = cfg.healthFirmware;
+  const healthreport::Snapshot snap =
+      healthreport::snapshotFromTracker(st, src, now());
+
+  healthsend::Plan hp = cfg.healthPlan;
+  hp.enabled = true;  // the MASTER switch was checked by the caller
+  hp.sslCfgId = cfg.sslCfgId;
+  hp.commandTimeoutMs = cfg.commandTimeoutMs;
+  hp.urcTimeoutMs = cfg.urcTimeoutMs;
+  hp.retries = cfg.retries;
+
+  healthsend::Result hr;
+  healthsend::sendWithTransport(at, hp, snap, hr, cfg.healthTransport,
+                                cfg.healthTransportCtx, onStage, ctx);
+
+  st.lastHealthReportHttpStatus = hr.parsed ? hr.status : -1;
+
+  // ONLY a transmitted HTTPACTION is an attempt. Preparation (HTTPINIT/URL) and
+  // a blocked/unconfigured path are NOT attempts and must not move lastAttempt.
+  if (hr.actionAttempted) {
+    ++st.healthReportAttempts;
+    st.hasHealthReportAttempt = true;
+    st.lastHealthReportAttemptMs = now();
+  }
+
+  if (hr.desynced || at.desynchronized()) {
+    st.desynced = true;
+    st.lastReason = "AT channel desynchronised during the health report";
+    return HealthTickOutcome::Desynced;
+  }
+
+  switch (hr.outcome) {
+    case healthsend::Outcome::Sent:
+      if (hr.accepted) {  // ONLY the defined accepted response (HTTP 2xx)
+        ++st.healthReportSuccesses;
+        st.hasHealthReportSuccess = true;
+        st.lastHealthReportSuccessMs = now();
+        st.healthReportConsecutiveFailures = 0;
+        st.healthBlockedUntilMs = 0;
+        st.healthReportState = "ok";
+        st.lastReason = "health report accepted (HTTP 2xx)";
+      } else {
+        ++st.healthReportFailures;
+        if (st.healthReportConsecutiveFailures < 255) {
+          ++st.healthReportConsecutiveFailures;
+        }
+        st.healthReportState = (hr.status == 0) ? "network" : "http";
+        st.lastReason =
+            "health report was NOT accepted (HTTP status was not 2xx)";
+      }
+      break;
+    case healthsend::Outcome::Failed:
+      if (hr.actionAttempted) {
+        // The request really went out and failed: charge the failure backoff.
+        ++st.healthReportFailures;
+        if (st.healthReportConsecutiveFailures < 255) {
+          ++st.healthReportConsecutiveFailures;
+        }
+        st.healthReportState = "http";
+        st.lastReason = "health report did not return a usable HTTP result";
+      } else {
+        // PREPARATION failure: visible, but NOT an attempt and NOT a request
+        // failure. A bounded retry gate prevents a fast retry loop.
+        st.healthReportState = "preparation_failed";
+        if (st.lastReason.empty()) {
+          st.lastReason = "health request could not be prepared";
+        }
+        st.healthBlockedUntilMs = now() + kHealthBlockedRetryMs;
+      }
+      break;
+    case healthsend::Outcome::Blocked:
+      st.healthReportState = "blocked";
+      if (st.lastReason.empty()) {
+        st.lastReason = hr.reason;
+      }
+      st.healthBlockedUntilMs = now() + kHealthBlockedRetryMs;
+      break;
+    case healthsend::Outcome::NotConfigured:
+      st.healthReportState = "not_configured";
+      st.healthBlockedUntilMs = now() + kHealthBlockedRetryMs;
+      break;
+    case healthsend::Outcome::InvalidTarget:
+      st.healthReportState = "invalid_target";
+      st.healthBlockedUntilMs = now() + kHealthBlockedRetryMs;
+      break;
+    case healthsend::Outcome::Disabled:
+      st.healthReportState = "disabled";
+      break;
+    case healthsend::Outcome::Desynced:
+      break;  // handled above
+  }
+  return HealthTickOutcome::NoAction;
 }
 
 Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
@@ -215,6 +377,23 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     return Step::Desynced;
   }
 
+  // An experimental USERDATA header may still be installed in the modem. This
+  // is a process-wide terminal blocker, independent of whether a record is
+  // currently queued: stop before the startup root check (or any other AT
+  // traffic) and do not mark that check as completed.
+  if (httpstest::authorizationBarrierActive()) {
+    st.authBarrierTripped = true;
+    st.lastHttpStatus = -1;
+    st.lastErrorClass = "AUTH_BARRIER";
+    st.lastReason =
+        "experimental authorized HTTP header left an UNVERIFIED modem USERDATA "
+        "state (cleanup undocumented, AT+HTTPTERM unverified); tracking STOPPED";
+    reportStage(onStage, ctx, st.lastReason.c_str());
+    emitEvent(cfg, eventlog::Kind::Recovery, now(), 0, /*coalescable=*/true,
+              -1.0, "auth_barrier");
+    return Step::AuthBlocked;
+  }
+
   // --- 1) Bounded AT handshake (once) --------------------------------------
   if (!st.handshakeOk) {
     if (!handshake(at, cfg, onStage, ctx)) {
@@ -234,6 +413,21 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   // send gate only decides when a QUEUED record is transmitted. A sample is also
   // ALWAYS taken while the first anchor is still being assembled.
   const uint32_t nowMs = now();
+
+  // --- HEALTH REPORT (P3, DEFAULT OFF) -------------------------------------
+  // Byte-identical when disabled. `positionBusy` is conservative: ANY queued
+  // record (or a due send) keeps the position path first; the scheduler may
+  // override after its bounded (2 min) deferral.
+  if (cfg.healthReportEnabled) {
+    const bool positionBusy = (st.queue.count > 0);
+    if (healthTick(at, now, cfg, st, positionBusy, onStage, ctx) ==
+        HealthTickOutcome::Desynced) {
+      st.lastErrorClass = "AT_DESYNC";
+      emitEvent(cfg, eventlog::Kind::Desync, now(), 0, /*coalescable=*/true,
+                -1.0, "health report desync");
+      return Step::Desynced;
+    }
+  }
 
   // --- HEALTH: a position-RECORD-INDEPENDENT status line (never a fake position).
   // It states WHICH layer blocks (GNSS no-fix / quality / anchor / network / TLS /
@@ -418,6 +612,33 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     st.goodSamples += gr.goodAcceptedCount;
     st.fairSamples += gr.fairAcceptedCount;
     st.rejectedSamples += gr.qualityRejected;
+
+    // Keep the LAST PARSED measurement's quality/validity SEPARATE from the
+    // accepted-fix time. A rejected/unmatched measurement updates these fields
+    // (so the health snapshot can explain the blocker) but never `lastFixEpoch`.
+    if (gr.lastMeas.attempted || gr.qualityAcceptedCount > 0u ||
+        gr.qualityRejected > 0u) {
+      st.lastFixModeValid = gr.lastMeas.fixModeValid;
+      st.lastFixMode = gr.lastFixMode;
+      st.lastSatsValid = gr.lastMeas.satsValid;
+      st.lastSats = gr.lastSats;
+      st.lastHdopValid = gr.lastMeas.hdopValid;
+      st.lastHdop = gr.lastHdop;
+      st.lastPdopValid = gr.lastMeas.pdopValid;
+      st.lastPdop = gr.lastPdop;
+      if (gr.qualityAcceptedCount > 0u) {
+        st.lastQualityValid = true;
+        st.lastQualityClass = (gr.goodAcceptedCount > 0u) ? 0 : 1;
+      } else if (gr.qualityRejected > 0u) {
+        st.lastQualityValid = true;
+        st.lastQualityClass = 2;
+      } else {
+        // Parsed but neither accepted nor quality-rejected (unmatched/duplicate):
+        // the fields stay valid, the quality LABEL does not.
+        st.lastQualityValid = false;
+        st.lastQualityClass = -1;
+      }
+    }
 
     // --- PERSISTENT EVENT LOG: GNSS / QUALITY state --------------------------
     // A NO-FIX or a REJECTED state is re-emitted EVERY cycle so the log COALESCES
@@ -1140,6 +1361,27 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       st.lastNetOutcome = netrecovery::outcomeText(nr.outcome);
       st.lastNetStage = netrecovery::stageText(nr.failedStage);
       st.lastNetReason = nr.reason;
+      // OBSERVATION of a REAL bounded verification (never the cached netReady):
+      // only an outcome that was actually MEASURED becomes Yes/No. An
+      // inconclusive/transient/desynced round stays Unknown and is never
+      // reported as "no network".
+      st.hasNetObservation = true;
+      st.lastNetObservationMs = now();
+      st.lastNetObservedReady = (nr.outcome == netrecovery::Outcome::Ready);
+      switch (nr.outcome) {
+        case netrecovery::Outcome::Ready:
+        case netrecovery::Outcome::SimNotReady:
+        case netrecovery::Outcome::NotRegistered:
+        case netrecovery::Outcome::AttachFailed:
+        case netrecovery::Outcome::NoPdpDefined:
+        case netrecovery::Outcome::ActivationFailed:
+          st.lastNetObservationKnown = true;
+          break;
+        default:
+          st.lastNetObservationKnown = false;  // NotAttempted/CommandRejected/
+                                               // BoundedRound/Desynced
+          break;
+      }
       if (at.desynchronized() || nr.desynced) {
         st.desynced = true;
         st.lastErrorClass = "AT_DESYNC";
@@ -1205,6 +1447,13 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
 
       tlsctx::Result tr;
       tlsctx::runProvision(at, tp, tr, onStage, ctx);
+      // OBSERVATION of a REAL provisioning/verification run. A failure or a
+      // partial run is NOT proof that TLS is invalid, so only a COMPLETED
+      // verification is definitive (Yes); everything else stays Unknown.
+      st.hasTlsObservation = true;
+      st.lastTlsObservationMs = now();
+      st.lastTlsObservedVerified = tr.contextVerified && !tr.desynced;
+      st.lastTlsObservationKnown = tr.contextVerified && !tr.desynced;
       if (at.desynchronized() || tr.desynced) {
         st.desynced = true;
         st.lastReason = "AT channel desynchronised during TLS provisioning";
@@ -1311,20 +1560,44 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
 
     posreport::Result pr;
     posreport::run(at, po, fx, tp.epoch, pr, onStage, ctx);
-    st.lastSendMs = sendStartMs;  // the send gate measures from the attempt
-    st.hasSent = true;
-    // MEASURED send duration: the capacity the record budget must respect.
-    st.lastSendDurationMs = trackpolicy::elapsedMs(now(), sendStartMs);
-    if (st.lastSendDurationMs > st.maxSendDurationMs) {
-      st.maxSendDurationMs = st.lastSendDurationMs;
+    // Preserve the existing accounting for every real send attempt, including
+    // transport failures/desyncs. A pre-existing authorization barrier returns
+    // before transmission, so it must not fabricate an attempt or timestamp.
+    if (!pr.blockedByAuthBarrier) {
+      st.lastSendMs = sendStartMs;  // the send gate measures from the attempt
+      st.hasSent = true;
+      // MEASURED send duration: the capacity the record budget must respect.
+      st.lastSendDurationMs = trackpolicy::elapsedMs(now(), sendStartMs);
+      if (st.lastSendDurationMs > st.maxSendDurationMs) {
+        st.maxSendDurationMs = st.lastSendDurationMs;
+      }
+      ++st.attemptCount;
+      st.lastSentWasFilteredAnchor = tp.filteredAnchor;
     }
-    ++st.attemptCount;
-    st.lastSentWasFilteredAnchor = tp.filteredAnchor;
 
     if (at.desynchronized() || pr.desynced) {
       st.desynced = true;
       st.lastReason = "AT channel desynchronised while sending the position";
       return Step::Desynced;
+    }
+
+    // EXPERIMENTAL authorized-HTTP blocker: the transport refused the request
+    // because an earlier experimental USERDATA header may still be installed and
+    // its removal is NOT documented/verified. This is NOT a network failure --
+    // retrying would loop forever against a transport that must refuse -- so it
+    // is reported as a terminal blocker and the record stays queued.
+    if (pr.blockedByAuthBarrier) {
+      st.authBarrierTripped = true;
+      st.lastHttpStatus = -1;
+      st.lastErrorClass = "AUTH_BARRIER";
+      st.lastReason =
+          "experimental authorized HTTP header left an UNVERIFIED modem USERDATA "
+          "state (cleanup undocumented, AT+HTTPTERM unverified); sending STOPPED "
+          "-- not a network retry, queued records are kept";
+      reportStage(onStage, ctx, st.lastReason.c_str());
+      emitEvent(cfg, eventlog::Kind::Recovery, now(), 0, /*coalescable=*/true,
+                -1.0, "auth_barrier");
+      return Step::AuthBlocked;
     }
 
     st.lastHttpStatus = pr.parsed ? pr.status : -1;
@@ -1515,6 +1788,25 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
             trackpolicy::backoffMs(cfg.backoffBaseMs, cfg.backoffCapMs,
                                    st.consecutiveFailures);
         break;
+      case Step::AuthBlocked: {
+        // TERMINAL, EXPLICIT: an unverified header state is not a link fault, so
+        // no network backoff and no desync recovery apply. The loop stops and
+        // says why; the head record was never popped, so the queue is intact.
+        st.authBarrierTripped = true;
+        if (st.lastErrorClass.empty()) {
+          st.lastErrorClass = "AUTH_BARRIER";
+        }
+        if (st.lastReason.empty()) {
+          st.lastReason =
+              "experimental authorized HTTP header left an UNVERIFIED modem "
+              "USERDATA state; tracking STOPPED -- an explicit blocker, not a "
+              "network retry";
+        }
+        reportStage(onStage, ctx, st.lastReason.c_str());
+        emitEvent(cfg, eventlog::Kind::Recovery, now(), 0,
+                  /*coalescable=*/true, -1.0, "auth_barrier_stop");
+        return;  // no retry storm, no reboot loop, queued records preserved
+      }
       case Step::Desynced: {
         // UNATTENDED TRACKING: a latched channel must not become a SILENT death.
         // Only BOUNDED, SAFE recovery is attempted: the stale input is DRAINED and

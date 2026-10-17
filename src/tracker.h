@@ -7,6 +7,8 @@
 #include "at_client.h"
 #include "event_log.h"
 #include "gnss_time.h"
+#include "health_schedule.h"
+#include "health_send.h"
 #include "net_recovery.h"
 #include "track_policy.h"
 
@@ -249,6 +251,19 @@ struct Config {
   // ONE startup web-root check (never repeated per send).
   bool rootCheckAtStartup = true;
 
+  // --- HEALTH REPORT integration (P3) ---------------------------------------
+  // DEFAULT OFF. When false the whole health path is skipped: no extra AT
+  // traffic, no clock read and no state change -- the existing tracking flow is
+  // byte-identical. `healthPlan` ships EMPTY (and therefore NotConfigured) until
+  // a verified endpoint and device authentication exist.
+  bool healthReportEnabled = false;
+  std::string healthFirmware;      // short build stamp for the snapshot
+  healthsend::Plan healthPlan;     // endpoint/allowlist; empty by default
+  // TEST SEAM ONLY. Production leaves this nullptr, so the health transport is
+  // Blocked (secure device authentication is not implemented).
+  healthsend::TransportFn healthTransport = nullptr;
+  void* healthTransportCtx = nullptr;
+
   // Shared command timeouts / retries (bounded in AtClient).
   uint32_t commandTimeoutMs = 5000;
   uint32_t powerTimeoutMs = 15000;
@@ -272,7 +287,21 @@ struct Status {
   bool haveReference = false;   // a running UTC reference exists
   uint32_t refEpoch = 0;        // UTC epoch captured at refMs
   uint32_t refMs = 0;
-  uint32_t lastFixEpoch = 0;    // epoch of the most recent accepted fix
+  uint32_t lastFixEpoch = 0;    // epoch of the most recent ACCEPTED fix
+
+  // Last PARSED measurement's quality/validity (coordinate-free). A rejected or
+  // unmatched measurement updates these fields, but NEVER `lastFixEpoch`: the
+  // accepted-fix time and the last-seen measurement are separate facts.
+  bool   lastFixModeValid = false;
+  int    lastFixMode = -1;
+  bool   lastSatsValid = false;
+  int    lastSats = -1;
+  bool   lastHdopValid = false;
+  double lastHdop = -1.0;
+  bool   lastPdopValid = false;
+  double lastPdop = -1.0;
+  bool   lastQualityValid = false;
+  int    lastQualityClass = -1;  // 0 Good, 1 Fair, 2 Rejected; -1 none
 
   uint32_t lastSendMs = 0;      // start of the most recent send ATTEMPT
   bool hasSent = false;
@@ -470,10 +499,49 @@ struct Status {
   std::string lastNetOutcome;          // "READY" / "NO_PDP_DEFINED" / ...
   std::string lastNetReason;           // short; NEVER an APN value
   std::string lastNetStage;            // SIM / registration / attach / PDP
+  bool     hasNetObservation = false;  // a real link check/transport result exists
+  bool     lastNetObservedReady = false;
+  bool     lastNetObservationKnown = false;  // the run gave a DEFINITIVE verdict
+  uint32_t lastNetObservationMs = 0;   // monotonic observation time (0 is valid)
+
+  // --- TLS observation (not merely a cached configuration flag) ------------
+  bool     hasTlsObservation = false;  // provisioning/verification actually ran
+  bool     lastTlsObservedVerified = false;
+  bool     lastTlsObservationKnown = false;  // a COMPLETED verification is the
+                                             // only definitive verdict
+  uint32_t lastTlsObservationMs = 0;   // monotonic observation time (0 is valid)
+
+  // --- Health-report transport accounting (separate from position) ---------
+  uint32_t healthReportAttempts = 0;
+  uint32_t healthReportSuccesses = 0;
+  uint32_t healthReportFailures = 0;
+  uint8_t  healthReportConsecutiveFailures = 0;
+  bool     hasHealthReportAttempt = false;
+  bool     hasHealthReportSuccess = false;
+  uint32_t lastHealthReportAttemptMs = 0;
+  uint32_t lastHealthReportSuccessMs = 0;
+  int      lastHealthReportHttpStatus = -1;
+  std::string healthReportState;       // pending/ok/fail/wait_utc/wait_tls/...
 
   // --- Bounded DESYNC recovery (unattended tracking) -----------------------
   uint8_t  desyncRecoveries = 0;       // bounded rounds already attempted
   bool     desyncRecoveryExhausted = false;  // all rounds failed: reported stop
+
+  // --- EXPERIMENTAL authorized-HTTP blocker --------------------------------
+  // An experimental USERDATA header was applied and its cleanup is NOT
+  // documented/verified. Sending STOPS with an explicit reason (a terminal
+  // blocker, NOT a network failure) and the queued records are preserved.
+  bool     authBarrierTripped = false;
+
+  // --- HEALTH scheduling state (P3; separate from the position counters) ----
+  std::string healthChangeKey;     // last meaningful health signature
+  uint32_t healthLastChangeMs = 0; // when that signature last changed
+  bool     healthHasChange = false; // ...and only then is the time meaningful
+  uint32_t healthDeferSinceMs = 0; // position-priority deferral start
+  bool     healthHasDefer = false; // ...only when a deferral was started
+  // Bounded retry gate for a BLOCKED/unprepared health path (no attempt was made,
+  // so the scheduler's attempt-based backoff must not be charged).
+  uint32_t healthBlockedUntilMs = 0;
 
   // --- Diagnostics that make an outage explainable (all coordinate-free) ----
   uint32_t lastHttpEpoch = 0;          // UTC of the last ACCEPTED send (0 = none)
@@ -492,6 +560,8 @@ enum class Step {
   BackoffWait,     // a network failure occurred; back off before retrying
   NotReady,        // handshake/TLS/clock/root/network not ready; retry later
   Desynced,        // AT channel lost sync -> bounded recovery, else run() stops
+  AuthBlocked,     // an experimental USERDATA header left an UNVERIFIED modem
+                   // state: STOP (no retry storm) and keep the queued records
 };
 
 using StageFn = void (*)(void* ctx, const char* stage);

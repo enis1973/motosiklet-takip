@@ -25,6 +25,9 @@
 //     refused WITHOUT transmitting anything, until the device is restarted.
 //   * A quiet line reduces the risk but is NOT proof of synchronisation, so
 //     silence is never treated as the only guarantee that the channel is in sync.
+//   * A command that carries a SECRET argument can only be sent through
+//     sendSecret(): the secret still goes out on the wire byte for byte, but it
+//     is scrubbed from every value this client reports (response/lastError).
 //
 // This is NOT an interactive AT console. Only a fixed, hard-coded set of
 // commands is ever issued by the firmware.
@@ -56,6 +59,28 @@ class AtClient {
                           std::string& response,
                           uint32_t timeoutMs,
                           uint8_t retries = 0);
+
+  // Sends a command whose ARGUMENT IS A SECRET (for example a bearer token).
+  //
+  // The full command -- secret included -- is transmitted to the UART BYTE FOR
+  // BYTE, exactly like send() does. Only what is REPORTED differs:
+  //   * an echoed command line in `response` is cut after `echoPrefix` and the
+  //     remainder replaced with "***". A truncated/partial echo is covered
+  //     because matching is done on the NON-SECRET prefix, never on the secret;
+  //   * every occurrence of the secret -- and of any leading fragment of at
+  //     least 4 characters, which is what a mangled echo leaves behind -- is
+  //     replaced with "***" anywhere in `response` and in lastError().
+  //
+  // `echoPrefix` MUST be the non-secret beginning of `command` (including the
+  // opening quote that precedes the secret). A mismatch is refused with
+  // Status::InvalidArgument and NOTHING is transmitted, because a wrongly
+  // declared shape would otherwise leak the value it was meant to hide.
+  // Retry, timeout, busy-line and desync semantics are identical to send().
+  bool sendSecret(const char* command,
+                  const char* echoPrefix,
+                  std::string& response,
+                  uint32_t timeoutMs,
+                  uint8_t retries = 0);
 
   // Callback invoked once per complete line read by listen().
   using LineFn = void (*)(void* context, const std::string& line);
@@ -132,8 +157,36 @@ class AtClient {
   bool tryResync(uint32_t timeoutMs, uint8_t tries);
 
  private:
-  // Performs one attempt. Returns true only on a terminal "OK".
-  bool sendOnce(const char* command, std::string& response, uint32_t timeoutMs);
+  // Declared shape of a sensitive command: everything after `prefix` is secret.
+  struct SecretShape {
+    std::string prefix;
+    std::string secret;
+  };
+
+  // Validates that `command` really starts with `echoPrefix` and that a
+  // non-empty secret follows it. Returns false when the shape is unusable.
+  static bool describeSecret(const char* command, const char* echoPrefix, SecretShape& out);
+
+  // Removes the secret, its echo line and any leading fragment of it from
+  // `text`. Over-masking is intentional: the client must never report it.
+  static void scrubSecret(std::string& text, const SecretShape& shape);
+
+  // Performs one attempt WITHOUT any redaction. Returns true only on "OK".
+  bool sendOnceRaw(const char* command, std::string& response, uint32_t timeoutMs);
+
+  // One attempt; when `secret` is non-null the reported response and
+  // lastError() are scrubbed before they are handed back.
+  bool sendOnce(const char* command,
+                std::string& response,
+                uint32_t timeoutMs,
+                const SecretShape* secret);
+
+  // Shared body of send()/sendSecret().
+  bool sendImpl(const char* command,
+                std::string& response,
+                uint32_t timeoutMs,
+                uint8_t retries,
+                const SecretShape* secret);
 
   // Reads a bounded response until the FIRST terminal result, a timeout or an
   // overflow. On "OK"/terminal-error `response` holds the complete lines

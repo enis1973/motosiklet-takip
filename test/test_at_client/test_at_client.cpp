@@ -709,6 +709,172 @@ static void test_try_resync_is_bounded_when_the_modem_stays_silent() {
   TEST_ASSERT_EQUAL_UINT32(3u, (uint32_t)countOccurrences(stream.tx(), "AT\r\n"));
 }
 
+// ===========================================================================
+// Optional sensitive-command support: AtClient::sendSecret()
+//
+// The command MUST reach the UART byte for byte (that is the whole point), but
+// the secret MUST NOT come back through response or lastError(). Every value
+// below is SYNTHETIC -- no real credential exists in this file.
+//
+// The mock delivers input one byte per read(), so a line is always assembled
+// from fragments; the tests below additionally cover an echo that is TRUNCATED
+// (the modem stops mid-value), an echo that arrives in TWO PIECES, and an echo
+// that dropped the command prefix altogether.
+// ===========================================================================
+namespace {
+
+// The full command, its non-secret beginning (including the opening quote) and
+// the synthetic secret value that must never be reported.
+const char* const kSecretCmd =
+    "AT+HTTPPARA=\"USERDATA\",\"Bearer TEST-ONLY-TOKEN-0123456789\"";
+const char* const kSecretPrefix = "AT+HTTPPARA=\"USERDATA\",\"";
+const char* const kSecretValue = "Bearer TEST-ONLY-TOKEN-0123456789";
+
+// Fragments whose presence in a reported value would prove a leak.
+const char* const kLeakMarkers[] = {"TEST-ONLY", "Bearer", "0123456789"};
+
+void assertNoSecret(const std::string& text) {
+  for (const char* marker : kLeakMarkers) {
+    TEST_ASSERT_TRUE(text.find(marker) == std::string::npos);
+  }
+}
+
+}  // namespace
+
+static void test_sensitive_command_reaches_the_uart_but_is_not_reported() {
+  MockStream stream;
+  // Command echo is ON: the modem repeats the FULL command, secret included.
+  stream.answerOnWrite(std::string(kSecretCmd) + "\r\nOK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_TRUE(client.sendSecret(kSecretCmd, kSecretPrefix, response, 1000, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Ok, (int)client.lastStatus());
+
+  // The REAL command -- secret included -- went out on the wire, unchanged.
+  const std::string expectedTx = std::string(kSecretCmd) + "\r\n";
+  TEST_ASSERT_EQUAL_STRING(expectedTx.c_str(), stream.tx().c_str());
+
+  // ...but the reported response only keeps the non-secret prefix.
+  TEST_ASSERT_TRUE(response.find(kSecretPrefix) != std::string::npos);
+  TEST_ASSERT_TRUE(response.find("***") != std::string::npos);
+  assertNoSecret(response);
+  TEST_ASSERT_TRUE(client.lastError().empty());
+  TEST_ASSERT_FALSE(client.desynchronized());
+
+  // A later, ordinary command still works: the secret path changed nothing.
+  stream.answerOnWrite("+CSQ: 22,0\r\nOK\r\n");
+  std::string next;
+  TEST_ASSERT_TRUE(client.send("AT+CSQ", next, 1000, 0));
+  TEST_ASSERT_EQUAL_STRING("+CSQ: 22,0\n", next.c_str());
+}
+
+static void test_truncated_sensitive_echo_is_masked_by_the_prefix() {
+  MockStream stream;
+  // The echo STOPS in the middle of the secret (no closing quote, no tail).
+  stream.answerOnWrite("AT+HTTPPARA=\"USERDATA\",\"Bearer TEST-ONL\r\nOK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_TRUE(client.sendSecret(kSecretCmd, kSecretPrefix, response, 1000, 0));
+  assertNoSecret(response);
+  TEST_ASSERT_TRUE(response.find("***") != std::string::npos);
+}
+
+static void test_sensitive_echo_without_the_prefix_is_still_scrubbed() {
+  MockStream stream;
+  // A mangled echo: the command name is missing, only the argument remains.
+  // The prefix rule cannot match, so the literal/fragment rule must catch it.
+  stream.answerOnWrite("USERDATA,\"Bearer TEST-ONLY-TOKEN\r\nOK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_TRUE(client.sendSecret(kSecretCmd, kSecretPrefix, response, 1000, 0));
+  assertNoSecret(response);
+}
+
+static void test_fragmented_sensitive_echo_is_joined_and_masked() {
+  MockStream stream;
+  // The echo arrives in TWO PIECES ~100 ms apart (well after the command was
+  // written), so the client must join the fragments into one line and mask the
+  // whole tail -- a per-fragment match would miss the split value.
+  stream.answerOnWrite("AT+HTTPPARA=\"USERDATA\",\"");
+  stream.feedAfter(200, std::string(kSecretValue) + "\"\r\nOK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_TRUE(client.sendSecret(kSecretCmd, kSecretPrefix, response, 2000, 0));
+  assertNoSecret(response);
+  TEST_ASSERT_TRUE(response.find("***") != std::string::npos);
+}
+
+static void test_sensitive_timeout_leaks_nothing_in_the_error() {
+  MockStream stream;  // never answers
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_FALSE(client.sendSecret(kSecretCmd, kSecretPrefix, response, 100, 2));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::Timeout, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  // Neither the returned response nor the printed error may carry the value.
+  TEST_ASSERT_TRUE(response.empty());
+  assertNoSecret(client.lastError());
+  // A timeout does not retry: exactly one transmission, secret included.
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)countOccurrences(stream.tx(), "AT+HTTPPARA"));
+  TEST_ASSERT_TRUE(stream.tx().find(kSecretValue) != std::string::npos);
+}
+
+static void test_sensitive_modem_error_leaks_nothing() {
+  MockStream stream;
+  stream.answerOnWrite(std::string(kSecretCmd) + "\r\n+CME ERROR: 3\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  TEST_ASSERT_FALSE(client.sendSecret(kSecretCmd, kSecretPrefix, response, 1000, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::ModemError, (int)client.lastStatus());
+  TEST_ASSERT_FALSE(client.desynchronized());
+
+  assertNoSecret(response);
+  assertNoSecret(client.lastError());
+  TEST_ASSERT_TRUE(response.find("+CME ERROR: 3") != std::string::npos);
+}
+
+static void test_mismatched_secret_prefix_is_refused_and_nothing_is_sent() {
+  MockStream stream;
+  stream.answerOnWrite("OK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  // The declared prefix is NOT the beginning of the command: the shape would be
+  // wrong, so the client must refuse instead of transmitting a value it cannot
+  // scrub afterwards.
+  TEST_ASSERT_FALSE(client.sendSecret(kSecretCmd, "AT+WRONG=\"", response, 500, 0));
+  TEST_ASSERT_EQUAL_INT((int)at::Status::InvalidArgument, (int)client.lastStatus());
+  TEST_ASSERT_TRUE(stream.tx().empty());
+  TEST_ASSERT_TRUE(response.empty());
+  assertNoSecret(client.lastError());
+}
+
+static void test_ordinary_command_still_reports_its_full_echo() {
+  MockStream stream;
+  stream.answerOnWrite("AT+CSQ\r\n+CSQ: 22,0\r\nOK\r\n");
+
+  AtClient client(stream, mockNow, mockDelay, testLimits());
+  std::string response;
+
+  // No secret is declared, so nothing is masked: the default path is unchanged.
+  TEST_ASSERT_TRUE(client.send("AT+CSQ", response, 1000, 0));
+  TEST_ASSERT_EQUAL_STRING("AT+CSQ\n+CSQ: 22,0\n", response.c_str());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -744,6 +910,15 @@ int main(int, char**) {
   RUN_TEST(test_try_resync_recovers_after_a_timeout_and_allows_the_next_command);
   RUN_TEST(test_try_resync_rejects_a_stale_payload_and_stays_latched);
   RUN_TEST(test_try_resync_is_bounded_when_the_modem_stays_silent);
+
+  RUN_TEST(test_sensitive_command_reaches_the_uart_but_is_not_reported);
+  RUN_TEST(test_truncated_sensitive_echo_is_masked_by_the_prefix);
+  RUN_TEST(test_sensitive_echo_without_the_prefix_is_still_scrubbed);
+  RUN_TEST(test_fragmented_sensitive_echo_is_joined_and_masked);
+  RUN_TEST(test_sensitive_timeout_leaks_nothing_in_the_error);
+  RUN_TEST(test_sensitive_modem_error_leaks_nothing);
+  RUN_TEST(test_mismatched_secret_prefix_is_refused_and_nothing_is_sent);
+  RUN_TEST(test_ordinary_command_still_reports_its_full_echo);
 
   return UNITY_END();
 }

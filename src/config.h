@@ -286,6 +286,33 @@ constexpr const char* TRACK_CA_FILE_NAME     = "isrgrootx1.pem";  // ISRG Root X
 constexpr uint32_t    TRACK_GNSS_MAX_WAIT_MS = 600000;            // <= 10-minute cap
 constexpr uint32_t    TRACK_MAX_FIX_AGE_SEC  = 900;               // vs trusted UTC
 
+// Separate USERDATA diagnostic target -- INTENTIONALLY UNCONFIGURED.
+//
+// The probe measures whether USERDATA survives a request, is overwritten by the
+// next request, and whether it is still present AFTER HTTPTERM. That requires a
+// server endpoint which records the RAW request headers and does not redirect.
+// Such an endpoint is NOT verified yet, so NO target is shipped here and no
+// placeholder host is invented: with an empty URL/host (or run id 0) the probe
+// refuses BEFORE transmitting any AT/HTTP request and reports why.
+//
+// Fill BOTH values (and a non-zero run id) only after the endpoint has been
+// verified on the server; keep them consistent with each other.
+constexpr const char* USERDATA_PROBE_URL  = "";
+constexpr const char* USERDATA_PROBE_HOST = "";
+constexpr uint32_t    USERDATA_PROBE_RUN_ID = 0;  // 0 = unconfigured (refuse)
+
+// --- Health report TRANSPORT (P2) -- DEFAULT OFF and UNCONFIGURED ----------
+// The health snapshot/query is ready, but no health endpoint exists or is
+// verified. The transport therefore ships DISABLED with an EMPTY target: with
+// either state it transmits NOT ONE AT byte. Fill URL/HOST/PORT only after the
+// endpoint is verified, and do not invent a placeholder host.
+constexpr bool        HEALTH_SEND_ENABLED   = false;
+constexpr const char* HEALTH_URL            = "";
+constexpr const char* HEALTH_HOST           = "";
+constexpr int         HEALTH_PORT           = 443;  // exact match (no port = 443)
+constexpr int         HEALTH_SSLCFG_ID      = 2;    // the verified TLS context
+constexpr uint32_t    HEALTH_URC_TIMEOUT_MS = 30000;
+
 // --- Continuous, computer-independent tracker (opt-in track-loop env) --------
 // The `esp32-s3-a7670e-4g-track` environment runs `tracker::run()` FOREVER. It
 // needs NO laptop: UTC and the fix come from the module's own GNSS engine, and

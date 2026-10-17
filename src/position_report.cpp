@@ -164,6 +164,20 @@ void run(AtClient& at, const Options& opt, const gnsstime::FixSnapshot& fix,
   out = Result();
   out.ran = true;
 
+  // Fail closed: an EXPERIMENTAL authorized request applied an HTTP USERDATA
+  // header and the A76XX manual documents no clearing/overwriting method
+  // (AT+HTTPTERM's effect is unverified). Sending a request could carry that
+  // header to ANOTHER target, so NOTHING is transmitted here. The normal
+  // tracking path never enables the experimental mode, so this guard is inert
+  // unless that path was explicitly used.
+  if (httpstest::authorizationBarrierActive()) {
+    out.blockedByAuthBarrier = true;
+    out.reason =
+        "blocked: an experimental authorized request applied an HTTP USERDATA "
+        "header whose removal is not documented/verified; NO request was sent";
+    return;
+  }
+
   // --- 1) WEB ROOT reachability: must be HTTP 200 (unless already confirmed) -
   // The continuous tracker checks reachability ONCE at startup and then passes
   // requireRootOk=false, so the web root is NOT re-fetched before every send.

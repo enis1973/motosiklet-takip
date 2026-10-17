@@ -68,6 +68,9 @@ struct Options {
 
 struct Result {
   bool ran = false;
+  // Fail-closed: an authorized HTTP request installed a USERDATA header whose
+  // removal is undocumented/unverified, so NO request was sent here.
+  bool blockedByAuthBarrier = false;
   bool reachable = false;   // the server WEB ROOT answered HTTP 200
   int rootStatus = -1;      // HTTP status of the web-root GET (-1 = none)
   bool urlBuilt = false;    // a VALID ingest URL was built (nothing sent yet)

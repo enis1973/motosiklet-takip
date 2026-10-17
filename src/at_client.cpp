@@ -52,6 +52,56 @@ bool isErrorLine(const std::string& line) {
          line.compare(0, 10, "+CMS ERROR") == 0;
 }
 
+// --- Secret scrubbing -------------------------------------------------------
+// A command whose argument is a secret (a bearer token, for example) may still
+// be echoed by the modem. The echo is reported back inside `response`, so every
+// reported value is scrubbed BEFORE it leaves the client. The replacement is a
+// fixed marker: length and content must not be recoverable from the output.
+constexpr char kSecretMask[] = "***";
+
+// Minimum length of a leading fragment of the secret that is scrubbed even when
+// the modem did NOT echo the command prefix -- a mangled/truncated echo can
+// leave only a few bytes behind. Deliberately small: over-masking a response is
+// harmless, leaking a credential is not.
+constexpr size_t kPartialLeakMin = 4;
+
+void replaceAll(std::string& text, const std::string& needle, const char* replacement) {
+  if (needle.empty()) {
+    return;
+  }
+  const std::string repl(replacement);
+  size_t pos = 0;
+  while ((pos = text.find(needle, pos)) != std::string::npos) {
+    text.replace(pos, needle.size(), repl);
+    pos += repl.size();
+  }
+}
+
+// Replaces the tail of every line that STARTS with the NON-SECRET prefix.
+// Matching on the prefix (never on the secret) is what makes a TRUNCATED echo
+// safe: any echo that carries secret bytes also carries the whole prefix.
+void maskEchoLines(std::string& text, const std::string& prefix) {
+  if (prefix.empty()) {
+    return;
+  }
+  size_t start = 0;
+  while (start < text.size()) {
+    const size_t nl = text.find('\n', start);
+    const size_t lineEnd = (nl == std::string::npos) ? text.size() : nl;
+    const std::string line = trim(text.substr(start, lineEnd - start));
+    if (line.size() >= prefix.size() && line.compare(0, prefix.size(), prefix) == 0) {
+      const std::string masked = prefix + kSecretMask;
+      text.replace(start, lineEnd - start, masked);
+      start += masked.size();
+    } else {
+      start = lineEnd + 1;
+    }
+    if (nl == std::string::npos) {
+      break;
+    }
+  }
+}
+
 // A resync is trusted ONLY when the answer to our fixed "AT" carries no payload:
 // either an empty response (echo off) or one whose every non-empty line is
 // exactly the echoed "AT". A preceding payload line (e.g. a late
@@ -234,7 +284,7 @@ at::Status AtClient::readResponse(std::string& response, uint32_t timeoutMs) {
   return at::Status::Timeout;
 }
 
-bool AtClient::sendOnce(const char* command, std::string& response, uint32_t timeoutMs) {
+bool AtClient::sendOnceRaw(const char* command, std::string& response, uint32_t timeoutMs) {
   response.clear();
 
   // --- Phase 1: prove the line is quiet ------------------------------------
@@ -296,10 +346,62 @@ bool AtClient::sendOnce(const char* command, std::string& response, uint32_t tim
   }
 }
 
-bool AtClient::send(const char* command,
-                    std::string& response,
-                    uint32_t timeoutMs,
-                    uint8_t retries) {
+bool AtClient::describeSecret(const char* command, const char* echoPrefix, SecretShape& out) {
+  out.prefix.clear();
+  out.secret.clear();
+  if (command == nullptr || echoPrefix == nullptr) {
+    return false;
+  }
+  const std::string cmd(command);
+  const std::string prefix(echoPrefix);
+  if (prefix.empty() || cmd.size() <= prefix.size()) {
+    return false;
+  }
+  if (cmd.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  out.prefix = prefix;
+  out.secret = cmd.substr(prefix.size());
+  return true;
+}
+
+void AtClient::scrubSecret(std::string& text, const SecretShape& shape) {
+  if (text.empty() || shape.prefix.empty() || shape.secret.empty()) {
+    return;
+  }
+  // 1) Drop the whole tail of any echoed command line.
+  maskEchoLines(text, shape.prefix);
+
+  // 2) Drop the literal value, and every leading fragment of it that a broken
+  //    echo could have left behind. Longest first; over-masking is accepted.
+  if (shape.secret.size() <= kPartialLeakMin) {
+    replaceAll(text, shape.secret, kSecretMask);
+    return;
+  }
+  for (size_t n = shape.secret.size(); n >= kPartialLeakMin; --n) {
+    replaceAll(text, shape.secret.substr(0, n), kSecretMask);
+  }
+}
+
+bool AtClient::sendOnce(const char* command,
+                        std::string& response,
+                        uint32_t timeoutMs,
+                        const SecretShape* secret) {
+  const bool ok = sendOnceRaw(command, response, timeoutMs);
+  if (secret != nullptr) {
+    // Scrub BOTH reported values: a response is returned to the caller and an
+    // error is printed by the diagnostic layer, so either one could leak.
+    scrubSecret(response, *secret);
+    scrubSecret(_lastError, *secret);
+  }
+  return ok;
+}
+
+bool AtClient::sendImpl(const char* command,
+                        std::string& response,
+                        uint32_t timeoutMs,
+                        uint8_t retries,
+                        const SecretShape* secret) {
   // Fail closed: once synchronisation is lost, NOTHING is transmitted. This is
   // what prevents a late answer from a previous command from being reported as
   // this command's result (it can therefore never produce a PASS).
@@ -329,7 +431,7 @@ bool AtClient::send(const char* command,
 
   std::string resp;
   for (uint16_t attempt = 0; attempt < attempts; ++attempt) {
-    if (sendOnce(command, resp, timeoutMs)) {
+    if (sendOnce(command, resp, timeoutMs, secret)) {
       response = resp;
       return true;
     }
@@ -356,6 +458,32 @@ bool AtClient::send(const char* command,
 
   response = resp;
   return false;
+}
+
+bool AtClient::send(const char* command,
+                    std::string& response,
+                    uint32_t timeoutMs,
+                    uint8_t retries) {
+  return sendImpl(command, response, timeoutMs, retries, nullptr);
+}
+
+bool AtClient::sendSecret(const char* command,
+                          const char* echoPrefix,
+                          std::string& response,
+                          uint32_t timeoutMs,
+                          uint8_t retries) {
+  SecretShape shape;
+  if (!describeSecret(command, echoPrefix, shape)) {
+    // Fail closed: a shape that does not match would leave the secret visible in
+    // a log path, so NOTHING is transmitted.
+    response.clear();
+    _lastStatus = at::Status::InvalidArgument;
+    _lastError =
+        "sensitive command refused: the declared non-secret prefix does not "
+        "match the command; nothing was transmitted";
+    return false;
+  }
+  return sendImpl(command, response, timeoutMs, retries, &shape);
 }
 
 bool AtClient::sendDataAfterPrompt(const char* command,
@@ -683,7 +811,7 @@ bool AtClient::tryResync(uint32_t timeoutMs, uint8_t tries) {
     std::string response;
     // sendOnce() drains stale input (bounded) BEFORE transmitting, and sends
     // ONLY the fixed "AT". It never transmits data or coordinates.
-    if (sendOnce("AT", response, timeoutMs) && isCleanAtAck(response)) {
+    if (sendOnceRaw("AT", response, timeoutMs) && isCleanAtAck(response)) {
       _desynced = false;  // the link answered OUR command cleanly -> re-verified
       _lastStatus = at::Status::Ok;
       _lastError.clear();

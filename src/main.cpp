@@ -54,6 +54,7 @@
 #include "config.h"
 #include "diagnostics.h"
 #include "https_test.h"
+#include "probe_boot.h"
 #include "userdata_probe.h"
 #include "isrg_root_x1_pem.h"
 #include "isrg_root_x2_pem.h"
@@ -641,9 +642,71 @@ static void runUserdataProbe() {
     return;
   }
 
+  // PREPARATION FIRST (fail-closed): trusted GNSS UTC -> verified TLS context 2
+  // (clock set from that UTC, existing CA reused, TLS1.2/authmode=1/SNI=1/
+  // ignorelocaltime=0 re-read and confirmed) -> attached + active PDP. ONLY when
+  // every precondition holds may the R0..R3 sequence touch USERDATA/HTTPACTION.
+  probeboot::Plan bp;
+  bp.probe = plan;
+  // EXPLICIT sequence choice (never implicit): see appcfg::USERDATA_PROBE_BASELINE_ONLY.
+  bp.probe.sequence = appcfg::USERDATA_PROBE_BASELINE_ONLY
+                          ? userdataprobe::Sequence::BaselineOnly
+                          : userdataprobe::Sequence::Full;
+  bp.budgetMs = appcfg::USERDATA_PROBE_BUDGET_MS;
+  bp.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+
+  bp.gnss.maxWaitMs = appcfg::TRACK_GNSS_MAX_WAIT_MS;
+  bp.gnss.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  bp.gnss.powerTimeoutMs = appcfg::AT_TIMEOUT_POWER_MS;
+  bp.gnss.readyWaitMs = appcfg::GNSS_READY_WAIT_MS;
+  bp.gnss.offConfirmWaitMs = appcfg::GNSS_POWEROFF_CONFIRM_MS;
+  bp.gnss.probeTimeoutMs = appcfg::GNSS_READY_PROBE_TIMEOUT_MS;
+  bp.gnss.maxProbeRounds = appcfg::GNSS_READY_MAX_PROBES;
+  bp.gnss.maxOffConfirmAttempts = appcfg::GNSS_POWEROFF_MAX_TRIES;
+  bp.gnss.allowRecovery = appcfg::GNSS_RECOVERY_ALLOWED;
+  bp.gnss.retries = 1;
+  bp.gnss.captureFix = false;  // UTC only: the probe needs no position
+
+  bp.tls.contextId = appcfg::TRACK_SSLCFG_ID;
+  bp.tls.caFileName = appcfg::TRACK_CA_FILE_NAME;
+  bp.tls.caPem = tlsctx::kIsrgRootX1Pem;
+  bp.tls.caPemLen = tlsctx::kIsrgRootX1PemLen;
+  bp.tls.commandTimeoutMs = appcfg::AT_TIMEOUT_CMD_MS;
+  bp.tls.promptTimeoutMs = appcfg::HTTPS_TEST_PROMPT_TIMEOUT_MS;
+  bp.tls.certDownTimeoutMs = appcfg::HTTPS_TEST_CCERTDOWN_TIMEOUT_MS;
+  bp.tls.retries = 1;
+
   atModem.begin();
-  userdataprobe::Result r;
-  userdataprobe::run(atModem, plan, r, probeStage, nullptr);
+  probeboot::Result br;
+  probeboot::run(atModem, nowMs, delayMs, bp, br, probeStage, nullptr);
+
+  logger::section("USERDATA probe BOOT PREPARATION (fail-closed)");
+  Serial.print(F("  sequence (R0-only vs full R0-R3) : "));
+  Serial.println(br.probeRan ? (appcfg::USERDATA_PROBE_BASELINE_ONLY
+                                   ? F("BaselineOnly (headerless R0)")
+                                   : F("Full R0->R1->R2->R3"))
+                             : F("not started"));
+  Serial.print(F("  AT handshake / trusted GNSS UTC : "));
+  Serial.print(br.handshakeOk ? F("OK") : F("FAILED"));
+  Serial.print(F(" / "));
+  Serial.println(br.gnssOk ? F("OK") : F("NOT available"));
+  Serial.print(F("  clock verified / CA             : "));
+  Serial.print(br.clockOk ? F("OK") : F("NOT verified"));
+  Serial.print(F(" / "));
+  Serial.print(br.caOk ? F("OK") : F("NOT ready"));
+  Serial.println(br.caReused ? F("  (existing CA reused)") : F("  (CA written)"));
+  Serial.print(F("  TLS context / PDP               : "));
+  Serial.print(br.contextOk ? F("verified") : F("NOT verified"));
+  Serial.print(F(" / "));
+  Serial.println(br.pdpOk ? F("attached+active") : F("NOT ready"));
+  Serial.print(F("  preparation stop reason         : "));
+  Serial.println(br.reason.empty() ? "none" : br.reason.c_str());
+  if (br.state != probeboot::Result::State::ProbeRan) {
+    logger::note("STOPPED BEFORE ANY USERDATA/HTTPACTION: a precondition is missing.");
+    Serial.println();
+    return;
+  }
+  const userdataprobe::Result& r = br.probe;
 
   logger::section("USERDATA probe result (synthetic headers only)");
   Serial.print(F("  AT handshake / preconditions : "));

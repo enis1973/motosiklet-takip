@@ -77,6 +77,11 @@ struct Result {
   bool sent = false;        // AT+HTTPACTION for the ingest GET was accepted
   bool parsed = false;      // the ingest +HTTPACTION line carried a usable status
   int status = -1;          // HTTP status of the ingest GET (-1 = none)
+  // TRANSPORT vs CODE, kept APART: an A76XX SSL/HTTP module error (e.g. 715
+  // handshake, 710 session) is NOT an HTTP answer from the server. This flag
+  // records that separate fact so a caller can classify the failure as TLS
+  // without decrypting `status`; `status` always carries the RAW code.
+  bool tlsTransportFailed = false;
   bool desynced = false;    // lost sync: nothing further was sent
   std::string reason;
 };

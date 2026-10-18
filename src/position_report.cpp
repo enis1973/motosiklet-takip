@@ -239,6 +239,10 @@ void run(AtClient& at, const Options& opt, const gnsstime::FixSnapshot& fix,
     out.sent = pr.actionAccepted;
     out.parsed = pr.parsed;
     out.status = pr.parsed ? pr.status : -1;
+    // The transport's OWN verdict travels alongside the raw code (a 7xx module
+    // error is a TLS failure, never an HTTP status). The caller keeps the two
+    // facts apart instead of re-deriving one from the other.
+    out.tlsTransportFailed = (pr.tlsTransport == httpstest::Outcome::Fail);
     if (out.desynced) {
       out.reason = "the AT channel lost sync while sending the position";
       return;

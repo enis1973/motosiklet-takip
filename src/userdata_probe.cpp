@@ -76,12 +76,20 @@ bool action(AtClient& at, const Plan& plan, Exchange& out) {
   return out.parsed;
 }
 
+// The REAL probe endpoint answers 200 only. Anything else -- 503 from a proxy,
+// a 7xx module/TLS error (710/715), a 4xx -- or a result that could not be
+// parsed at all is a FAILED exchange: the sequence must stop THERE, before
+// another USERDATA header is written.
+constexpr int kSuccessStatus = 200;
+
 bool exchange(AtClient& at, const Plan& plan, unsigned stepNo,
               char headerMarker, Exchange& out) {
   if (headerMarker != '\0' && !setSyntheticHeader(at, plan, headerMarker, out)) {
     return false;
   }
-  return setUrl(at, plan, stepNo, out) && action(at, plan, out);
+  if (!setUrl(at, plan, stepNo, out)) return false;
+  if (!action(at, plan, out)) return false;
+  return out.status == kSuccessStatus;
 }
 
 bool init(AtClient& at, const Plan& plan) {
@@ -171,21 +179,70 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
   }
   out.preconditionsOk = true;
 
+  // Which step stopped the sequence. Reported explicitly, because an accepted
+  // AT+HTTPTERM is best-effort cleanup and is NOT evidence for anything.
+  const char* failedAt = "";
+  int failedStatus = -1;
+  bool requestFailed = false;
+
   stage(onStage, ctx, "R0 baseline: no USERDATA");
+  failedAt = "the first HTTPINIT";
   out.firstInitOk = init(at, plan);
-  if (!out.firstInitOk || !exchange(at, plan, 0, '\0', out.baseline)) goto fail;
+  if (!out.firstInitOk) goto fail;
+  failedAt = "R0 (step=0)";
+  requestFailed = true;
+  if (!exchange(at, plan, 0, '\0', out.baseline)) {
+    failedStatus = out.baseline.status;
+    goto fail;
+  }
+  if (plan.sequence == Sequence::BaselineOnly) {
+    // EXACTLY ONE request, and it carries NO USERDATA header: the R1/R2/R3 steps
+    // (which WRITE synthetic headers) are never reached in this mode.
+    failedAt = "the final HTTPTERM";
+    requestFailed = false;
+    out.firstTermOk = term(at, plan);
+    if (!out.firstTermOk) goto fail;
+    // Reached only after R0 answered 200 AND HTTPTERM was confirmed.
+    out.completed = true;
+    out.reason =
+        "baseline-only probe complete: ONE headerless request (step=0) answered "
+        "HTTP 200, no USERDATA header was written; interpret only the server "
+        "evidence";
+    return;
+  }
+
   stage(onStage, ctx, "R1 apply synthetic A");
-  if (!exchange(at, plan, 1, 'A', out.appliedA)) goto fail;
+  failedAt = "R1 (step=1, synthetic A)";
+  requestFailed = true;
+  if (!exchange(at, plan, 1, 'A', out.appliedA)) {
+    failedStatus = out.appliedA.status;
+    goto fail;
+  }
   stage(onStage, ctx, "R2 overwrite with synthetic B");
-  if (!exchange(at, plan, 2, 'B', out.overwrittenB)) goto fail;
+  failedAt = "R2 (step=2, synthetic B)";
+  requestFailed = true;
+  if (!exchange(at, plan, 2, 'B', out.overwrittenB)) {
+    failedStatus = out.overwrittenB.status;
+    goto fail;
+  }
 
   stage(onStage, ctx, "HTTPTERM then HTTPINIT");
+  failedAt = "the first HTTPTERM";
+  requestFailed = false;
   out.firstTermOk = term(at, plan);
   if (!out.firstTermOk) goto fail;
+  failedAt = "the second HTTPINIT";
   out.secondInitOk = init(at, plan);
   if (!out.secondInitOk) goto fail;
   stage(onStage, ctx, "R3 after HTTPTERM: no USERDATA");
-  if (!exchange(at, plan, 3, '\0', out.afterTerm)) goto fail;
+  failedAt = "R3 (step=3)";
+  requestFailed = true;
+  if (!exchange(at, plan, 3, '\0', out.afterTerm)) {
+    failedStatus = out.afterTerm.status;
+    goto fail;
+  }
+  failedAt = "the second HTTPTERM";
+  requestFailed = false;
   out.secondTermOk = term(at, plan);
   if (!out.secondTermOk) goto fail;
 
@@ -199,8 +256,24 @@ fail:
     if (out.secondInitOk) out.secondTermOk = term(at, plan);
     else if (out.firstInitOk) out.firstTermOk = term(at, plan);
   }
-  out.reason = out.desynced ? "probe stopped: AT channel desynchronised"
-                            : "probe stopped before all four requests completed";
+  if (out.desynced) {
+    out.reason = "probe stopped: AT channel desynchronised";
+    return;
+  }
+  std::string stopped = std::string("probe stopped at ") + failedAt;
+  if (!requestFailed) {
+    stopped += ": the AT command did not complete";
+  } else if (failedStatus >= 0) {
+    stopped += ": the request returned HTTP " + std::to_string(failedStatus) +
+               " (only 200 counts as success), so no further USERDATA header "
+               "was written";
+  } else {
+    stopped +=
+        ": no parseable +HTTPACTION result (only 200 counts as success), so no "
+        "further USERDATA header was written";
+  }
+  stopped += "; the HTTPTERM above is best-effort and is NOT proof of cleanup";
+  out.reason = stopped;
 }
 
 }  // namespace userdataprobe

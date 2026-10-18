@@ -1676,6 +1676,14 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
       // DROPPED -- it is never assumed to hold after a link-level failure.
       st.netReady = false;
       st.lastErrorClass = "NETWORK";
+    } else if (pr.tlsTransportFailed) {
+      // The module's OWN TLS/SSL error (e.g. A76XX 715 handshake, 710 session) is
+      // kept as TLS: it is NOT an HTTP answer from the server and must never be
+      // filed as one. ONLY the class changes here -- netReady is NOT dropped (a
+      // TLS fault alone triggers no link re-verification), no PDP/GNSS reset and
+      // no extra recovery is added, the record stays queued and the same bounded
+      // backoff applies.
+      st.lastErrorClass = "TLS";
     } else {
       st.lastErrorClass = "HTTP";
     }
@@ -1697,12 +1705,17 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                   static_cast<unsigned>(st.queue.count));
     reportStage(onStage, ctx, sr);
     {
+      // COALESCE KEY = the CODE and the OUTCOME only. The measured duration is
+      // DATA, not identity: it travels in the numeric metric (min/max over the
+      // window) instead of the key text. With the duration in the key every
+      // retry was textually unique, so identical failures never merged and each
+      // one consumed a ring slot; a DIFFERENT code still keeps its own record.
       char sev[48];
-      std::snprintf(sev, sizeof(sev), "http=%d ms=%lu kept", st.lastHttpStatus,
-                    static_cast<unsigned long>(
-                        trackpolicy::elapsedMs(now(), sendStartMs)));
-      emitEvent(cfg, eventlog::Kind::Send, now(), 0, /*coalescable=*/true, -1.0,
-                sev, tp.epoch);
+      std::snprintf(sev, sizeof(sev), "http=%d kept", st.lastHttpStatus);
+      const double durationMs = static_cast<double>(
+          trackpolicy::elapsedMs(now(), sendStartMs));
+      emitEvent(cfg, eventlog::Kind::Send, now(), 0, /*coalescable=*/true,
+                durationMs, sev, tp.epoch);
     }
     return Step::BackoffWait;
   }

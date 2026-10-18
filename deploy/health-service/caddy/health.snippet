@@ -1,0 +1,38 @@
+	# ---------------------------------------------------------------
+	# /health (positionless) -- FAIL-CLOSED PLACEHOLDER.
+	#
+	# Real device authentication is NOT settled yet (it depends on the
+	# modem/USERDATA evidence), so this snippet must NOT open an acceptance
+	# path. As written, even if it is applied, /health answers 403 and no
+	# data is accepted by anything.
+	#
+	# `handle /health` is an EXACT path matcher (no wildcard, no subpaths).
+	# Place it BEFORE the existing catch-all `handle { ... 8082 }`, otherwise
+	# the request is answered by the Traccar web UI instead.
+	#
+	# INSERT INTO: /etc/caddy/Caddyfile, inside the
+	#   motosiklet-takip.duckdns.org { ... } site block.
+	# NOT APPLIED BY THE PREPARATION STEP.
+	# ---------------------------------------------------------------
+	handle /health {
+		respond "auth-not-configured" 403
+	}
+
+	# --- STEP 2 (ONLY after the authentication method is settled) ----------
+	# Replace the `respond` above with the proxy below, keeping the SAME
+	# exact matcher. The service itself still refuses everything unless it is
+	# started with --auth-mode credential-file.
+	#
+	#	handle /health {
+	#		reverse_proxy 127.0.0.1:18098
+	#	}
+	#
+	# ---------------------------------------------------------------------
+	# ORDER + ROLLBACK
+	#   sudo cp /etc/caddy/Caddyfile /tmp/Caddyfile.orig
+	#   sudo cp /tmp/Caddyfile.orig /tmp/Caddyfile.new   # insert the block(s)
+	#   sudo caddy validate --config /tmp/Caddyfile.new --adapter caddyfile
+	#   sudo diff -u /tmp/Caddyfile.orig /tmp/Caddyfile.new   # ONLY this block
+	#   sudo cp /tmp/Caddyfile.orig /etc/caddy/Caddyfile && sudo systemctl reload caddy
+	# The /ingest* -> 5055 route and the catch-all -> 8082 route must stay
+	# byte-identical.

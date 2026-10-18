@@ -1,0 +1,29 @@
+	# ---------------------------------------------------------------
+	# SYNTHETIC USERDATA probe -- EXACT path only.
+	#
+	# `handle /probe` is an EXACT path matcher: it does NOT match
+	# /probe/x, /probe/anything or a wildcard. Nothing else about the
+	# existing site changes.
+	#
+	# ORDER IS CRITICAL: this block must be placed BEFORE the existing
+	# catch-all `handle { reverse_proxy 127.0.0.1:8082 }`, otherwise the
+	# request is answered by the Traccar web UI instead.
+	#
+	# INSERT INTO: /etc/caddy/Caddyfile, inside the
+	#   motosiklet-takip.duckdns.org { ... } site block.
+	#
+	# NOT APPLIED BY THE PREPARATION STEP. Validate on a COPY first:
+	#   sudo cp /etc/caddy/Caddyfile /tmp/Caddyfile.orig
+	#   sudo cp /tmp/Caddyfile.orig /tmp/Caddyfile.new
+	#   (insert this block manually into /tmp/Caddyfile.new)
+	#   sudo caddy validate --config /tmp/Caddyfile.new --adapter caddyfile
+	#   sudo diff -u /tmp/Caddyfile.orig /tmp/Caddyfile.new
+	# ---------------------------------------------------------------
+	handle /probe {
+		reverse_proxy 127.0.0.1:18099
+	}
+
+	# Rollback = delete exactly the block above, then:
+	#   sudo cp /tmp/Caddyfile.orig /etc/caddy/Caddyfile && sudo systemctl reload caddy
+	# The /ingest* -> 5055 route and the catch-all -> 8082 route must be
+	# byte-identical before and after (compare /tmp/Caddyfile.orig).

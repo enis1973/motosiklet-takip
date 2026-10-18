@@ -7,9 +7,23 @@
 
 namespace userdataprobe {
 
+// WHICH sequence this diagnostic image runs. EXPLICIT, never implicit:
+//   Full         : R0 -> R1 (A) -> R2 (B) -> HTTPTERM/INIT -> R3
+//   BaselineOnly : ONLY the headerless R0 request (step=0). It writes NO
+//                  USERDATA header and never proceeds to R1/R2/R3, so it can be
+//                  used to OBSERVE the modem's starting state without writing a
+//                  synthetic header first.
+// Each mode must use its OWN run id: reusing one merges two runs in the server
+// log and destroys the mapping.
+enum class Sequence : uint8_t {
+  Full = 0,
+  BaselineOnly = 1,
+};
+
 struct Plan {
   std::string baseUrl;
   std::string allowedHost;
+  Sequence sequence = Sequence::Full;
   int sslCfgId = 2;
   uint32_t runId = 0;
   uint32_t commandTimeoutMs = 5000;

@@ -3388,6 +3388,8 @@ static void test_tracker_queue_keeps_the_record_on_a_non_200_answer() {
   TEST_ASSERT_EQUAL_UINT32(0u, st.successCount);
   TEST_ASSERT_EQUAL_UINT32(1u, st.httpFailures);
   TEST_ASSERT_EQUAL_INT(404, st.lastHttpStatus);
+  // A REAL 4xx answer is an HTTP result: it must never be filed as a TLS fault.
+  TEST_ASSERT_TRUE(st.lastErrorClass == "HTTP");
 
   // HTTP 500 behaves the same way.
   g_now += 61000u;
@@ -3397,6 +3399,8 @@ static void test_tracker_queue_keeps_the_record_on_a_non_200_answer() {
   TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);
   TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
   TEST_ASSERT_EQUAL_UINT32(2u, st.httpFailures);
+  // A REAL 5xx answer is an HTTP result too -- not a TLS transport failure.
+  TEST_ASSERT_TRUE(st.lastErrorClass == "HTTP");
 
   // HTTP 200 releases exactly that (still the OLDEST) record.
   g_now += 61000u;
@@ -4778,6 +4782,11 @@ uint32_t evNowUs() {
   u += 7;
   return u;
 }
+// The SAME advancing clock the tracker uses. The log's real append()/pending-
+// window rules then run against the time the sends happen in: two repeats inside
+// ONE window merge, a repeat after the window becomes a NEW record (normal), and
+// no clock is frozen to force either outcome.
+uint32_t evNowG() { return g_now; }
 size_t evCount(const std::vector<eventlog::RecordView>& r, eventlog::Kind k) {
   size_t n = 0;
   for (const auto& v : r) {
@@ -5440,6 +5449,152 @@ static void test_health_does_not_bypass_the_auth_barrier() {
   httpstest::resetAuthorizationBarrierForTests();
 }
 
+// A76XX 715 is the MODULE's TLS handshake error -- NOT an HTTP answer from the
+// server. The class must therefore be TLS (never "HTTP"), the queued point must
+// stay, the already-verified link verdict must NOT be dropped (no link
+// re-verification / PDP / GNSS reset is invented), and a later HTTP 200 must
+// recover through the NORMAL path.
+static void test_tls_handshake_failure_is_tls_class_and_keeps_the_record() {
+  tracker::Config cfg = testCfg();
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  cfg.netRecoveryEnabled = true;
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+  st.netReady = true;  // a VERIFIED link verdict already exists
+  TEST_ASSERT_TRUE(st.contextVerified);
+
+  g_now = 0;
+  ScriptedStream s1;
+  addOnePositionSendRules(s1, "+HTTPACTION: 0,715,0\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait, (int)runStep(s1, cfg, st));
+
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);  // the point is KEPT, not deleted
+  TEST_ASSERT_EQUAL_UINT32(0u, st.queueSent);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.httpFailures);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.consecutiveFailures);
+  TEST_ASSERT_EQUAL_INT(715, st.lastHttpStatus);      // the RAW module code
+  TEST_ASSERT_TRUE(st.lastErrorClass == "TLS");       // NOT "HTTP", NOT "NETWORK"
+  TEST_ASSERT_TRUE(st.netReady);                      // the verdict was NOT dropped
+  TEST_ASSERT_TRUE(st.lastReason.find("715") != std::string::npos);
+  // ONLY the class changed: no link re-verify, no radio/PDP/GNSS reset.
+  TEST_ASSERT_TRUE(s1.tx().find("AT+CPIN?") == std::string::npos);
+  TEST_ASSERT_TRUE(s1.tx().find("AT+CFUN") == std::string::npos);
+  TEST_ASSERT_TRUE(s1.tx().find("AT+CGDCONT") == std::string::npos);
+  TEST_ASSERT_TRUE(s1.tx().find("AT+CGNSSPWR") == std::string::npos);
+
+  // Cycle 2: the handshake works -> HTTP 200 -> normal recovery.
+  g_now += 61000u;
+  ScriptedStream s2;
+  addOnePositionSendRules(s2, "+HTTPACTION: 0,200,42\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Sent, (int)runStep(s2, cfg, st));
+  TEST_ASSERT_EQUAL_UINT8(0u, st.queue.count);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.successCount);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.consecutiveFailures);
+  TEST_ASSERT_TRUE(st.lastErrorClass.empty());
+  TEST_ASSERT_TRUE(st.netReady);
+}
+
+// The failed-Send coalesce KEY is the code + outcome, NOT the measured duration:
+// identical failures with DIFFERENT durations merge into ONE record that keeps the
+// duration as the numeric metric's min/max, while a DIFFERENT module code keeps its
+// own record.
+static void test_send_failures_coalesce_by_code_across_durations() {
+  evstore::MemStore store(eventlog::kCapacity);
+  eventlog::Log log;
+  g_now = 0;  // ONE clock: the log's window rules run on the TRACKER's time
+  log.begin(store, evNowG, evNowUs, 1);
+
+  tracker::Config cfg = testCfg();
+  cfg.eventLog = &log;
+  cfg.sampleIntervalMs = 3600000u;
+  cfg.movingSampleIntervalMs = 3600000u;
+  tracker::Status st;
+  seedOneQueuedRecord(st);
+  st.netReady = true;
+
+  // (1) 715 with a FAST failure.
+  g_now = 0;
+  {
+    ScriptedStream s;
+    addOnePositionSendRules(s, "+HTTPACTION: 0,715,0\r\nOK\r\n");
+    TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait,
+                          (int)runStep(s, cfg, st));
+  }
+  // (2) the SAME 715, SLOWER (the URC arrives 50 ms later): a different duration.
+  g_now += 61000u;
+  {
+    ScriptedStream s;
+    s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+    s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+    s.addRule("AT+HTTPINIT", "OK\r\n");
+    s.addRule("AT+HTTPPARA", "OK\r\n");
+    // The command is ACKed at once and the +HTTPACTION URC follows 50 ms later
+    // (inside the bounded wait), so the SAME failure simply takes LONGER.
+    s.addRule("AT+HTTPACTION", "OK\r\n", 50, "+HTTPACTION: 0,715,0\r\nOK\r\n");
+    s.addRule("AT+HTTPTERM", "OK\r\n");
+    s.addRule("ATE0", "OK\r\n");
+    s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+    TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait,
+                          (int)runStep(s, cfg, st));
+  }
+  // (3) a DIFFERENT module code must never merge into the 715 record.
+  g_now += 61000u;
+  {
+    ScriptedStream s;
+    addOnePositionSendRules(s, "+HTTPACTION: 0,710,0\r\nOK\r\n");
+    TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait,
+                          (int)runStep(s, cfg, st));
+  }
+  // (4) the SAME code AFTER the 15-minute summary window: a separately persisted
+  // record is the CORRECT production behaviour, so it is expected -- not forced
+  // away by freezing the clock.
+  g_now += 1000000u;
+  {
+    ScriptedStream s;
+    addOnePositionSendRules(s, "+HTTPACTION: 0,715,0\r\nOK\r\n");
+    TEST_ASSERT_EQUAL_INT((int)tracker::Step::BackoffWait,
+                          (int)runStep(s, cfg, st));
+  }
+  log.flush();
+
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+  size_t n715 = 0;
+  size_t n710 = 0;
+  size_t mergedInOneWindow = 0;  // count == 2: two repeats, ONE window
+  size_t newWindowRecord = 0;    // count == 1: the repeat AFTER the window
+  double mergedMetricMin = -1.0;
+  double mergedMetricMax = -1.0;
+  for (const auto& r : recs) {
+    if (r.kind != eventlog::Kind::Send) {
+      continue;
+    }
+    if (r.detail == "http=715 kept") {
+      ++n715;
+      if (r.count == 2u) {
+        ++mergedInOneWindow;
+        mergedMetricMin = r.metricMin;
+        mergedMetricMax = r.metricMax;
+      } else if (r.count == 1u) {
+        ++newWindowRecord;
+      }
+      // The KEY carries code + outcome only; the duration is numeric DATA.
+      TEST_ASSERT_TRUE(r.detail.find("ms=") == std::string::npos);
+    } else if (r.detail == "http=710 kept") {
+      ++n710;
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)mergedInOneWindow);
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)newWindowRecord);
+  TEST_ASSERT_EQUAL_UINT32(2u, (uint32_t)n715);  // merged pair + new window record
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)n710);  // a different code stays apart
+  TEST_ASSERT_TRUE(mergedMetricMin >= 0.0);            // duration kept as DATA
+  TEST_ASSERT_TRUE(mergedMetricMax > mergedMetricMin);  // ... as min/max
+  // Four failures never delete a queued record.
+  TEST_ASSERT_EQUAL_UINT8(1u, st.queue.count);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -5538,6 +5693,8 @@ int main(int, char**) {
   RUN_TEST(test_desync_recovery_reverifies_caches_and_never_powers_off);
   RUN_TEST(test_desync_recovery_is_bounded_and_reports_the_blocker);
   RUN_TEST(test_http_failure_keeps_the_record_and_reverifies_the_link);
+  RUN_TEST(test_tls_handshake_failure_is_tls_class_and_keeps_the_record);
+  RUN_TEST(test_send_failures_coalesce_by_code_across_durations);
   RUN_TEST(test_run_state_record_round_trips_and_is_write_limited);
   RUN_TEST(test_slicing_keeps_the_moving_cadence_and_turn_points);
   RUN_TEST(test_queue_age_clock_advances_without_a_new_fix);

@@ -286,20 +286,40 @@ constexpr const char* TRACK_CA_FILE_NAME     = "isrgrootx1.pem";  // ISRG Root X
 constexpr uint32_t    TRACK_GNSS_MAX_WAIT_MS = 600000;            // <= 10-minute cap
 constexpr uint32_t    TRACK_MAX_FIX_AGE_SEC  = 900;               // vs trusted UTC
 
-// Separate USERDATA diagnostic target -- INTENTIONALLY UNCONFIGURED.
+// Separate USERDATA diagnostic target -- BOUND to the VERIFIED server endpoint.
 //
 // The probe measures whether USERDATA survives a request, is overwritten by the
-// next request, and whether it is still present AFTER HTTPTERM. That requires a
-// server endpoint which records the RAW request headers and does not redirect.
-// Such an endpoint is NOT verified yet, so NO target is shipped here and no
-// placeholder host is invented: with an empty URL/host (or run id 0) the probe
-// refuses BEFORE transmitting any AT/HTTP request and reports why.
+// next request, and whether it is still present AFTER HTTPTERM. The endpoint was
+// VERIFIED ON THE SERVER (2026-10-18): exact path /probe, EXACT query
+// run=<id>&step=<0..3>, no redirect, and it records ONLY the synthetic
+// X-Moto-Probe header (count + order). It is NOT a real endpoint and carries no
+// credential.
 //
-// Fill BOTH values (and a non-zero run id) only after the endpoint has been
-// verified on the server; keep them consistent with each other.
-constexpr const char* USERDATA_PROBE_URL  = "";
-constexpr const char* USERDATA_PROBE_HOST = "";
-constexpr uint32_t    USERDATA_PROBE_RUN_ID = 0;  // 0 = unconfigured (refuse)
+// Only SYNTHETIC `A-<runId>` / `B-<runId>` values are ever transmitted: no
+// identifier, no token, no coordinate. RUN_ID must be NON-ZERO and UNIQUE PER RUN
+// -- it is the only key that matches the device's four requests (R0/R1/R2/R3) to
+// the server-side records. It must fit uint32 and match the server pattern
+// ^[1-9][0-9]{0,9}$.
+constexpr const char* USERDATA_PROBE_URL  = "https://motosiklet-takip.duckdns.org/probe";
+constexpr const char* USERDATA_PROBE_HOST = "motosiklet-takip.duckdns.org";
+// 2026-10-18 controlled run. For a NEW run pick a NEW value (e.g. date-derived);
+// reusing one merges two runs in the server log and destroys the mapping.
+constexpr uint32_t    USERDATA_PROBE_RUN_ID = 2610181053;
+
+// Budget for the probe BOOT PREPARATION (trusted GNSS UTC -> verified TLS
+// context 2 -> PDP). It is checked BETWEEN stages only: every blocking call
+// keeps its own fixed timeout, so one long stage MAY overshoot this value.
+// What it guarantees: once exceeded, NO new stage is entered, and the probe
+// stops with an explicit reason having sent NEITHER USERDATA nor HTTPACTION.
+constexpr uint32_t    USERDATA_PROBE_BUDGET_MS = 900000;
+
+// WHICH probe sequence the diagnostic image runs (explicit, no implicit modes):
+//   false = Full         : R0 -> R1(A) -> R2(B) -> HTTPTERM/INIT -> R3
+//   true  = BaselineOnly : ONLY the headerless R0 request (step=0); it writes NO
+//                          USERDATA header and never reaches R1/R2/R3.
+// Switching this mode REQUIRES a NEW run id (a run id must never be reused:
+// reusing one merges two runs in the server log and destroys the mapping).
+constexpr bool        USERDATA_PROBE_BASELINE_ONLY = false;
 
 // --- Health report TRANSPORT (P2) -- DEFAULT OFF and UNCONFIGURED ----------
 // The health snapshot/query is ready, but no health endpoint exists or is

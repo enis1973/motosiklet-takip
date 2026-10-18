@@ -1,0 +1,47 @@
+# Positionless health receiver -- unit TEMPLATE. NOT installed.
+# FAIL-CLOSED: the default auth mode is `closed`, so even if this unit is started
+# it accepts nothing until a credential file is provided explicitly.
+
+[Unit]
+Description=Positionless health receiver (loopback only, fail-closed)
+Documentation=file:///opt/moto-health/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=moto-health
+Group=moto-health
+# 18098 is the DEFAULT and must be confirmed FREE by the read-only preflight
+# (ss -ltn | grep 18098) before this unit is ever started.
+ExecStart=/usr/bin/python3 /opt/moto-health/health_service.py --port 18098 --data-dir /var/lib/moto-health --auth-mode closed
+Restart=on-failure
+RestartSec=3
+
+# --- containment -----------------------------------------------------------
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/var/lib/moto-health
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+
+# ---------------------------------------------------------------------------
+# STEP 2 (ONLY after the authentication method is settled from modem evidence):
+#   1) create /etc/moto-health/credentials  (mode 0600, lines: <id> <sha256hex>)
+#   2) ExecStart ... --auth-mode credential-file --credential-file /etc/moto-health/credentials
+#   3) add ReadOnlyPaths=/etc/moto-health
+#   4) only THEN replace the Caddy `respond 403` placeholder with reverse_proxy.
+# A boolean, a filled URL or a running endpoint alone NEVER opens the gate.
+# ---------------------------------------------------------------------------

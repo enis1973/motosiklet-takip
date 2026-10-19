@@ -1018,6 +1018,98 @@ static void test_pending_summary_survives_a_failed_flush() {
   TEST_ASSERT_EQUAL_UINT32(3u, recs[0].count);
 }
 
+// A ring saturated by PREVIOUS boots' Critical records (Boot + Policy per boot)
+// must NOT silently drop THIS boot's Event records. The smallest acceptable
+// relief: an Event newcomer may reclaim ONLY a Critical record that belongs to an
+// OLDER boot. The CURRENT boot's Boot/Desync/Recovery stay protected, no extra
+// write is made and nothing is erased from NVS.
+static void test_old_boot_criticals_do_not_drop_current_events() {
+  FakeStore store(eventlog::kCapacity);
+  g_ms = 1000;
+  g_us = 0;
+
+  // Start from the DEVICE's real shape: 39 Critical (per-boot Boot + Policy of
+  // PREVIOUS boots) + 1 Summary, i.e. a full ring with an EMPTY Event area.
+  for (int b = 1; b <= 19; ++b) {  // 38 Critical records
+    eventlog::Log older;
+    older.begin(store, nowMs, nowUs, static_cast<uint32_t>(b));
+    g_ms += 1000;
+    older.append(makeEvent(eventlog::Kind::Boot, 2000u, 0u, false, -1.0, "rst=1"));
+    g_ms += 1000;
+    older.append(makeEvent(eventlog::Kind::Policy, 2000u, 0u, false, -1.0, "quality"));
+  }
+  {
+    eventlog::Log older;  // boot 20 leaves ONE more Critical -> 39
+    older.begin(store, nowMs, nowUs, 20u);
+    g_ms += 1000;
+    older.append(makeEvent(eventlog::Kind::Boot, 2000u, 0u, false, -1.0, "rst=1"));
+    // ... and one Summary in the last free slot -> 39 Critical + 1 Summary.
+    g_ms += 1000;
+    older.append(makeEvent(eventlog::Kind::Summary, 3000u, 0u, true, 1.0, "win"));
+    older.flush();
+  }
+
+  // The CURRENT boot keeps its own Critical records (these evict OLD Criticals).
+  eventlog::Log log;
+  const uint32_t curBoot = 26u;
+  log.begin(store, nowMs, nowUs, curBoot);
+  log.append(makeEvent(eventlog::Kind::Boot, 2000u, 0u, false, -1.0, "rst=1"));
+  g_ms += 1000;
+  log.append(makeEvent(eventlog::Kind::Desync, 5000u, 0u, false, -1.0, "at"));
+  g_ms += 1000;
+
+  // Now SIX distinct Events arrive. Each must become its OWN record: while the
+  // Event reserve (capacity/4 = 10) is not full, an OLD boot's Critical is
+  // reclaimed instead of overwriting the Event that arrived a second earlier.
+  for (int i = 0; i < 6; ++i) {
+    g_ms += 1000;
+    log.append(makeEvent(eventlog::Kind::Send, 9000u + static_cast<uint32_t>(i),
+                         0u, false, 4651.0 + i, "send"));  // unique uptime+metric
+  }
+  log.flush();
+
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+
+  static char diag[192];
+  std::snprintf(diag, sizeof(diag),
+                "cap=%u n=%u w=%u ov=%u drop=%u ce=%u ee=%u se=%u send=%u de=%u bt=%u",
+                (unsigned)store.capacity(), (unsigned)recs.size(),
+                (unsigned)log.stats().writes, (unsigned)log.stats().overwritten,
+                (unsigned)log.stats().dropped,
+                (unsigned)log.stats().criticalEvicted,
+                (unsigned)log.stats().eventEvicted,
+                (unsigned)log.stats().summaryEvicted,
+                (unsigned)evCount(recs, eventlog::Kind::Send),
+                (unsigned)evCount(recs, eventlog::Kind::Desync),
+                (unsigned)evCount(recs, eventlog::Kind::Boot));
+
+  // (1) ALL SIX sends survive as separate records (reserve not full yet).
+  TEST_ASSERT_EQUAL_UINT32_MESSAGE(6u, (unsigned)evCount(recs, eventlog::Kind::Send),
+                                   diag);
+  TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, log.stats().dropped, diag);
+  TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, log.stats().eventEvicted, diag);  // no Event eaten
+  // (2) The Summary reserve is untouched.
+  TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, (unsigned)evCount(recs, eventlog::Kind::Summary),
+                                   diag);
+  // (3) Boot/Desync belong to THIS boot (26), never to an older one. An OLD boot's
+  // Boot record (e.g. boot 20) must NOT be able to stand in for it.
+  bool haveBoot26 = false;
+  uint32_t desyncSeen = 0;
+  for (size_t i = 0; i < recs.size(); ++i) {
+    if (recs[i].kind == eventlog::Kind::Boot && recs[i].boot == 26u) {
+      haveBoot26 = true;
+    }
+    if (recs[i].kind == eventlog::Kind::Desync) {
+      desyncSeen = recs[i].boot;
+    }
+  }
+  TEST_ASSERT_TRUE_MESSAGE(haveBoot26, diag);  // a boot==26 Boot record exists
+  TEST_ASSERT_EQUAL_UINT32_MESSAGE(26u, desyncSeen, diag);  // current boot's Desync
+  // (4) Old-boot Criticals were recycled, not the current boot's.
+  TEST_ASSERT_TRUE_MESSAGE(log.stats().criticalEvicted >= 6u, diag);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_record_round_trip_and_integrity);
@@ -1037,6 +1129,7 @@ int main(int, char**) {
   RUN_TEST(test_replay_sparse_writes_and_important_records_survive);
   RUN_TEST(test_overflow_priority_when_other_classes_fill);
   RUN_TEST(test_summary_reserve_survives_critical_event_pressure);
+  RUN_TEST(test_old_boot_criticals_do_not_drop_current_events);
   RUN_TEST(test_summary_continuation_vs_new_state);
   RUN_TEST(test_coalesce_window_is_bounded_across_flushes);
   RUN_TEST(test_utc_semantics_round_trip_and_export);

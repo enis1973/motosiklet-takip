@@ -441,6 +441,10 @@ class Log {
   bool     slotUsed_[kCapacity] = {false};
   uint32_t slotSeq_[kCapacity]  = {0};
   uint8_t  slotCls_[kCapacity]  = {0};
+  // WHICH BOOT each slot's record belongs to. Used ONLY to tell an OLD boot's
+  // per-boot Critical records (Boot + Policy) apart from THIS boot's, so old
+  // accumulation cannot permanently squeeze the Event/Summary area.
+  uint32_t slotBoot_[kCapacity] = {0};
   uint16_t liveByClass_[3]      = {0};
 
   Pending pending_[kMaxPending];  // small pool of coalesced summaries

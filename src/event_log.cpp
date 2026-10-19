@@ -231,6 +231,7 @@ uint16_t Log::begin(Store& store, NowMsFn nowMs, NowUsFn nowUs,
     slotUsed_[i] = false;
     slotSeq_[i] = 0;
     slotCls_[i] = 0;
+    slotBoot_[i] = 0;
   }
   for (uint8_t c = 0; c < 3; ++c) {
     liveByClass_[c] = 0;
@@ -259,6 +260,7 @@ uint16_t Log::begin(Store& store, NowMsFn nowMs, NowUsFn nowUs,
     slotUsed_[i] = true;
     slotSeq_[i] = rv.seq;
     slotCls_[i] = c;
+    slotBoot_[i] = rv.boot;
     ++liveByClass_[c];
     if (!any || rv.seq > maxSeq) {
       maxSeq = rv.seq;
@@ -543,6 +545,37 @@ int16_t Log::chooseVictimSlot(Kind incoming, RecordClass& outClass) const {
   const int sumCls = static_cast<int>(RecordClass::Summary);
   const uint16_t reserve =
       summaryReserve(store_ != nullptr ? store_->capacity() : 0u);
+  // EVENT AREA RECLAIM (BEFORE the per-class scan): while THIS boot's Event area
+  // is still below the Event reserve, an incoming Event must GROW that area
+  // instead of overwriting the Event that arrived a moment earlier -- otherwise
+  // the area can never exceed ONE slot. It therefore reclaims the OLDEST Critical
+  // record of a DIFFERENT boot. Once the reserve is full the normal policy applies
+  // (the oldest Event is replaced). THIS boot's own Boot/Desync/Recovery and the
+  // Summary reserve are never touched; no extra write, nothing erased.
+  const uint16_t evReserve =
+      eventReserve(store_ != nullptr ? store_->capacity() : 0u);
+  if (inc == static_cast<int>(RecordClass::Event) &&
+      liveByClass_[static_cast<uint8_t>(RecordClass::Event)] < evReserve) {
+    uint16_t best = 0;
+    uint32_t bestSeq = 0;
+    bool found = false;
+    for (uint16_t i = 0; i < kCapacity; ++i) {
+      if (!slotUsed_[i] ||
+          slotCls_[i] != static_cast<uint8_t>(RecordClass::Critical) ||
+          slotBoot_[i] == boot_) {
+        continue;  // not a Critical record, or one of THIS boot's: protected
+      }
+      if (!found || slotSeq_[i] < bestSeq) {
+        found = true;
+        best = i;
+        bestSeq = slotSeq_[i];
+      }
+    }
+    if (found) {
+      outClass = RecordClass::Critical;
+      return static_cast<int16_t>(best);
+    }
+  }
   // STRICT PRIORITY: the incoming record may only overwrite a record of the SAME
   // or a LOWER priority class. The victim class is the LOWEST-priority class
   // (largest index) at or below `inc` that holds a record; its OLDEST record is
@@ -749,6 +782,7 @@ Log::Place Log::placeRecord(Kind kind, uint32_t seq, uint32_t boot, const Event&
   slotUsed_[slot] = true;
   slotSeq_[slot] = seq;
   slotCls_[slot] = nc;
+  slotBoot_[slot] = boot;
 
   ++stats_.writes;
   if (nc == static_cast<uint8_t>(RecordClass::Critical)) {

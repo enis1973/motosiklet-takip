@@ -271,9 +271,23 @@ uint16_t Log::begin(Store& store, NowMsFn nowMs, NowUsFn nowUs,
   return count_;
 }
 
-int Log::findPending(Kind kind, const char* detail) const {
+const char* dopStatusText(uint8_t code) {
+  switch (code & 0x0F) {
+    case 1: return "valid";
+    case 2: return "empty";
+    case 3: return "nonnum";
+    case 4: return "nonpos";
+    case 5: return "gt50";
+    default: return "unknown";
+  }
+}
+
+// A window is keyed by kind + detail AND by the packed per-field DOP status, so two
+// rejections that differ ONLY in which DOP field failed can never be merged.
+int Log::findPending(Kind kind, const char* detail, uint8_t diagDopStatus) const {
   for (uint8_t i = 0; i < kMaxPending; ++i) {
     if (pending_[i].used && pending_[i].ev.kind == kind &&
+        pending_[i].ev.diagDopStatus == diagDopStatus &&
         std::strncmp(pending_[i].ev.detail, detail, kMaxDetail) == 0) {
       return static_cast<int>(i);
     }
@@ -357,7 +371,8 @@ void Log::mergePending(int idx, const Event& e) {
   }
   // Keep the LAST parsed measurement's diagnostics (like the UTC). The window's
   // KEY already pins ONE rejection reason, so reasons are never mixed.
-  if (e.diagFlags != 0 || e.diagParseStatus != 3 || e.diagReason != 0) {
+  if (e.diagFlags != 0 || e.diagParseStatus != 3 || e.diagReason != 0 ||
+      e.diagDopStatus != 0) {
     p.ev.diagFlags = e.diagFlags;
     p.ev.diagFixMode = e.diagFixMode;
     p.ev.diagSats = e.diagSats;
@@ -365,6 +380,7 @@ void Log::mergePending(int idx, const Event& e) {
     p.ev.diagPdop = e.diagPdop;
     p.ev.diagParseStatus = e.diagParseStatus;
     p.ev.diagReason = e.diagReason;
+    p.ev.diagDopStatus = e.diagDopStatus;
   }
   p.dirty = true;
 }
@@ -429,7 +445,7 @@ void Log::writeTransition(const Event& e) {
       (now - lastWriteMs_) < opts_.minWriteGapMs) {
     // Inside the technical floor: HOLD it in the pool (merged with an identical
     // key) instead of a second flash write; the next transition flushes it.
-    int idx = findPending(e.kind, e.detail);
+    int idx = findPending(e.kind, e.detail, e.diagDopStatus);
     if (idx < 0) {
       idx = freePending();
     }
@@ -470,7 +486,7 @@ void Log::append(const Event& e) {
   // no-fix/stage state from writing a summary every cycle.
   flushExpired();
   if (e.coalescable) {
-    const int idx = findPending(e.kind, e.detail);
+    const int idx = findPending(e.kind, e.detail, e.diagDopStatus);
     if (idx >= 0) {
       mergePending(idx, e);
       ++stats_.coalesced;
@@ -663,7 +679,7 @@ bool Log::encode(uint32_t seq, uint32_t boot, const Event& eLike, uint32_t count
   out += "|px="; out += metricText(eLike.pdopMax);
   // Quality diagnostics of the LAST parsed measurement (only when present).
   if (eLike.diagFlags != 0 || eLike.diagParseStatus != 3 ||
-      eLike.diagReason != 0) {
+      eLike.diagReason != 0 || eLike.diagDopStatus != 0) {
     out += "|q=";
     out += std::to_string(eLike.diagFixMode);
     out += ',';
@@ -678,6 +694,10 @@ bool Log::encode(uint32_t seq, uint32_t boot, const Event& eLike, uint32_t count
     out += std::to_string(static_cast<unsigned>(eLike.diagReason));
     out += ',';
     out += std::to_string(static_cast<unsigned>(eLike.diagFlags));
+    // 8th field: packed PDOP/HDOP status. Records written before it existed have
+    // SEVEN fields and therefore decode as 0 (unknown) -- never as "valid".
+    out += ',';
+    out += std::to_string(static_cast<unsigned>(eLike.diagDopStatus));
   }
   out += "|d=";
 
@@ -880,9 +900,9 @@ bool Log::parse(const std::string& raw, RecordView& out) const {
       out.pdopMax = metricFromText(val);
     } else if (key == "q") {
       // <fixMode>,<sats>,<hdop100>,<pdop100>,<parseStatus>,<reason>,<flags>
-      long v[7] = {-1, -1, -1, -1, 3, 0, 0};
+      long v[8] = {-1, -1, -1, -1, 3, 0, 0, -1};
       size_t st = 0;
-      for (int i = 0; i < 7; ++i) {
+      for (int i = 0; i < 8; ++i) {
         const size_t c = val.find(',', st);
         const std::string t =
             val.substr(st, c == std::string::npos ? std::string::npos : c - st);
@@ -899,6 +919,7 @@ bool Log::parse(const std::string& raw, RecordView& out) const {
       out.diagParseStatus = static_cast<uint8_t>(v[4] < 0 ? 3 : v[4]);
       out.diagReason = static_cast<uint8_t>(v[5] < 0 ? 0 : v[5]);
       out.diagFlags = static_cast<uint8_t>(v[6] < 0 ? 0 : v[6]);
+      out.diagDopStatus = static_cast<uint8_t>(v[7] < 0 ? 0 : v[7]);
     } else if (key == "k") {
       Kind k = Kind::Stage;
       if (kindFromText(val, k)) {
@@ -1010,6 +1031,10 @@ std::string formatRecord(const RecordView& r, uint32_t currentBoot) {
     line += r.diagPdopValid() ? fmtMetric(r.diagPdop) : "unknown";
     line += " parse="; line += std::to_string(static_cast<unsigned>(r.diagParseStatus));
     line += " reason="; line += std::to_string(static_cast<unsigned>(r.diagReason));
+    // PER-FIELD DOP status: readable names. A record that predates the field shows
+    // "unknown" for BOTH (0) -- never an inferred "valid".
+    line += " pdopst="; line += dopStatusText(r.diagPdopStatus());
+    line += " hdopst="; line += dopStatusText(r.diagHdopStatus());
   }
   return line;
 }

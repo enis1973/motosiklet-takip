@@ -195,6 +195,10 @@ struct MeasDiag {
   bool     satsValid = false;    int sats = -1;
   bool     hdopValid = false;    double hdop = -1.0;
   bool     pdopValid = false;    double pdop = -1.0;
+  // PER-FIELD DOP status, packed: high nibble PDOP / low nibble HDOP.
+  // 0 = unknown, 1 = valid, 2 = empty, 3 = non-numeric, 4 = not > 0, 5 = > 50.
+  // 0 (unknown) is the ONLY value an answer without a classified DOP produces.
+  uint8_t  dopStatus = 0;
   uint8_t  reason = 0;          // trackpolicy::QualityReason code
   bool     measTimeValid = false;// THIS answer carried a VALIDATED UTC
   uint32_t measEpoch = 0;       // that UTC (meaningful only when measTimeValid)

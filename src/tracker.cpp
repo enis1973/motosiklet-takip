@@ -114,6 +114,7 @@ void emitEvent(const Config& cfg, eventlog::Kind kind, uint32_t uptimeMs,
   if (diag != nullptr) {
     e.diagParseStatus = diag->parseStatus;
     e.diagReason = diag->reason;
+    e.diagDopStatus = diag->dopStatus;  // per-field DOP status (0 = unknown)
     if (diag->fixModeValid) {
       e.diagFlags |= eventlog::kDiagFixMode;
       e.diagFixMode = diag->fixMode;

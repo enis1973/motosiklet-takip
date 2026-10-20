@@ -250,6 +250,12 @@ struct CgnssInfo {
   double pdop = 0.0;
   double hdop = 0.0;
   double vdop = 0.0;
+  // PER-FIELD DOP status, packed: HIGH nibble = PDOP, LOW nibble = HDOP.
+  //   0 = unknown, 1 = valid, 2 = empty, 3 = non-numeric, 4 = not > 0, 5 = > 50.
+  // Filled ONLY when the layout and the counts were recognised (the same place the
+  // DOP trio is read), so a rejection can say WHICH field failed and WHY. It is a
+  // REPORTING field: the accept/reject decision and the thresholds are untouched.
+  uint8_t dopStatus = 0;
 
   // --- OPT-IN position/time retention of THIS SAME answer -------------------
   // Filled ONLY when parseCgnssInfo() is called with keepFix == true, and ONLY

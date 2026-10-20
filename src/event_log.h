@@ -153,6 +153,11 @@ uint16_t summaryReserve(uint16_t capacity);
 const char* kindText(Kind k);
 bool kindFromText(const std::string& text, Kind& out);
 
+// Readable name of ONE packed DOP-status nibble: 0 unknown, 1 valid, 2 empty,
+// 3 non-numeric, 4 not > 0, 5 > 50. A record WITHOUT the field reads as 0
+// (unknown) -- "valid" is never inferred from its absence.
+const char* dopStatusText(uint8_t code);
+
 // UTC flag bits (see the UTC semantics note above).
 enum : uint8_t {
   kUtcProjected = 0x01,  // the event UTC was DERIVED from the monotonic clock
@@ -203,6 +208,9 @@ struct Event {
   double   diagPdop = -1.0;
   uint8_t  diagParseStatus = 3;  // 0 ok, 1 no-line, 2 unrecognised-layout, 3 n/a
   uint8_t  diagReason = 0;       // trackpolicy::QualityReason code
+  // Per-field DOP status, packed: HIGH nibble PDOP / LOW nibble HDOP.
+  // 0 unknown, 1 valid, 2 empty, 3 non-numeric, 4 not > 0, 5 > 50.
+  uint8_t  diagDopStatus = 0;
   // Window PDOP min/max (the point's PDOP; -1 = none). HDOP min/max already travel
   // as metricMin/metricMax, so HDOP and PDOP each keep a clear min/max meaning.
   double   pdopMin = -1.0;
@@ -287,6 +295,7 @@ struct RecordView {
   double      diagPdop = -1.0;
   uint8_t     diagParseStatus = 3;
   uint8_t     diagReason = 0;
+  uint8_t     diagDopStatus = 0;   // packed PDOP/HDOP status (0 = unknown)
   double      pdopMin = -1.0;
   double      pdopMax = -1.0;
 
@@ -295,6 +304,8 @@ struct RecordView {
   bool diagHdopValid() const { return (diagFlags & kDiagHdop) != 0; }
   bool diagPdopValid() const { return (diagFlags & kDiagPdop) != 0; }
   bool diagMeasTimeValid() const { return (diagFlags & kDiagMeasTime) != 0; }
+  uint8_t diagPdopStatus() const { return (diagDopStatus >> 4) & 0x0F; }
+  uint8_t diagHdopStatus() const { return diagDopStatus & 0x0F; }
 
   bool utcProjected() const { return (utcFlags & kUtcProjected) != 0; }
   bool utcLastKnown() const { return (utcFlags & kUtcLastKnown) != 0; }
@@ -408,7 +419,7 @@ class Log {
                     double metricMin, double metricMax, const std::string& detail);
   // Persist the pending summaries whose window has aged past the sparse interval.
   void flushExpired();
-  int  findPending(Kind kind, const char* detail) const;
+  int  findPending(Kind kind, const char* detail, uint8_t diagDopStatus) const;
   int  freePending() const;
   int  oldestPending() const;
   void startPending(int idx, const Event& e);

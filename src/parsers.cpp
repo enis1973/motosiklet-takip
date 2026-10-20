@@ -1178,8 +1178,47 @@ CgnssInfo parseCgnssInfo(const std::string& response, bool keepFix) {
         out.diag = "count-rejected(idx=" + std::to_string(bad) + ")";
       }
     } else {
+      // DOP trio not recognised: say WHICH of the two MANDATORY fields failed and
+      // WHY, plus the value when it WAS a usable number. Coordinate-free and
+      // bounded: indices, fixed status words and DOP values only (dimensionless,
+      // never a metre accuracy) -- never the raw answer, coordinate or date.
+      // REPORTING ONLY: the accept/reject decision above is untouched.
+      // ONE classification per field, shared by the packed status (carried to the
+      // Quality record) and the readable token (console only).
+      const auto dopCode = [](const std::string& f, double& v) -> uint8_t {
+        if (f.empty()) {
+          return 2;  // empty
+        }
+        double raw = 0.0;
+        if (!parseBoundedDouble(f, raw)) {
+          return 3;  // non-numeric
+        }
+        if (!(raw > 0.0)) {
+          return 4;  // not > 0
+        }
+        if (raw > 50.0) {
+          return 5;  // above the sanity bound
+        }
+        v = raw;
+        return 1;  // valid
+      };
+      double pv = 0.0, hv = 0.0;
+      const uint8_t pc = dopCode(fields[q + 9], pv);
+      const uint8_t hc = dopCode(fields[q + 10], hv);
+      out.dopStatus = static_cast<uint8_t>((pc << 4) | hc);
+      const auto dopText = [](uint8_t c, double v) -> std::string {
+        switch (c) {
+          case 1: return std::to_string(v);
+          case 2: return "empty";
+          case 3: return "nonnum";
+          case 4: return "nonpos";
+          case 5: return "gt50";
+          default: return "unknown";
+        }
+      };
       out.diag = "dop-rejected(idx=" + std::to_string(q + 9) + "," +
-                 std::to_string(q + 10) + ")";
+                 std::to_string(q + 10) + ",pdop=" + dopText(pc, pv) +
+                 ",hdop=" + dopText(hc, hv) + ")";
     }
   } else if (!modeOk) {
     out.diag = "mode-invalid";

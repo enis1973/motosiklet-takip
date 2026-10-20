@@ -911,7 +911,7 @@ static void test_cgnssinfo_terminal_error_response_is_absent() {
 
 // The coordinate-free diagnostic NAMES the failing stage (indices only).
 static void test_cgnssinfo_diag_names_the_failing_stage() {
-  // Empty PDOP/HDOP -> dop-rejected (INDICES only, never values).
+  // Empty PDOP/HDOP -> dop-rejected (indices + per-field status / DOP value).
   const parsers::CgnssInfo noDop = parsers::parseCgnssInfo(
       "+CGNSSINFO: 3,14,,05,10,4100.0000,N,02900.0000,E,010124,000000.0,50.6,"
       "0.000,268.62,1.5,,1.2\r\n");
@@ -931,6 +931,51 @@ static void test_cgnssinfo_diag_names_the_failing_stage() {
       "268.62,1.5,0.9,1.2\r\n");
   TEST_ASSERT_FALSE(weird.qualityParsed);
   TEST_ASSERT_TRUE(weird.diag.rfind("layout-unsupported(", 0) == 0);
+}
+
+// The DOP-rejection diagnostic names the TWO MANDATORY fields, each one's STATUS and,
+// for a usable field, its DOP value -- so "no DOP trio" can be told apart from
+// "empty", "non-numeric", "<= 0" and "> 50". Coordinate-free: the answered quartet
+// is never echoed. SYNTHETIC payloads.
+static void test_cgnssinfo_dop_rejection_diag_separates_field_status() {
+  // STANDARD layout (q=4, DOP indices 13/14): PDOP EMPTY, HDOP present and usable.
+  const parsers::CgnssInfo partial = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(partial.dopParsed);
+  TEST_ASSERT_TRUE(partial.countsParsed);  // mode + counts SURVIVE the rejection
+  // Packed per-field status: PDOP empty (2), HDOP valid (1) -> 0x21, INDEPENDENT.
+  TEST_ASSERT_EQUAL_UINT8(0x21u, partial.dopStatus);
+  TEST_ASSERT_TRUE(
+      partial.diag.rfind("dop-rejected(idx=13,14,pdop=empty,hdop=0.900000)", 0) ==
+      0);
+
+  // PDOP parsed but ABOVE the sanity bound -> gt50; HDOP still reported.
+  const parsers::CgnssInfo huge = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,51.2,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_FALSE(huge.dopParsed);
+  TEST_ASSERT_EQUAL_UINT8(0x51u, huge.dopStatus);  // PDOP > 50, HDOP valid
+  TEST_ASSERT_TRUE(huge.diag.find("pdop=gt50") != std::string::npos);
+  TEST_ASSERT_TRUE(huge.diag.find("hdop=0.900000") != std::string::npos);
+
+  // Non-numeric PDOP with an EMPTY HDOP stays a DISTINCT pair (0x32).
+  const parsers::CgnssInfo broken = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,x,,1.2\r\nOK\r\n");
+  TEST_ASSERT_EQUAL_UINT8(0x32u, broken.dopStatus);
+
+  // A MEASURED, accepted trio leaves the status UNKNOWN (0): the field says nothing
+  // about a pair that was never classified field-by-field.
+  const parsers::CgnssInfo good = parsers::parseCgnssInfo(
+      "+CGNSSINFO: 3,12,4,2,4100.0000,N,02900.0000,E,010124,000000.0,50.0,0.0,"
+      "0.0,1.5,0.9,1.2\r\nOK\r\n");
+  TEST_ASSERT_TRUE(good.dopParsed);
+  TEST_ASSERT_EQUAL_UINT8(0u, good.dopStatus);
+
+  // No coordinate / date of the answer leaks into the diagnostic.
+  TEST_ASSERT_TRUE(partial.diag.find("4100") == std::string::npos);
+  TEST_ASSERT_TRUE(partial.diag.find("010124") == std::string::npos);
 }
 
 // The marker-ONLY candidate diagnostic separates the EXACT coordinate rule that
@@ -2611,6 +2656,7 @@ int main(int, char**) {
   RUN_TEST(test_cgnssinfo_full_at_response_with_echo_is_parsed);
   RUN_TEST(test_cgnssinfo_terminal_error_response_is_absent);
   RUN_TEST(test_cgnssinfo_diag_names_the_failing_stage);
+  RUN_TEST(test_cgnssinfo_dop_rejection_diag_separates_field_status);
   RUN_TEST(test_cgnssinfo_quartet_subreason_is_reported);
   RUN_TEST(test_cgnssinfo_decimal_degrees_are_parsed);
   RUN_TEST(test_cgnssinfo_decimal_degrees_signs_and_bounds);

@@ -89,6 +89,14 @@ class FakeStore : public eventlog::Store {
   uint32_t writeCalls() const { return writeCalls_; }
   uint32_t writesOk() const { return writesOk_; }
   uint32_t reads() const { return reads_; }
+  uint16_t firstUsed() const {
+    for (uint16_t i = 0; i < cap_; ++i) {
+      if (present_[i] && !slot_[i].empty()) {
+        return i;
+      }
+    }
+    return 0;
+  }
 
  private:
   uint16_t cap_;
@@ -132,6 +140,49 @@ size_t evCount(const std::vector<eventlog::RecordView>& r, eventlog::Kind k) {
     }
   }
   return n;
+}
+
+// CRC-16/CCITT-FALSE, locally replicated ONLY to re-seal a record rewritten into its
+// PRE-EXTENSION shape (the device's own helper is internal to event_log.cpp).
+uint16_t crc16Local(const std::string& s) {
+  uint16_t crc = 0xFFFF;
+  for (unsigned char ch : s) {
+    crc ^= static_cast<uint16_t>(ch) << 8;
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021)
+                           : static_cast<uint16_t>(crc << 1);
+    }
+  }
+  return crc;
+}
+
+// Rewrite an encoded record into the OLDER layout a pre-extension firmware wrote:
+// the `|q=` tuple loses its LAST (8th) field and the CRC is re-sealed, so the record
+// is intact and VALID but the per-field DOP status is genuinely absent.
+std::string dropDopStatusField(const std::string& raw) {
+  const size_t d = raw.find("|d=");
+  if (d == std::string::npos) {
+    return raw;
+  }
+  const size_t q = raw.rfind("|q=", d);
+  if (q == std::string::npos) {
+    return raw;
+  }
+  const std::string qsec = raw.substr(q, d - q);
+  const size_t comma = qsec.rfind(',');
+  if (comma == std::string::npos) {
+    return raw;
+  }
+  std::string body = raw.substr(0, q) + qsec.substr(0, comma) + raw.substr(d);
+  const size_t x = body.rfind("|x=");
+  if (x == std::string::npos) {
+    return raw;
+  }
+  body.resize(x);
+  char buf[12];
+  std::snprintf(buf, sizeof(buf), "|x=%04X", crc16Local(body));
+  body += buf;
+  return body;
 }
 
 }  // namespace
@@ -279,6 +330,159 @@ static void test_coalescing_merges_repeats_and_caps_writes() {
   TEST_ASSERT_TRUE(recs[0].metricMax > 8.99 && recs[0].metricMax < 9.01);
   TEST_ASSERT_EQUAL_UINT32(1u, log.stats().writes);     // bounded to ONE write
   TEST_ASSERT_EQUAL_UINT32(9u, log.stats().coalesced);
+}
+
+// ===========================================================================
+// PER-FIELD DOP STATUS on the EXISTING Quality record (no new record type):
+// packed high nibble = PDOP, low nibble = HDOP; 0 unknown, 1 valid, 2 empty,
+// 3 non-numeric, 4 not > 0, 5 > 50.
+// ===========================================================================
+static void test_quality_dop_status_round_trip_and_names() {
+  FakeStore store(eventlog::kCapacity);
+  eventlog::Log log;
+  g_ms = 1000;
+  log.begin(store, nowMs, nowUs, 9);
+
+  eventlog::Event e =
+      makeEvent(eventlog::Kind::Quality, 777u, 0u, false, -1.0, "dop-missing");
+  e.diagFlags = eventlog::kDiagFixMode;
+  e.diagFixMode = 3;
+  e.diagParseStatus = 0;
+  e.diagReason = 3;
+  e.diagDopStatus = static_cast<uint8_t>((2u << 4) | 5u);  // PDOP empty, HDOP > 50
+  log.append(e);
+
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+  TEST_ASSERT_EQUAL_size_t(1u, recs.size());
+  TEST_ASSERT_TRUE(recs[0].valid);
+  TEST_ASSERT_EQUAL_UINT8(2u, recs[0].diagPdopStatus());
+  TEST_ASSERT_EQUAL_UINT8(5u, recs[0].diagHdopStatus());
+  TEST_ASSERT_EQUAL_UINT8(0x25u, recs[0].diagDopStatus);
+  TEST_ASSERT_TRUE(recs[0].raw.size() <= eventlog::kMaxRecordBytes);
+
+  // LOG_DUMP shows READABLE names, one per field (never a merged code).
+  const std::string line = eventlog::formatRecord(recs[0], 9);
+  TEST_ASSERT_TRUE(line.find("pdopst=empty") != std::string::npos);
+  TEST_ASSERT_TRUE(line.find("hdopst=gt50") != std::string::npos);
+  TEST_ASSERT_TRUE(std::string(eventlog::dopStatusText(1)) == "valid");
+  TEST_ASSERT_TRUE(std::string(eventlog::dopStatusText(0)) == "unknown");
+}
+
+// A record written BEFORE the field existed (7-field `q=` tuple, intact CRC) must
+// read back as UNKNOWN for BOTH fields -- "valid" is never inferred.
+static void test_legacy_quality_record_without_dop_status_is_unknown() {
+  FakeStore store(4);
+  eventlog::Log log;
+  g_ms = 1000;
+  log.begin(store, nowMs, nowUs, 5);
+
+  eventlog::Event e =
+      makeEvent(eventlog::Kind::Quality, 500u, 0u, false, -1.0, "dop-missing");
+  e.diagFlags = eventlog::kDiagFixMode | eventlog::kDiagSats;
+  e.diagFixMode = 3;
+  e.diagSats = 21;
+  e.diagParseStatus = 0;
+  e.diagReason = 3;
+  e.diagDopStatus = 0x25u;  // the CURRENT format carries the field
+  log.append(e);
+
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+  TEST_ASSERT_EQUAL_size_t(1u, recs.size());
+  const uint16_t slot = store.firstUsed();
+  store.setSlot(slot, dropDopStatusField(recs[0].raw));
+
+  std::vector<eventlog::RecordView> old;
+  log.readAll(old);
+  TEST_ASSERT_EQUAL_size_t(1u, old.size());
+  TEST_ASSERT_TRUE(old[0].valid);  // the rewrite kept the record intact
+  TEST_ASSERT_EQUAL_UINT8(0u, old[0].diagDopStatus);
+  TEST_ASSERT_EQUAL_UINT8(0u, old[0].diagPdopStatus());
+  TEST_ASSERT_EQUAL_UINT8(0u, old[0].diagHdopStatus());
+  const std::string line = eventlog::formatRecord(old[0], 5);
+  TEST_ASSERT_TRUE(line.find("pdopst=unknown") != std::string::npos);
+  TEST_ASSERT_TRUE(line.find("hdopst=unknown") != std::string::npos);
+  TEST_ASSERT_TRUE(line.find("st=valid") == std::string::npos);
+}
+
+// Coalescing REALLY compares the new field: identical detail/reason but a DIFFERENT
+// PDOP/HDOP status pair must not be merged into one summary record.
+static void test_quality_rejections_with_different_dop_status_do_not_coalesce() {
+  FakeStore store(8);
+  eventlog::Log log;
+  g_ms = 1000;
+  log.begin(store, nowMs, nowUs, 1);
+
+  eventlog::Event a =
+      makeEvent(eventlog::Kind::Quality, 10u, 0u, true, -1.0, "dop-missing");
+  a.diagParseStatus = 0;
+  a.diagReason = 3;
+  a.diagDopStatus = 0x23u;  // PDOP empty, HDOP non-numeric
+  eventlog::Event b = a;
+  b.uptimeMs = 20u;
+  b.diagDopStatus = 0x32u;  // PDOP non-numeric, HDOP empty
+  eventlog::Event c = a;    // a TRUE repeat of `a`: this one MAY coalesce
+  c.uptimeMs = 30u;
+
+  log.append(a);
+  g_ms += 10;
+  log.append(b);
+  g_ms += 10;
+  log.append(c);
+  g_ms += 10;
+  log.flush();
+
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+  TEST_ASSERT_EQUAL_size_t(2u, recs.size());  // a+c merged; b is its OWN record
+  uint32_t merged = 0;
+  for (const auto& r : recs) {
+    if (r.count == 2u) {
+      ++merged;
+      TEST_ASSERT_EQUAL_UINT8(0x23u, r.diagDopStatus);
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT32(1u, merged);
+}
+
+// The EXTENDED record still respects the existing byte budget, even at the worst
+// case (long detail + every diagnostic field + both DOP window bounds).
+static void test_quality_record_with_dop_status_fits_the_byte_budget() {
+  FakeStore store(4);
+  eventlog::Log log;
+  g_ms = 1000;
+  log.begin(store, nowMs, nowUs, 2);
+
+  eventlog::Event e = makeEvent(eventlog::Kind::Quality, 123456789u, 1792431118u,
+                                false, -1.0, "x");
+  for (int i = 0; i < static_cast<int>(eventlog::kMaxDetail) - 1; ++i) {
+    e.detail[i] = 'b';
+  }
+  e.detail[eventlog::kMaxDetail - 1] = 0;
+  e.diagFlags = 0x0Fu;
+  e.diagFixMode = 3;
+  e.diagSats = 99;
+  e.diagHdop = 99.99;
+  e.diagPdop = 99.99;
+  e.diagParseStatus = 0;
+  e.diagReason = 3;
+  e.diagDopStatus = 0x55u;
+  e.pdopMin = 99.99;
+  e.pdopMax = 99.99;
+  e.measUtcEpoch = 1792431118u;
+  e.utcFlags = 3u;
+  e.utcAgeMs = 600000u;
+  e.stateKey = 2u;
+  log.append(e);
+
+  std::vector<eventlog::RecordView> recs;
+  log.readAll(recs);
+  TEST_ASSERT_EQUAL_size_t(1u, recs.size());
+  TEST_ASSERT_TRUE(recs[0].raw.size() <= eventlog::kMaxRecordBytes);
+  TEST_ASSERT_EQUAL_UINT8(0x55u, recs[0].diagDopStatus);
+  TEST_ASSERT_EQUAL_UINT8(5u, recs[0].diagPdopStatus());
+  TEST_ASSERT_EQUAL_UINT8(5u, recs[0].diagHdopStatus());
 }
 
 // ===========================================================================
@@ -1117,6 +1321,10 @@ int main(int, char**) {
   RUN_TEST(test_sequence_has_no_gap_on_write_failure);
   RUN_TEST(test_ring_overwrites_the_oldest_record);
   RUN_TEST(test_coalescing_merges_repeats_and_caps_writes);
+  RUN_TEST(test_quality_dop_status_round_trip_and_names);
+  RUN_TEST(test_legacy_quality_record_without_dop_status_is_unknown);
+  RUN_TEST(test_quality_rejections_with_different_dop_status_do_not_coalesce);
+  RUN_TEST(test_quality_record_with_dop_status_fits_the_byte_budget);
   RUN_TEST(test_monotonic_time_without_utc_is_preserved);
   RUN_TEST(test_storage_failure_is_counted_and_not_fatal);
   RUN_TEST(test_reading_never_erases_or_writes);

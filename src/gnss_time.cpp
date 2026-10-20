@@ -667,6 +667,7 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Plan& plan,
           out.lastMeas.hdop = mHdop;
           out.lastMeas.pdopValid = qi.dopParsed;
           out.lastMeas.pdop = mPdop;
+          out.lastMeas.dopStatus = qi.dopStatus;
           out.lastMeas.reason = static_cast<uint8_t>(qr);
           // The MEASUREMENT time of THIS answer is SEPARATE from the accepted-fix
           // time and the event time: kept ONLY when THIS answer validated its own

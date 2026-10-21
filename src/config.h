@@ -302,9 +302,10 @@ constexpr uint32_t    TRACK_MAX_FIX_AGE_SEC  = 900;               // vs trusted 
 // ^[1-9][0-9]{0,9}$.
 constexpr const char* USERDATA_PROBE_URL  = "https://motosiklet-takip.duckdns.org/probe";
 constexpr const char* USERDATA_PROBE_HOST = "motosiklet-takip.duckdns.org";
-// 2026-10-18 controlled run. For a NEW run pick a NEW value (e.g. date-derived);
-// reusing one merges two runs in the server log and destroys the mapping.
-constexpr uint32_t    USERDATA_PROBE_RUN_ID = 2610181053;
+// 2026-10-21 controlled run (FullSequence). For a NEW run pick a NEW value (e.g.
+// date-derived); reusing one merges two runs in the server log and destroys the
+// mapping. The BaselineOnly image uses its OWN id (2610210002).
+constexpr uint32_t    USERDATA_PROBE_RUN_ID = 2610210001;
 
 // Budget for the probe BOOT PREPARATION (trusted GNSS UTC -> verified TLS
 // context 2 -> PDP). It is checked BETWEEN stages only: every blocking call

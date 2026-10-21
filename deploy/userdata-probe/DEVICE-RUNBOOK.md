@@ -15,6 +15,7 @@ Bu dosya **hazırlıktır**; bu aşamada port açılmadı, yedek okunmadı, uplo
 | Host (allowed) | `motosiklet-takip.duckdns.org` |
 | **run-id** | **`2610181053`** (sıfır değil, benzersiz; `uint32` ve `^[1-9][0-9]{0,9}$` uyumlu) |
 | Tanı imajı | `.pio/build/esp32-s3-a7670e-4g-userdata-probe/firmware.bin` — **356384 B**, sha256 `B3A2EF10817FA664D511217E9B93EE46534B69EE8B07D05481DB61CCC7B4C6C4` |
+| **Dönüş imajı (güncel)** | `.pio/build/esp32-s3-a7670e-4g-track-fair/firmware.bin` — **456208 B**, sha256 `E56032106A54705607EDB6F7CB0177A7569198F554A25F6D6E377CBA53A518A7`, **fw `Oct 21 2026 17:16:28`**, kaynak kontrol noktası **`8ec8494`** |
 | Sequence | `appcfg::USERDATA_PROBE_BASELINE_ONLY` — **false = Full** (R0→R1→R2→R3), **true = BaselineOnly** (yalnız başlıksız R0). Her mod için **YENİ run-id** zorunlu |
 | Önkoşullar | İmaj artık KENDİSİ hazırlıyor: güvenilir GNSS UTC → **TLS context 2** (saat o UTC'den, CA varsa yeniden indirilmez, TLS1.2/authmode=1/SNI=1/ignorelocaltime=0 yeniden okunup doğrulanır) → attached + aktif PDP. Hepsi sağlanmazsa açık gerekçeyle durur ve **USERDATA/HTTPACTION göndermez** (`src/probe_boot.cpp`) |
 | Gönderilen tek veri | `X-Moto-Probe: A-<run>` / `B-<run>`; **kimlik/token/koordinat yok** |
@@ -97,13 +98,18 @@ Aşağıdakilerden biri olursa sonuç **“belirsiz”** yazılır, tekrar denen
 - Sunucuda beklenen: **tek** kayıt, `step=0`, `probe_count=0`, `probe_values=[]`. `> 0` ise modemde kalıntı vardır (kanıt sunucu kaydıdır; cihaz iddiası değil).
 - Not: `Full` modda da ilk istek R0'dır ama aynı koşuda A/B yazılır; **A/B yazmadan** gözlem için **BaselineOnly** kullanılmalıdır.
 
-### 7.4 Dönüş sırası
-1. **Yedekten** geri yaz: `esptool.py --port <PORT> write_flash 0x0 "<yerel-yol>\flash-verified-20261018.bin"`
-2. `verify_flash` ile **digest** doğrula.
-3. Tek reset; `LOG_DUMP` ile `boot count` / `firmware stamp` kontrol et.
-4. **Damga `Oct 16 2026 19:39:16` çıkmazsa** dönüş farklı bir imajdır → açıkça “dönüş = yedek, 434768 B imaj DEĞİL” olarak kaydet (güncel kaynaktan derlenen imaj bu eski imajla **aynı sayılmaz**).
-5. **NVS de yedeğe döner**: tam flash yedeği `nvs` bölümünü de içerdiği için boot sayacı / event log / run-state **yedek anına** döner (kanıt: iki okuma arasındaki 286 baytlık fark yalnız `0xB03A–0xC033` NVS aralığındaydı).
-6. Modem tarafı: 7.2 uygulanıp 7.3'teki **R0 gözlemi** alınmadan "temiz modem" **iddia edilmez**; başlıksız-TEK-istek kontrolü mevcut imajda **yoktur**.
+### 7.4 Dönüş sırası (güncel track-fair imajına)
+> **Eski 16 MB tam flash yedeği geri YÜKLENMEZ:** o yedek 16 Eki 2026 imajını **ve o günkü NVS'yi**
+> (boot sayacı / event log / run-state) geri getirir; güncel yazılım ve NVS **geçmişe döndürülmez**.
+> Yedek yalnız yazma öncesi güvenlik kopyasıdır, dönüş planının parçası değildir.
+
+1. Yukarıdaki **Dönüş imajı** satırındaki bin'i yaz: `pio run -e esp32-s3-a7670e-4g-track-fair --target upload --upload-port <PORT>`
+   (yerel bin 456208 B / sha256 `E5603210…A518A7` doğrulandı).
+2. Yazma çıktısındaki **"Hash of data verified."** satırlarını her bölge için kaydet (0x0 / 0x8000 / 0xe000 / 0x10000).
+3. Tek reset; `LOG_DUMP` ile `firmware stamp` = **`Oct 21 2026 17:16:28`** ve `boot count` **artmış** olmalı.
+4. **Damga farklıysa** dönüş yanlış imajdır → açıkça "dönüş = track-fair 456208 B DEĞİL" yaz; tahmin etme.
+5. **NVS korunur:** boot sayacı/event log/run-state yedeğe dönmez; geri dönüş iddiası bu artan sayaçla kanıtlanır.
+6. Modem tarafı: 7.2 uygulanıp 7.3'teki **R0 gözlemi** alınmadan "temiz modem" **iddia edilmez**; MCU reseti temizlik sayılmaz.
 
 ## 8) Bu görevde yapılmayanlar
 Port açma, yedek okuma, upload/reset/güç döngüsü, sunucu değişikliği, commit/push — **hiçbiri yapılmadı**.

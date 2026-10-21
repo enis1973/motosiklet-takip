@@ -13,7 +13,7 @@ Bu dosya **hazırlıktır**; bu aşamada port açılmadı, yedek okunmadı, uplo
 |---|---|
 | Hedef | `https://motosiklet-takip.duckdns.org/probe` |
 | Host (allowed) | `motosiklet-takip.duckdns.org` |
-| **run-id** | **`2610181053`** (sıfır değil, benzersiz; `uint32` ve `^[1-9][0-9]{0,9}$` uyumlu) |
+| **run-id** | FullSequence **`2610210001`**, BaselineOnly **`2610210002`** (sıfır değil, benzersiz; `uint32` ve `^[1-9][0-9]{0,9}$` uyumlu; her mod kendi id'siyle) |
 | Tanı imajı | `.pio/build/esp32-s3-a7670e-4g-userdata-probe/firmware.bin` — **356384 B**, sha256 `B3A2EF10817FA664D511217E9B93EE46534B69EE8B07D05481DB61CCC7B4C6C4` |
 | **Dönüş imajı (güncel)** | `.pio/build/esp32-s3-a7670e-4g-track-fair/firmware.bin` — **456208 B**, sha256 `E56032106A54705607EDB6F7CB0177A7569198F554A25F6D6E377CBA53A518A7`, **fw `Oct 21 2026 17:16:28`**, kaynak kontrol noktası **`8ec8494`** |
 | Sequence | `appcfg::USERDATA_PROBE_BASELINE_ONLY` — **false = Full** (R0→R1→R2→R3), **true = BaselineOnly** (yalnız başlıksız R0). Her mod için **YENİ run-id** zorunlu |

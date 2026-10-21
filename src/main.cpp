@@ -1811,8 +1811,9 @@ static void runTrackLoop() {
     Serial.println(F("  [log] NVS unavailable: the event log cannot be persisted"));
   }
 
-  // run() loops FOREVER and returns ONLY when the bounded desync recovery is
-  // exhausted (no reboot loop).
+  // run() loops FOREVER: a desync now COOLS DOWN and retries the same bounded
+  // recovery, so it no longer returns there (no reboot loop, no permanent stop).
+  // It returns ONLY on a TERMINAL blocker (AuthBlocked) or an unreachable state.
   // `st` is the STATIC tracker state declared at the top of this function.
   g_status = &st;  // the stage callback reads the LIVE state for the record
   tracker::run(atModem, nowMs, delayMs, cfg, st, trackStage, nullptr);
@@ -1868,11 +1869,11 @@ static void runTrackLoop() {
     Serial.println(static_cast<unsigned long>(g_eventLog.stats().maxWriteUs));
   }
   printTrackStatus(st, tracker::Step::Desynced);
-  if (st.desyncRecoveryExhausted) {
-    logger::note("Tracking stopped: the AT channel could NOT be re-verified by the "
-                 "bounded desync recovery. Restart the device.");
+  if (st.authBarrierTripped) {
+    logger::note("Tracking stopped TERMINALLY: an UNVERIFIED authorized-header "
+                 "modem state blocks sending. Restart the device.");
   } else {
-    logger::note("Tracking stopped: the AT channel is desynchronised. Restart the device.");
+    logger::note("Tracking stopped: an explicit terminal blocker. Restart the device.");
   }
 }
 #endif  // DIAG_TRACK_LOOP

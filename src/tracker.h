@@ -198,9 +198,18 @@ struct Config {
   // handshake (AtClient::tryResync); at most desyncRecoveryRounds bounded rounds
   // are attempted, backoff apart. Blind commands are never sent on a latched
   // channel, and NO GPIO/power-cycle is available or attempted: if the link
-  // cannot be re-verified the tracker STOPS and reports the blocker explicitly.
+  // cannot be re-verified the bounded burst is spent and the tracker enters a
+  // COOLDOWN (see below); it never leaves the loop on a desync.
   uint8_t  desyncRecoveryRounds = 3;
   uint32_t desyncRecoveryBackoffMs = 5000;
+
+  // A spent burst no longer ends the loop: the UART is left COMPLETELY SILENT for
+  // a FIXED cooldown window and the SAME bounded recovery is retried afterwards.
+  // The window is a flat, configurable value (no exponential growth), so the
+  // attempt rate stays constant and predictable; the budget is renewed by the
+  // WINDOW (time), never by an individual success.
+  uint32_t desyncCooldownMs = 300000;      // fixed cooldown window: 5 minutes
+  uint32_t desyncCooldownSliceMs = 5000;   // tick/console granularity while cooling
 
   // Bounded waits between cycles.
   uint32_t fixRetryIntervalMs = 30000;  // pause after "no fix" before retrying
@@ -525,7 +534,15 @@ struct Status {
 
   // --- Bounded DESYNC recovery (unattended tracking) -----------------------
   uint8_t  desyncRecoveries = 0;       // bounded rounds already attempted
-  bool     desyncRecoveryExhausted = false;  // all rounds failed: reported stop
+  bool     desyncRecoveryExhausted = false;  // all rounds failed: cooling down
+
+  // --- DESYNC COOLDOWN (replaces the former terminal stop) ------------------
+  // While a cooldown is active NOTHING is written to the UART (not even the fixed
+  // "AT" probe); the console/onTick tick keeps running and the loop keeps the SAME
+  // Status and the SAME position queue. The flag -- never a 0 sentinel -- says
+  // whether a countdown is armed, so a clock that reads 0 (or wraps) is harmless.
+  bool     desyncCooldownActive = false;
+  uint32_t desyncCooldownStartMs = 0;   // start of the current cooldown window
 
   // --- EXPERIMENTAL authorized-HTTP blocker --------------------------------
   // An experimental USERDATA header was applied and its cleanup is NOT
@@ -559,9 +576,12 @@ enum class Step {
                    // scheduler keeps the send gate reachable in between)
   BackoffWait,     // a network failure occurred; back off before retrying
   NotReady,        // handshake/TLS/clock/root/network not ready; retry later
-  Desynced,        // AT channel lost sync -> bounded recovery, else run() stops
+  Desynced,        // AT channel lost sync -> bounded recovery, else a cooldown
+  DesyncCooldown,  // the bounded burst is spent: the UART stays SILENT until the
+                   // (capped) cooldown expires, then the SAME bounded recovery is
+                   // retried -- tick/console keep running, nothing is reset
   AuthBlocked,     // an experimental USERDATA header left an UNVERIFIED modem
-                   // state: STOP (no retry storm) and keep the queued records
+                    // state: TERMINAL, STOP (no retry storm), queued records kept
 };
 
 using StageFn = void (*)(void* ctx, const char* stage);
@@ -578,8 +598,10 @@ uint32_t nextWakeMs(const Config& cfg, const Status& st, uint32_t nowMs);
 Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
           Status& st, StageFn onStage = nullptr, void* ctx = nullptr);
 
-// Drives step() forever with bounded, backoff-aware sleeps. Returns ONLY when a
-// desync stops it (no reboot loop, no permanent stop on "no fix").
+// Drives step() forever with bounded, backoff-aware sleeps. A desync does NOT
+// return: the burst is spent, the loop cools down (UART silent, tick alive) and
+// then retries the same bounded recovery. It returns ONLY on a TERMINAL blocker
+// (AuthBlocked) or an unreachable state -- never on "no fix", never on a desync.
 void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
          Status& st, StageFn onStage = nullptr, void* ctx = nullptr);
 

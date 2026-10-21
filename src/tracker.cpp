@@ -195,6 +195,8 @@ const char* stepText(Step s) {
       return "NOT_READY";
     case Step::Desynced:
       return "DESYNCED";
+    case Step::DesyncCooldown:
+      return "DESYNC_COOLDOWN";
     case Step::AuthBlocked:
       return "AUTH_BLOCKED";
   }
@@ -369,18 +371,13 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
   }
   st.active = true;
 
-  // --- 0) Desync guard: nothing may be sent on a lost channel --------------
-  if (at.desynchronized()) {
-    st.desynced = true;
-    st.lastReason = "AT channel desynchronised; no further commands are sent";
-    emitEvent(cfg, eventlog::Kind::Desync, now(), 0, /*coalescable=*/true, -1.0,
-              "AT channel desynchronised");
-    return Step::Desynced;
-  }
+  // GATE ORDER (fixed, asserted by the tests):
+  //   onTick -> AuthBlocked -> DESYNC COOLDOWN -> DESYNC/recovery -> normal work.
 
   // An experimental USERDATA header may still be installed in the modem. This
-  // is a process-wide terminal blocker, independent of whether a record is
-  // currently queued: stop before the startup root check (or any other AT
+  // is a process-wide TERMINAL blocker, independent of whether a record is
+  // currently queued. It is checked BEFORE the cooldown gate, so a cooldown can
+  // never DEFER (or hide) it: stop before the startup root check (or any other AT
   // traffic) and do not mark that check as completed.
   if (httpstest::authorizationBarrierActive()) {
     st.authBarrierTripped = true;
@@ -393,6 +390,43 @@ Step step(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
     emitEvent(cfg, eventlog::Kind::Recovery, now(), 0, /*coalescable=*/true,
               -1.0, "auth_barrier");
     return Step::AuthBlocked;
+  }
+
+  // --- 0a) DESYNC COOLDOWN: the UART is left COMPLETELY ALONE -----------------
+  // The bounded burst is spent, so NOTHING is written until the fixed window
+  // expires -- not even the fixed "AT" probe -- and no health/position request is
+  // prepared (an unverified channel must never carry an HTTP attempt). The console
+  // tick above already ran, so the log console stays alive while cooling. Elapsed
+  // time uses UNSIGNED arithmetic (wrap-safe); the FLAG, never a 0 sentinel, says
+  // whether a countdown is armed, so a clock reading 0 is harmless.
+  if (st.desyncCooldownActive) {
+    const uint32_t cooledMs = now() - st.desyncCooldownStartMs;
+    if (cooledMs < cfg.desyncCooldownMs) {
+      st.lastErrorClass = "AT_DESYNC";
+      return Step::DesyncCooldown;
+    }
+    // Window elapsed: reopen a FRESH bounded burst. The budget is renewed by TIME
+    // only -- an individual success never refills it. Control then FALLS THROUGH to
+    // the desync gate below, so the bounded tryResync/verification runs BEFORE any
+    // GNSS/net/TLS/health work; if it fails, normal tracking is NOT entered.
+    st.desyncCooldownActive = false;
+    st.desyncRecoveryExhausted = false;
+    st.desyncRecoveries = 0;
+    st.lastReason = "desync cooldown elapsed; retrying the bounded AT recovery";
+    reportStage(onStage, ctx, st.lastReason.c_str());
+    emitEvent(cfg, eventlog::Kind::Recovery, now(), 0, /*coalescable=*/true, -1.0,
+              "desync_cooldown_elapsed");
+  }
+
+  // --- 0) Desync guard: nothing may be sent on a lost channel --------------
+  // While the latch holds, ONLY the bounded drain + verified handshake runs (in
+  // run()); no GNSS/net/TLS/health command can be reached from here.
+  if (at.desynchronized()) {
+    st.desynced = true;
+    st.lastReason = "AT channel desynchronised; no further commands are sent";
+    emitEvent(cfg, eventlog::Kind::Desync, now(), 0, /*coalescable=*/true, -1.0,
+              "AT channel desynchronised");
+    return Step::Desynced;
   }
 
   // --- 1) Bounded AT handshake (once) --------------------------------------
@@ -1826,22 +1860,38 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
         // Only BOUNDED, SAFE recovery is attempted: the stale input is DRAINED and
         // the link is re-proven with the fixed "AT" handshake (AtClient::tryResync)
         // -- no command is ever sent blindly on a latched channel, and NO GPIO or
-        // modem power-cycle is available or performed. If every bounded round
-        // fails, the tracker STOPS and reports the blocker explicitly.
-        if (st.desyncRecoveryExhausted) {
-          return;
+        // modem power-cycle is available or performed. When every bounded round is
+        // spent the loop does NOT stop: it ENTERS A COOLDOWN (the UART stays silent)
+        // and retries the same bounded flow once the window expires.
+        if (st.desyncCooldownActive) {
+          // The countdown owns the state now: the channel is not touched here.
+          waitMs = cfg.desyncCooldownSliceMs;
+          delay(waitMs > 0 ? waitMs : 1);
+          continue;
         }
         if (st.desyncRecoveries >= cfg.desyncRecoveryRounds) {
+          // BURST SPENT -> COOLDOWN. The window is a FLAT cfg.desyncCooldownMs (no
+          // growth), so the attempts per hour stay constant and bounded without a
+          // reboot and without a permanent stop; the position queue and the Status
+          // object are untouched (nothing is recreated). On expiry step() re-enters
+          // the DESYNC gate, i.e. the bounded tryResync/verification runs BEFORE any
+          // GNSS/net/TLS/health work -- and if it fails, normal tracking is NOT
+          // entered (the latch is never ignored).
           st.desyncRecoveryExhausted = true;
+          st.desyncCooldownActive = true;
+          st.desyncCooldownStartMs = now();
           st.lastErrorClass = "AT_DESYNC";
           st.lastReason =
               "AT channel could not be re-verified by the bounded desync recovery "
-              "(drain + verified handshake); tracking STOPPED -- this is an "
-              "explicit blocker, not a silent stop";
+              "(drain + verified handshake); tracking PAUSED for a cooldown, then "
+              "the same bounded recovery is retried (no reboot, no blind retries)";
           reportStage(onStage, ctx, st.lastReason.c_str());
           emitEvent(cfg, eventlog::Kind::Recovery, now(), 0,
-                    /*coalescable=*/true, -1.0, "desync_recovery_exhausted");
-          return;  // no reboot loop, no blind retries
+                    /*coalescable=*/true, -1.0,
+                    "desync_recovery_exhausted -> cooldown");
+          waitMs = cfg.desyncCooldownSliceMs;
+          delay(waitMs > 0 ? waitMs : 1);
+          continue;
         }
         ++st.desyncRecoveries;
         reportStage(onStage, ctx,
@@ -1875,10 +1925,21 @@ void run(AtClient& at, at::NowFn now, at::DelayFn delay, const Config& cfg,
                                         static_cast<uint8_t>(
                                             st.desyncRecoveries - 1));
         delay(waitMs > 0 ? waitMs : 1);
-        continue;  // next round: a re-verified link resumes, otherwise it stops
+        continue;  // next round: a re-verified link resumes, otherwise it cools
+      }
+      case Step::DesyncCooldown: {
+        // SILENT wait: the UART is not touched. The wait is served in SHORT
+        // slices so the console tick and the status cadence keep running while the
+        // (capped) cooldown counts down; wrap-safe unsigned subtraction again.
+        const uint32_t cooledMs = now() - st.desyncCooldownStartMs;
+        const uint32_t remainingMs =
+            cooledMs < cfg.desyncCooldownMs ? (cfg.desyncCooldownMs - cooledMs) : 0u;
+        waitMs = remainingMs < cfg.desyncCooldownSliceMs ? remainingMs
+                                                        : cfg.desyncCooldownSliceMs;
+        break;
       }
       default:
-        return;  // stop cleanly and report; NO automatic reboot loop
+        return;  // stop cleanly and report (AuthBlocked / unknown)
     }
 
     waitMs = trackpolicy::clipWait(waitMs, cfg.maxSleepMs);

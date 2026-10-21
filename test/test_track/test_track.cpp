@@ -11,7 +11,8 @@
 //   * new / old / invalid fixes are classified correctly;
 //   * at most ONE position per 60 s;
 //   * time keeps progressing (and millis() wraparound is handled);
-//   * network failure backoff grows and is capped; a desync stops everything;
+//   * network failure backoff grows and is capped; a desync spends a BOUNDED
+//     burst, then cools down (UART silent, tick alive) and retries it;
 //   * after a fix loss the tracker re-acquires instead of giving up.
 // ---------------------------------------------------------------------------
 
@@ -2730,17 +2731,51 @@ static void test_next_wake_gate_coverage() {
 // Recording wrapper: captures the EXACT sleeps run() itself asks for. The AtClient
 // keeps its own mockDelay, so this records ONLY run()'s loop wait -- never an
 // internal AT timeout.
+//
+// CHANGED CONTRACT: run() no longer returns on a desync (the burst is spent, the
+// loop cools down and retries the SAME bounded recovery), so every run()-based
+// desync test bounds the loop by throwing from the recorder -- either after a
+// fixed number of waits, or as soon as the state under watch is reached. Every
+// unwound path still leaves the port-free mock stream untouched.
 std::vector<uint32_t> g_runWaits;
+struct StopRunLoop {};
+const tracker::Status* g_watchStatus = nullptr;
+
+// Bound by ITERATION COUNT (used where the loop must simply be stopped).
 void recordRunWait(uint32_t ms) {
   g_runWaits.push_back(ms);
   g_now += ms;
+  if (g_runWaits.size() >= 40u) {
+    throw StopRunLoop();
+  }
+}
+
+// Bound as soon as the COOLDOWN is armed (the burst is spent).
+void recordRunWaitUntilCooldown(uint32_t ms) {
+  g_runWaits.push_back(ms);
+  g_now += ms;
+  if (g_watchStatus != nullptr && g_watchStatus->desyncCooldownActive) {
+    throw StopRunLoop();
+  }
+}
+
+// Bound as soon as a bounded recovery has RE-VERIFIED the channel.
+void recordRunWaitUntilRecovered(uint32_t ms) {
+  g_runWaits.push_back(ms);
+  g_now += ms;
+  if (g_watchStatus != nullptr && !g_watchStatus->desynced &&
+      g_watchStatus->desyncRecoveries > 0) {
+    throw StopRunLoop();
+  }
 }
 
 // run() must actually USE nextWakeMs (the pure helper alone is not enough): draining
 // a BACKLOG must NOT park for the 30 s no-fix retry.
 static void test_run_uses_next_wake_and_never_parks_a_backlog() {
   tracker::Config cfg = testCfg();
-  cfg.desyncRecoveryRounds = 0;  // a desync stops run() immediately
+  cfg.desyncRecoveryRounds = 0;  // the FIRST desync already spends the burst
+  cfg.desyncCooldownMs = 60000u;     // keep the (silent) cooldown short here
+  cfg.desyncCooldownSliceMs = 5000u;
   cfg.sampleIntervalMs = 5000;
   cfg.movingSampleIntervalMs = 5000;
   cfg.cadence.movingSendIntervalSec = 5;
@@ -2784,8 +2819,14 @@ static void test_run_uses_next_wake_and_never_parks_a_backlog() {
   g_now = 0;
   g_runWaits.clear();
   AtClient client(s, mockNow, mockDelay, slowLinkLimits());
-  tracker::run(client, mockNow, recordRunWait, cfg, st);
-
+  bool bounded = false;
+  try {
+    tracker::run(client, mockNow, recordRunWait, cfg, st);
+  } catch (const StopRunLoop&) {
+    bounded = true;
+  }
+  TEST_ASSERT_TRUE_MESSAGE(bounded,
+                           "run() must not RETURN on a desync any more (cooldown)");
   TEST_ASSERT_TRUE(g_runWaits.size() > 0u);
   TEST_ASSERT_TRUE(st.queueSent >= 1u);  // the backlog drained at least one record
   for (size_t i = 0; i < g_runWaits.size(); ++i) {
@@ -3884,6 +3925,8 @@ static void test_desync_recovery_reverifies_caches_and_never_powers_off() {
   tracker::Config cfg = testCfg();
   cfg.desyncRecoveryRounds = 1;
   cfg.desyncRecoveryBackoffMs = 100u;
+  cfg.desyncCooldownMs = 60000u;       // the burst is spent here, not a stop
+  cfg.desyncCooldownSliceMs = 5000u;
   tracker::Status st;
   seedLoadStatus(st);
   st.handshakeOk = true;
@@ -3901,10 +3944,22 @@ static void test_desync_recovery_reverifies_caches_and_never_powers_off() {
   TEST_ASSERT_TRUE(client.desynchronized());
   g_now += 1000u;
 
-  tracker::run(client, mockNow, mockDelay, cfg, st);
+  // NEW CONTRACT: run() no longer RETURNS here; the spent burst cools down. The
+  // recorder unwinds as soon as the cooldown is armed.
+  g_watchStatus = &st;
+  bool cooledDown = false;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+  } catch (const StopRunLoop&) {
+    cooledDown = true;
+  }
+  g_watchStatus = nullptr;
 
+  TEST_ASSERT_TRUE_MESSAGE(cooledDown,
+                           "a spent burst must enter a cooldown, not return");
   TEST_ASSERT_EQUAL_UINT8(1u, st.desyncRecoveries);
   TEST_ASSERT_TRUE(st.desyncRecoveryExhausted);   // the blocker is REPORTED
+  TEST_ASSERT_TRUE(st.desyncCooldownActive);      // ...and the loop stays alive
   TEST_ASSERT_FALSE(st.contextVerified);          // the TLS cache was invalidated
   TEST_ASSERT_FALSE(st.netReady);
   // Proof that the READINESS cache was invalidated, not trusted: the full
@@ -3917,11 +3972,14 @@ static void test_desync_recovery_reverifies_caches_and_never_powers_off() {
 }
 
 // If the link cannot be re-verified, EVERY bounded round is spent and then the
-// tracker stops with the blocker stated -- never a blind retry, never a reset.
+// tracker PAUSES in a cooldown with the blocker stated -- never a blind retry,
+// never a reset, and (CHANGED CONTRACT) never a terminal return.
 static void test_desync_recovery_is_bounded_and_reports_the_blocker() {
   tracker::Config cfg = testCfg();
   cfg.desyncRecoveryRounds = 2;
   cfg.desyncRecoveryBackoffMs = 100u;
+  cfg.desyncCooldownMs = 60000u;
+  cfg.desyncCooldownSliceMs = 5000u;
   tracker::Status st;
   seedLoadStatus(st);
 
@@ -3933,10 +3991,21 @@ static void test_desync_recovery_is_bounded_and_reports_the_blocker() {
   TEST_ASSERT_TRUE(client.desynchronized());
   g_now += 1000u;
 
-  tracker::run(client, mockNow, mockDelay, cfg, st);
+  g_watchStatus = &st;
+  bool cooledDown = false;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+  } catch (const StopRunLoop&) {
+    cooledDown = true;
+  }
+  g_watchStatus = nullptr;
 
+  TEST_ASSERT_TRUE_MESSAGE(cooledDown,
+                           "a spent burst must enter a cooldown, not return");
   TEST_ASSERT_EQUAL_UINT8(2u, st.desyncRecoveries);  // both bounded rounds
   TEST_ASSERT_TRUE(st.desyncRecoveryExhausted);
+  TEST_ASSERT_TRUE(st.desyncCooldownActive);
+  TEST_ASSERT_EQUAL_UINT32(60000u, cfg.desyncCooldownMs);  // FIXED (no growth)
   TEST_ASSERT_TRUE(st.desynced);                    // the state is reported honestly
   TEST_ASSERT_TRUE(st.lastErrorClass == "AT_DESYNC");
   TEST_ASSERT_TRUE(st.lastReason.find("could not be re-verified") !=
@@ -3945,6 +4014,282 @@ static void test_desync_recovery_is_bounded_and_reports_the_blocker() {
   TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
   TEST_ASSERT_TRUE(s.tx().find("+CGNSSPWR") == std::string::npos);
   TEST_ASSERT_TRUE(s.tx().find("+CFUN") == std::string::npos);
+}
+
+// ===========================================================================
+// DESYNC COOLDOWN (the former TERMINAL stop is GONE). A spent burst must NOT end
+// the loop: the UART stays SILENT (no AT traffic at all, so no unverified HTTP is
+// ever attempted), the console/onTick tick keeps running, the SAME Status + queue
+// survive, and the SAME bounded recovery is retried when the window expires.
+// ===========================================================================
+int g_cooldownTicks = 0;
+void countTick(void*) { ++g_cooldownTicks; }
+
+static void test_desync_burst_spent_cools_down_silently_with_the_tick_alive() {
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 1;
+  cfg.desyncRecoveryBackoffMs = 100u;
+  cfg.desyncCooldownMs = 300000u;   // the shipped FIRST window: 5 minutes
+  cfg.desyncCooldownSliceMs = 5000u;
+  cfg.onTick = countTick;
+  cfg.onTickCtx = nullptr;
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.handshakeOk = true;
+
+  ScriptedStream s;  // NOTHING is answered: the burst cannot be re-verified
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  client.begin();
+  std::string resp;
+  (void)client.send("AT+CGPSINFO", resp, 50, 0);
+  TEST_ASSERT_TRUE(client.desynchronized());
+  g_now += 1000u;
+  g_cooldownTicks = 0;
+
+  g_watchStatus = &st;
+  bool cooledDown = false;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+  } catch (const StopRunLoop&) {
+    cooledDown = true;
+  }
+  g_watchStatus = nullptr;
+
+  TEST_ASSERT_TRUE_MESSAGE(cooledDown, "a spent burst must not leave run()");
+  TEST_ASSERT_TRUE(st.desyncCooldownActive);
+  TEST_ASSERT_EQUAL_UINT32(300000u, cfg.desyncCooldownMs);  // FLAT, configurable
+  TEST_ASSERT_TRUE_MESSAGE(g_cooldownTicks > 0,
+                           "the console/onTick tick must keep running");
+
+  // Still INSIDE the window (1 s before the end): the step reports the cooldown and
+  // writes NOTHING to the channel.
+  const size_t txAtCooldown = s.tx().size();
+  const uint32_t armedAt = st.desyncCooldownStartMs;
+  g_now = armedAt + (cfg.desyncCooldownMs - 1000u);
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::DesyncCooldown,
+                        (int)tracker::step(client, mockNow, mockDelay, cfg, st));
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(txAtCooldown),
+                           static_cast<uint32_t>(s.tx().size()));
+  TEST_ASSERT_TRUE(st.lastErrorClass == "AT_DESYNC");
+
+  // THE COOLDOWN ENDS at exactly 300 s -> the DESYNC/recovery gate opens: the step
+  // returns Desynced (the bounded drain + verified handshake path) and NOT normal
+  // work. No GNSS/net/TLS/health command may even be prepared, and the step itself
+  // writes nothing (the probe is issued by the recovery branch).
+  g_now = armedAt + cfg.desyncCooldownMs;
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::Desynced,
+                        (int)tracker::step(client, mockNow, mockDelay, cfg, st));
+  TEST_ASSERT_FALSE(st.desyncCooldownActive);
+  TEST_ASSERT_FALSE(st.desyncRecoveryExhausted);
+  TEST_ASSERT_EQUAL_UINT8(0u, st.desyncRecoveries);  // fresh burst, nothing done yet
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(txAtCooldown),
+                           static_cast<uint32_t>(s.tx().size()));
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGNSSPWR") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CGATT") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+CSSLCFG") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPINIT") == std::string::npos);
+
+  // GATE ORDER: AuthBlocked is checked BEFORE the cooldown, so an ARMED cooldown
+  // can never DEFER (or hide) the terminal blocker.
+  tracker::Status stAuth;
+  seedLoadStatus(stAuth);
+  stAuth.desyncCooldownActive = true;
+  stAuth.desyncCooldownStartMs = g_now;  // just armed: 0 s elapsed
+  httpstest::latchAuthorizationBarrierForTests();
+  const size_t txBeforeAuth = s.tx().size();
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::AuthBlocked,
+                        (int)tracker::step(client, mockNow, mockDelay, cfg, stAuth));
+  TEST_ASSERT_TRUE(stAuth.authBarrierTripped);
+  TEST_ASSERT_TRUE(stAuth.lastErrorClass == "AUTH_BARRIER");
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(txBeforeAuth),
+                           static_cast<uint32_t>(s.tx().size()));
+}
+
+static void test_desync_cooldown_expires_then_recovery_resumes_tracking() {
+  // THE REGRESSION for the proven defect: the OLD code returned from run() here,
+  // so tracking NEVER resumed without a power-cycle.
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 1;
+  cfg.desyncRecoveryBackoffMs = 100u;
+  cfg.desyncCooldownMs = 60000u;
+  cfg.desyncCooldownSliceMs = 5000u;
+  tracker::Status st;
+  seedOneQueuedRecord(st);  // one point waiting in the (RAM) queue
+  st.handshakeOk = true;
+
+  ScriptedStream s;  // the burst starts SILENT
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  client.begin();
+  std::string resp;
+  (void)client.send("AT+CGPSINFO", resp, 50, 0);
+  TEST_ASSERT_TRUE(client.desynchronized());
+  g_now += 1000u;
+
+  g_watchStatus = &st;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+  } catch (const StopRunLoop&) {
+  }
+  g_watchStatus = nullptr;
+  TEST_ASSERT_TRUE(st.desyncCooldownActive);
+  const uint8_t queuedBefore = st.queue.count;
+  TEST_ASSERT_EQUAL_UINT8(1u, queuedBefore);  // nothing recreated, nothing lost
+  const size_t txAtCooldown = s.tx().size();
+
+  // PHASE 2: inside the window NOT ONE byte is written to the channel.
+  g_now += 30000u;
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::DesyncCooldown,
+                        (int)tracker::step(client, mockNow, mockDelay, cfg, st));
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(txAtCooldown),
+                           static_cast<uint32_t>(s.tx().size()));
+
+  // PHASE 3: the link answers again AND the window has elapsed -> the SAME bounded
+  // recovery is retried and tracking continues.
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  s.addRule("ATE0", "OK\r\n");
+  g_now += 31000u;  // 61 s > the 60 s window
+  g_watchStatus = &st;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilRecovered, cfg, st);
+  } catch (const StopRunLoop&) {
+  }
+  g_watchStatus = nullptr;
+
+  TEST_ASSERT_FALSE(st.desyncCooldownActive);       // the window closed
+  TEST_ASSERT_FALSE(st.desyncRecoveryExhausted);
+  TEST_ASSERT_EQUAL_UINT8(1u, st.desyncRecoveries); // a FRESH burst (renewed by TIME)
+  TEST_ASSERT_FALSE(st.desynced);                   // the channel was re-proven
+  TEST_ASSERT_EQUAL_UINT8(queuedBefore, st.queue.count);  // the queue survived
+
+  // THE RETRY DELTA: the FIRST bytes written after the window are the bare "AT"
+  // probe of the bounded drain/verification -- NOT a normal GNSS/net/TLS/health
+  // command, which is the proof that the RECOVERY gate ran BEFORE normal work.
+  const std::string retryTx = s.tx().substr(txAtCooldown);
+  TEST_ASSERT_TRUE(retryTx.size() >= 2u);
+  TEST_ASSERT_EQUAL_INT(0, retryTx.compare(0, 2, "AT"));
+  TEST_ASSERT_TRUE(retryTx.compare(0, 3, "AT+") != 0);
+  TEST_ASSERT_TRUE(retryTx.find("AT+CGNSSPWR") == std::string::npos);
+  TEST_ASSERT_TRUE(retryTx.find("AT+CGATT") == std::string::npos);
+  TEST_ASSERT_TRUE(retryTx.find("AT+CSSLCFG") == std::string::npos);
+  TEST_ASSERT_TRUE(retryTx.find("AT+HTTPINIT") == std::string::npos);
+}
+
+static void test_desync_success_does_not_renew_the_budget() {
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 2;
+  cfg.desyncRecoveryBackoffMs = 100u;
+  cfg.desyncCooldownMs = 60000u;
+  cfg.desyncCooldownSliceMs = 5000u;
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.handshakeOk = true;
+
+  ScriptedStream s;
+  s.addRule("AT", "OK\r\n", 0, std::string(), /*exact=*/true);
+  s.addRule("ATE0", "OK\r\n");
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  client.begin();
+  std::string resp;
+
+  // TWO desyncs, EACH re-verified successfully: an individual success must NOT
+  // refill the budget.
+  for (int i = 0; i < 2; ++i) {
+    (void)client.send("AT+CGPSINFO", resp, 50, 0);
+    TEST_ASSERT_TRUE(client.desynchronized());
+    g_now += 1000u;
+    g_watchStatus = &st;
+    try {
+      tracker::run(client, mockNow, recordRunWaitUntilRecovered, cfg, st);
+    } catch (const StopRunLoop&) {
+    }
+    g_watchStatus = nullptr;
+    TEST_ASSERT_FALSE(st.desynced);
+    TEST_ASSERT_FALSE(st.desyncCooldownActive);
+  }
+  TEST_ASSERT_EQUAL_UINT8(2u, st.desyncRecoveries);  // spent, NOT renewed
+
+  // The THIRD desync spends the already-used burst: cooldown, no extra round.
+  (void)client.send("AT+CGPSINFO", resp, 50, 0);
+  TEST_ASSERT_TRUE(client.desynchronized());
+  g_now += 1000u;
+  g_watchStatus = &st;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+  } catch (const StopRunLoop&) {
+  }
+  g_watchStatus = nullptr;
+  TEST_ASSERT_TRUE(st.desyncCooldownActive);
+  TEST_ASSERT_EQUAL_UINT8(2u, st.desyncRecoveries);
+}
+
+static void test_desync_cooldown_is_fixed_and_wraps_safely() {
+  tracker::Config cfg = testCfg();
+  cfg.desyncRecoveryRounds = 0;  // every burst is spent at once
+  cfg.desyncCooldownMs = 60000u;  // FLAT window: it never grows
+  cfg.desyncCooldownSliceMs = 5000u;
+  tracker::Status st;
+  seedLoadStatus(st);
+  st.handshakeOk = true;
+
+  ScriptedStream s;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  client.begin();
+  std::string resp;
+  (void)client.send("AT+CGPSINFO", resp, 50, 0);
+  TEST_ASSERT_TRUE(client.desynchronized());
+
+  // CLOCK AT ZERO: the countdown must not depend on now() being non-zero (the
+  // FLAG, not a 0 sentinel, says a window is armed).
+  g_now = 0;
+  g_watchStatus = &st;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+  } catch (const StopRunLoop&) {
+  }
+  g_watchStatus = nullptr;
+  TEST_ASSERT_TRUE(st.desyncCooldownActive);
+
+  // Every further failed burst waits the SAME flat window (NO exponential growth),
+  // so the attempt RATE stays constant under a permanent fault: the re-armed start
+  // is always within one window of the moment it was armed.
+  uint32_t prevStart = st.desyncCooldownStartMs;
+  for (int i = 0; i < 3; ++i) {
+    g_now += cfg.desyncCooldownMs + 1000u;  // the window elapses
+    g_watchStatus = &st;
+    try {
+      tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+    } catch (const StopRunLoop&) {
+    }
+    g_watchStatus = nullptr;
+    TEST_ASSERT_TRUE(st.desyncCooldownActive);
+    TEST_ASSERT_TRUE(st.desyncCooldownStartMs != prevStart);  // re-armed
+    TEST_ASSERT_TRUE((g_now - st.desyncCooldownStartMs) <= cfg.desyncCooldownMs);
+    prevStart = st.desyncCooldownStartMs;
+  }
+
+  // CLOCK WRAPAROUND: a window that starts just below 2^32 and ends after it.
+  g_now = 0xFFFFFF00u;  // ~256 ms before the millis() wrap
+  tracker::Status st2;
+  seedLoadStatus(st2);
+  st2.handshakeOk = true;
+  ScriptedStream s2;
+  AtClient client2(s2, mockNow, mockDelay, testLimits());
+  client2.begin();
+  (void)client2.send("AT+CGPSINFO", resp, 50, 0);
+  TEST_ASSERT_TRUE(client2.desynchronized());
+  g_watchStatus = &st2;
+  try {
+    tracker::run(client2, mockNow, recordRunWaitUntilCooldown, cfg, st2);
+  } catch (const StopRunLoop&) {
+  }
+  g_watchStatus = nullptr;
+  TEST_ASSERT_TRUE(st2.desyncCooldownActive);
+  g_now += 30000u;  // crosses the wrap, still INSIDE the window
+  TEST_ASSERT_EQUAL_INT((int)tracker::Step::DesyncCooldown,
+                        (int)tracker::step(client2, mockNow, mockDelay, cfg, st2));
+  g_now += 31000u;  // 61 s of WRAP-SAFE elapsed time
+  TEST_ASSERT_TRUE(tracker::step(client2, mockNow, mockDelay, cfg, st2) !=
+                   tracker::Step::DesyncCooldown);
 }
 
 // A transport failure keeps the record AND drops the "link ready" verdict, so the
@@ -4925,7 +5270,15 @@ static void test_event_log_classifies_a_desync_and_recovery() {
   TEST_ASSERT_TRUE(client.desynchronized());
   g_now += 1000u;
 
-  tracker::run(client, mockNow, mockDelay, cfg, st);
+  // CHANGED CONTRACT: run() cools down instead of returning; unwind at the cooldown
+  // (the Desync + Recovery records must already be persisted).
+  g_watchStatus = &st;
+  try {
+    tracker::run(client, mockNow, recordRunWaitUntilCooldown, cfg, st);
+  } catch (const StopRunLoop&) {
+  }
+  g_watchStatus = nullptr;
+  TEST_ASSERT_TRUE(st.desyncCooldownActive);
 
   log.flush();
   std::vector<eventlog::RecordView> recs;
@@ -5692,6 +6045,10 @@ int main(int, char**) {
   RUN_TEST(test_net_recovery_separates_sim_and_registration);
   RUN_TEST(test_desync_recovery_reverifies_caches_and_never_powers_off);
   RUN_TEST(test_desync_recovery_is_bounded_and_reports_the_blocker);
+  RUN_TEST(test_desync_burst_spent_cools_down_silently_with_the_tick_alive);
+  RUN_TEST(test_desync_cooldown_expires_then_recovery_resumes_tracking);
+  RUN_TEST(test_desync_success_does_not_renew_the_budget);
+  RUN_TEST(test_desync_cooldown_is_fixed_and_wraps_safely);
   RUN_TEST(test_http_failure_keeps_the_record_and_reverifies_the_link);
   RUN_TEST(test_tls_handshake_failure_is_tls_class_and_keeps_the_record);
   RUN_TEST(test_send_failures_coalesce_by_code_across_durations);

@@ -2292,6 +2292,10 @@ void GnssReadyFlow::beginProbe() {
 void GnssReadyFlow::feedPowerState(GnssPowerState state) {
   if (_state == State::AwaitInitialPower) {
     _initialState = state;
+    // VERIFIED power evidence: a read-back ON is the module's own statement that
+    // the engine is powered. Together with the READY URC / an ACCEPTED power-on it
+    // is what may certify readiness later -- a well-formed position answer is not.
+    _powerConfirmedOn = (state == GnssPowerState::On);
     // Power on only when the engine is not already ON, and only ONCE: a redundant
     // AT+CGNSSPWR=1 must never be piled on top of one already sent.
     if (state != GnssPowerState::On && !_powerOnSent) {
@@ -2307,6 +2311,9 @@ void GnssReadyFlow::feedPowerState(GnssPowerState state) {
 
   if (_state == State::AwaitOffConfirm) {
     if (state == GnssPowerState::Off) {
+      // OFF is CONFIRMED: the earlier ON evidence is STALE and must NOT survive the
+      // power-cycle. Only an ACCEPTED re-power (or a fresh read-back ON) restores it.
+      _powerConfirmedOn = false;
       _action = GnssReadyAction::SendPowerOnAgain;
       _state = State::AwaitPowerOnAgain;
       return;
@@ -2331,9 +2338,11 @@ void GnssReadyFlow::feedPowerOn(GnssCmdOutcome outcome) {
   }
   _powerOnSent = true;
   if (outcome == GnssCmdOutcome::Accepted) {
-    // "Accepted" is recorded for the summary, but deliberately NOT treated as
-    // readiness: only the READY URC or a well-formed fix answer can do that.
+    // "Accepted" is boot/power EVIDENCE (a required precondition), never readiness
+    // on its own: only the READY URC, or a well-formed fix answer TOGETHER with
+    // this evidence, can certify the engine.
     _powerOnAccepted = true;
+    _powerConfirmedOn = true;
   }
   if (_state == State::AwaitPowerOnAgain) {
     _action = GnssReadyAction::WaitReadyAgain;
@@ -2377,10 +2386,25 @@ void GnssReadyFlow::feedProbe(GnssProbeOutcome cgps, GnssProbeOutcome cgnss) {
   }
   ++_probeRounds;
 
-  // A well-formed answer from EITHER command proves the engine is running, even
-  // when the READY URC was never seen.
-  if (cgps == GnssProbeOutcome::Answered || cgnss == GnssProbeOutcome::Answered) {
+  // A well-formed answer from EITHER command proves the AT QUERIES work -- it is
+  // NOT proof that the GNSS engine is powered/booted. Readiness therefore ALSO
+  // requires the verified power/boot evidence collected earlier in this flow (a
+  // read-back ON, or an ACCEPTED power-on command). Without it an EMPTY (no-fix)
+  // but well-formed answer must never be certified as "engine ready".
+  const bool answered = (cgps == GnssProbeOutcome::Answered) ||
+                        (cgnss == GnssProbeOutcome::Answered);
+  if (answered && _powerConfirmedOn) {
+    // Readiness of the ENGINE, not of the POSITION: an empty (no-fix) answer is
+    // still readiness once the power/boot state was verified.
     finish(GnssReadyResult::Ready, GnssReadyReason::WellFormedFix);
+    return;
+  }
+  if (answered) {
+    // The queries answered, but the power/boot state was never confirmed: no
+    // further probe round can verify it, so the caller gets an HONEST UNKNOWN
+    // inside the existing bound. No extra power-cycle is added here; the caller
+    // re-prepares the engine on its next bounded attempt.
+    finish(GnssReadyResult::Unknown, GnssReadyReason::None);
     return;
   }
 

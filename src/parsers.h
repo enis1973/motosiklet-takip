@@ -689,7 +689,10 @@ UrcText parseUrcText(const std::string& response, const char* token);
 // Safety properties encoded here:
 //   * the power-on command is sent at most ONCE on the normal path;
 //   * "command accepted" is recorded separately and is NEVER a readiness PASS;
-//   * readiness is confirmed only by the READY URC or a well-formed fix answer;
+//   * readiness is confirmed only by the READY URC, or by a well-formed fix answer
+//     TOGETHER with the verified power/boot evidence (a read-back ON state, or an
+//     ACCEPTED power-on command). A well-formed answer ALONE is never enough: it
+//     proves the AT queries work, not that the engine is powered;
 //   * the controlled recovery power-cycle runs at most ONCE, and only when the
 //     engine reported ON yet BOTH position queries were rejected;
 //   * every probe, OFF-confirmation and wait is capped, so the flow always ends.
@@ -751,6 +754,10 @@ class GnssReadyFlow {
   GnssPowerState initialPowerState() const { return _initialState; }
   bool powerOnSent() const { return _powerOnSent; }
   bool powerOnAccepted() const { return _powerOnAccepted; }
+  // The verified power/boot evidence this flow collected (read-back ON, or an
+  // ACCEPTED power-on command). Readiness needs it IN ADDITION to a well-formed
+  // answer -- the READY URC path does not.
+  bool powerConfirmedOn() const { return _powerConfirmedOn; }
   bool readyUrcSeen() const { return _reason == GnssReadyReason::ReadyUrc; }
   bool readyViaWellFormed() const { return _reason == GnssReadyReason::WellFormedFix; }
   bool recoveryUsed() const { return _recoveryUsed; }
@@ -791,6 +798,7 @@ class GnssReadyFlow {
   GnssPowerState _initialState = GnssPowerState::Unknown;
   bool _powerOnSent = false;
   bool _powerOnAccepted = false;
+  bool _powerConfirmedOn = false;  // read-back ON or ACCEPTED power-on
   bool _recoveryUsed = false;
   uint8_t _probeRounds = 0;
   uint8_t _offConfirmAttempts = 0;

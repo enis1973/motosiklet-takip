@@ -2308,6 +2308,131 @@ static void test_gnss_ready_off_ready_missed_wellformed_fix_is_ready() {
   TEST_ASSERT_FALSE(flow.recoveryUsed());
 }
 
+// REGRESSION (proven readiness gap): an EMPTY but well-formed position answer
+// proves the AT channel works -- it is NOT proof that the GNSS engine is powered
+// or booted. With an unverified power state (OFF or UNREADABLE initial read) and
+// a power-on command that was REJECTED (ERROR/+CME) or NOT ACCEPTED (timeout),
+// a missed READY URC plus a well-formed no-fix answer must NOT be certified as
+// "engine ready".
+static void test_gnss_ready_unverified_power_wellformed_is_not_ready() {
+  // ALL FOUR combinations of the two unverified power states and the two
+  // non-accepted power-on outcomes.
+  const parsers::GnssPowerState initials[2] = {parsers::GnssPowerState::Off,
+                                               parsers::GnssPowerState::Unknown};
+  const parsers::GnssCmdOutcome powerOns[2] = {
+      parsers::GnssCmdOutcome::Rejected,
+      parsers::GnssCmdOutcome::NotAccepted};
+  for (int a = 0; a < 2; ++a) {
+    for (int b = 0; b < 2; ++b) {
+      parsers::GnssReadyFlow flow;
+      flow.feedPowerState(initials[a]);
+      TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::SendPowerOn,
+                            (int)flow.action());
+      flow.feedPowerOn(powerOns[b]);
+      TEST_ASSERT_FALSE(flow.powerOnAccepted());
+      TEST_ASSERT_FALSE(flow.powerConfirmedOn());
+      TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::WaitReady,
+                            (int)flow.action());
+
+      flow.feedReadyWait(false);  // the READY URC was missed
+      TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::ProbeFixQueries,
+                            (int)flow.action());
+
+      flow.feedProbe(parsers::GnssProbeOutcome::Answered,
+                     parsers::GnssProbeOutcome::Inconclusive);
+      TEST_ASSERT_TRUE(flow.finished());
+      TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Unknown,
+                            (int)flow.result());
+      TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::GiveUp,
+                            (int)flow.action());
+      TEST_ASSERT_FALSE(flow.readyUrcSeen());
+      TEST_ASSERT_FALSE(flow.readyViaWellFormed());
+      TEST_ASSERT_FALSE(flow.recoveryUsed());  // no extra power-cycle
+    }
+  }
+}
+
+// The OTHER way round: the engine IS confirmed ON but reports NO FIX yet. That is
+// readiness of the ENGINE -- "ready" and "position found" are NOT the same thing,
+// so an empty (no-fix) well-formed answer still certifies the engine as ready.
+static void test_gnss_ready_confirmed_on_without_fix_is_still_ready() {
+  parsers::GnssReadyFlow flow;
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Answered,
+                 parsers::GnssProbeOutcome::Inconclusive);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Ready, (int)flow.result());
+  TEST_ASSERT_TRUE(flow.readyViaWellFormed());
+  TEST_ASSERT_FALSE(flow.recoveryUsed());
+}
+
+// REGRESSION (controlled power-cycle): once the recovery has CONFIRMED the engine
+// OFF, the earlier ON evidence is STALE and must never be carried past the
+// power-cycle. A re-power that is REJECTED / NOT ACCEPTED, followed by a missed
+// READY URC and an empty well-formed probe, must NOT be certified as ready.
+static void test_gnss_ready_stale_on_is_cleared_by_confirmed_off() {
+  const parsers::GnssCmdOutcome reons[2] = {
+      parsers::GnssCmdOutcome::Rejected,
+      parsers::GnssCmdOutcome::NotAccepted};
+  for (int i = 0; i < 2; ++i) {
+    parsers::GnssReadyFlow flow;
+    flow.feedPowerState(parsers::GnssPowerState::On);
+    TEST_ASSERT_TRUE(flow.powerConfirmedOn());
+    flow.feedReadyWait(false);
+    flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                   parsers::GnssProbeOutcome::Rejected);
+    TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::SendPowerOff,
+                          (int)flow.action());
+
+    flow.feedPowerOff(parsers::GnssCmdOutcome::Accepted);
+    TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::ConfirmPowerOff,
+                          (int)flow.action());
+    flow.feedPowerState(parsers::GnssPowerState::Off);  // OFF CONFIRMED
+    TEST_ASSERT_FALSE(flow.powerConfirmedOn());  // the stale ON is dropped
+    TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::SendPowerOnAgain,
+                          (int)flow.action());
+
+    flow.feedPowerOn(reons[i]);
+    TEST_ASSERT_FALSE(flow.powerOnAccepted());
+    TEST_ASSERT_FALSE(flow.powerConfirmedOn());
+    TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::WaitReadyAgain,
+                          (int)flow.action());
+
+    flow.feedReadyWait(false);  // READY URC missed again
+    flow.feedProbe(parsers::GnssProbeOutcome::Answered,
+                   parsers::GnssProbeOutcome::Inconclusive);
+    TEST_ASSERT_TRUE(flow.finished());
+    TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Unknown,
+                          (int)flow.result());
+    TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyAction::GiveUp,
+                          (int)flow.action());
+    TEST_ASSERT_FALSE(flow.readyViaWellFormed());
+    TEST_ASSERT_TRUE(flow.recoveryUsed());
+  }
+}
+
+// The SUCCESSFUL re-power path stays intact: after the confirmed OFF, an ACCEPTED
+// power-on restores the evidence, so a well-formed (no-fix) probe is readiness.
+static void test_gnss_ready_confirmed_repower_then_probe_is_ready() {
+  parsers::GnssReadyFlow flow;
+  flow.feedPowerState(parsers::GnssPowerState::On);
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Rejected,
+                 parsers::GnssProbeOutcome::Rejected);
+  flow.feedPowerOff(parsers::GnssCmdOutcome::Accepted);
+  flow.feedPowerState(parsers::GnssPowerState::Off);
+  flow.feedPowerOn(parsers::GnssCmdOutcome::Accepted);
+  TEST_ASSERT_TRUE(flow.powerConfirmedOn());
+  flow.feedReadyWait(false);
+  flow.feedProbe(parsers::GnssProbeOutcome::Answered,
+                 parsers::GnssProbeOutcome::Inconclusive);
+  TEST_ASSERT_TRUE(flow.finished());
+  TEST_ASSERT_EQUAL_INT((int)parsers::GnssReadyResult::Ready, (int)flow.result());
+  TEST_ASSERT_TRUE(flow.readyViaWellFormed());
+  TEST_ASSERT_TRUE(flow.recoveryUsed());
+}
+
 static void test_gnss_ready_on_working_queries_no_recovery() {
   parsers::GnssReadyFlow flow;
   flow.feedPowerState(parsers::GnssPowerState::On);
@@ -2627,6 +2752,10 @@ int main(int, char**) {
 
   RUN_TEST(test_gnss_ready_off_power_ok_then_ready_urc);
   RUN_TEST(test_gnss_ready_off_ready_missed_wellformed_fix_is_ready);
+  RUN_TEST(test_gnss_ready_unverified_power_wellformed_is_not_ready);
+  RUN_TEST(test_gnss_ready_confirmed_on_without_fix_is_still_ready);
+  RUN_TEST(test_gnss_ready_stale_on_is_cleared_by_confirmed_off);
+  RUN_TEST(test_gnss_ready_confirmed_repower_then_probe_is_ready);
   RUN_TEST(test_gnss_ready_on_working_queries_no_recovery);
   RUN_TEST(test_gnss_ready_on_both_error_single_recovery_then_ready);
   RUN_TEST(test_gnss_ready_after_recovery_still_error_is_unknown);

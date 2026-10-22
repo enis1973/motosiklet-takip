@@ -18,8 +18,17 @@ Safety posture (see README.md)
 ------------------------------
   * binds 127.0.0.1 ONLY, and additionally rejects any non-loopback peer;
   * AUTH MODE DEFAULTS TO `closed`: every request is answered 403 and NOTHING is
-    stored. Real device authentication is not settled yet (it depends on the
-    modem/USERDATA evidence), so no externally-open acceptance path exists;
+    stored, so no externally-open acceptance path exists by accident;
+  * AUTH IS PER DEVICE and uses exactly ONE `X-Moto-Auth` header: a MISSING,
+    WRONG, OVERSIZED, DUPLICATED or unknown-device credential is refused with the
+    same 403 body, and the presented value is compared CONSTANT TIME against a
+    stored SHA-256 digest (an unknown id still performs one comparison, so the
+    response is not a timing oracle for which ids exist);
+  * REVOCATION / RENEWAL is explicit and restart-free: rewrite the credential
+    file, then SIGHUP (`systemctl reload moto-health`). A reload that cannot read
+    the file KEEPS the previous map -- it never degrades to "accept everything";
+  * request/error logging is VALUE-FREE: only fixed lines reach stderr, so neither
+    the query nor the credential can end up in journald or in a Caddy log;
   * the credential (when a credential file is used) travels in a HEADER, never in
     the URL/query; an auth-looking query key is REJECTED;
   * the credential is never written to a log and never echoed in a response; the
@@ -38,6 +47,7 @@ import hmac
 import json
 import os
 import re
+import signal
 import socketserver
 import sys
 import threading
@@ -57,11 +67,23 @@ MAX_HEADER_BYTES = 4096
 MAX_AUTH_BYTES = 128
 MAX_VALUE_BYTES = 64
 
-ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
-# Values are the DECODED device fields: `fw` alone is "Oct 16 2026 19:39:16",
-# and short reason strings contain spaces/punctuation. Control characters, quotes,
-# backslashes and URL syntax stay forbidden (they are never legitimate here).
-VALUE_RE = re.compile(r"^[A-Za-z0-9 ._,:+~/%-]{0,64}$")
+# Device id: EXACTLY the serializer's limit and character set. `health_report`
+# allows up to kMaxIdLen == 64 characters, and `urlEncode()` leaves the RFC 3986
+# unreserved set (ALPHA / DIGIT / "-" / "." / "_" / "~") unencoded -- so those are
+# the only characters that can arrive here verbatim. They are also filename-safe.
+ID_RE = re.compile(r"^[A-Za-z0-9._~-]{1,64}$")
+# The credential file holds SHA-256 digests ONLY: exactly 64 hex characters.
+DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+# A fixed dummy digest so an UNKNOWN device still performs one constant-time
+# comparison instead of returning early.
+ABSENT_DIGEST = "0" * 64
+# Values are the DECODED device fields. `urlEncode()` percent-encodes everything
+# outside the unreserved set, so AFTER decoding a legitimate field can hold ANY
+# printable ASCII character -- `fw` is "Oct 16 2026 19:39:16" (spaces, colons) and
+# a short reason may contain "(", ")", "=", "'", "&" or "/" (e.g. "HTTP 500
+# (timeout)"). Control characters (log injection), '"' and "\" stay forbidden.
+# The KEY set is still a closed whitelist; this only widens VALUE characters.
+VALUE_RE = re.compile(r"^[ !#-\[\]-~]{0,64}$")
 
 # Keys the device serializer may send (health_report.cpp:225-272) plus the two
 # DEVICE-REPORTED time keys this service adds (`lp`, `lp_http`). Anything else is
@@ -88,6 +110,15 @@ POSITION_KEYS = {
 JSON_OK = b'{"ok":true}'
 
 
+def _write_stderr(text: str) -> None:
+    """One fixed, VALUE-FREE log line; a broken stderr must never break a request."""
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
 class AuthError(Exception):
     def __init__(self, code: int, why: str) -> None:
         super().__init__(why)
@@ -96,7 +127,12 @@ class AuthError(Exception):
 
 
 class Credentials:
-    """`id <sha256-hex>` lines, mode 0600. No plaintext credential on disk."""
+    """`id <sha256-hex>` lines, mode 0600. No plaintext credential on disk.
+
+    Revocation and renewal are EXPLICIT: rewrite the file and reload (SIGHUP).
+    The map is rebuilt into a NEW dict and swapped atomically, so a request never
+    sees a half-loaded file; if the file cannot be read the PREVIOUS map is kept.
+    """
 
     def __init__(self, path: Optional[str]) -> None:
         self.path = path
@@ -104,26 +140,37 @@ class Credentials:
         if path:
             self.reload()
 
-    def reload(self) -> None:
-        self._by_id.clear()
+    def reload(self) -> bool:
+        """Rebuild the map. Returns False (old map KEPT) on any read problem."""
         if not self.path:
-            return
-        with open(self.path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split()
-                if len(parts) != 2 or not ID_RE.match(parts[0]):
-                    continue
-                self._by_id[parts[0]] = parts[1].lower()
+            return False
+        fresh: Dict[str, str] = {}
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split()
+                    if len(parts) != 2 or not ID_RE.match(parts[0]):
+                        continue
+                    # Digests ONLY, 64 hex chars: a truncated or typo'd value is
+                    # ignored (fail closed) instead of half-working.
+                    if not DIGEST_RE.match(parts[1].lower()):
+                        continue
+                    fresh[parts[0]] = parts[1].lower()
+        except (OSError, UnicodeDecodeError):
+            return False
+        self._by_id = fresh  # atomic swap: readers see the old or the new map
+        return True
 
     def check(self, device_id: str, presented: str) -> bool:
-        stored = self._by_id.get(device_id)
-        if not stored:
-            return False
-        digest = hashlib.sha256(presented.encode("utf-8")).hexdigest()
-        return hmac.compare_digest(stored, digest)
+        # CONSTANT TIME, and the SAME work for an unknown device: the fixed dummy
+        # digest keeps "unknown id" and "wrong token" indistinguishable.
+        stored = self._by_id.get(device_id) or ABSENT_DIGEST
+        digest = hashlib.sha256(presented.encode("utf-8", "replace")).hexdigest()
+        matched = hmac.compare_digest(stored, digest)
+        return matched and stored != ABSENT_DIGEST
 
 
 class Store:
@@ -235,16 +282,20 @@ def parse_and_validate(query: str) -> Dict[str, str]:
 def build_record(device_id: str, params: Dict[str, str], now_epoch: int) -> dict:
     """Two clocks, kept APART and labelled; position time is device-reported only."""
     lp = params.get("lp")
+    utc = params.get("utc")
+    utc_absent = utc in (None, "", "unknown")
     record = {
         "server_received_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch)),
         "server_received_epoch": now_epoch,
         "device_id": device_id,
         "schema": int(params["v"]),
         # The device's own clock: ACCEPTED AS A CLAIM, never as the contact time.
+        # When it is missing it is labelled `absent` -- NEVER filled in from the
+        # server clock or inferred from the request.
         "device_utc": {
-            "value": params.get("utc"),
-            "projected": params.get("utc_proj") == "1",
-            "source": "device_reported",
+            "value": None if utc_absent else utc,
+            "projected": (not utc_absent) and params.get("utc_proj") == "1",
+            "source": "absent" if utc_absent else "device_reported",
         },
         "device_last_position_utc": {
             "value": lp if lp not in (None, "", "unknown") else None,
@@ -271,6 +322,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         # The default stderr access log is DISABLED: it would echo the query.
         return
+
+    def log_error(self, fmt: str, *args) -> None:  # noqa: A003
+        # A FIXED line: the stock implementation interpolates request data, and
+        # X-Moto-Auth must never reach a log even when parsing fails.
+        _write_stderr("health: request-error\n")
 
     def _send(self, code: int, payload: bytes) -> None:
         self.send_response(code)
@@ -321,14 +377,24 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(400, "header-bytes-exceeded")
             return
 
-        # FAIL CLOSED: until real authentication is settled, nothing is accepted.
+        # FAIL CLOSED: in `closed` mode nothing is accepted at all.
         if auth_mode == "closed":
             self._fail(403, "auth-not-configured")
             return
 
-        presented = self.headers.get(AUTH_HEADER) or ""
-        if not presented or len(presented.encode("utf-8")) > MAX_AUTH_BYTES:
+        # EXACTLY ONE X-Moto-Auth header. Two headers (even with the same value)
+        # are AMBIGUOUS -- neither we nor a proxy can tell which one is meant --
+        # so they are REFUSED rather than silently collapsed to the first.
+        presented_values = self.headers.get_all(AUTH_HEADER) or []
+        if len(presented_values) > 1:
+            self._fail(403, "auth-duplicate")
+            return
+        presented = (presented_values[0] if presented_values else "") or ""
+        if not presented:
             self._fail(403, "auth-missing")
+            return
+        if len(presented.encode("utf-8", "replace")) > MAX_AUTH_BYTES:
+            self._fail(403, "auth-too-long")
             return
 
         try:
@@ -382,6 +448,15 @@ class BoundedServer(ThreadingHTTPServer):
         super().__init__(addr, handler)
         self.request_queue_size = max(8, max(1, max_workers) * 2)
 
+    def handle_error(self, request, client_address):
+        # The stock implementation prints a full traceback to stderr. Only the
+        # exception TYPE is written: no message, no request line, no header value,
+        # so a failing request cannot leak the credential into the journal.
+        exc = sys.exc_info()[0]
+        _write_stderr(
+            "health: request-failed type=" + getattr(exc, "__name__", "Unknown") + "\n"
+        )
+
     def process_request(self, request, client_address):
         if not self._sem.acquire(blocking=False):
             # Saturated: refuse FAST (503) instead of piling up threads.
@@ -418,6 +493,40 @@ def make_server(port: int, auth_mode: str, credentials: Credentials, store: Stor
     return httpd
 
 
+def _reload_credentials_and_report(creds: Credentials) -> bool:
+    """Reload and say PLAINLY whether the new file took effect.
+
+    A failed reload is NEVER reported as a success: `systemctl reload` still exits
+    0 (a SIGHUP cannot fail a unit), so the only truthful signal the operator gets
+    is this line -- it must state that the REVOCATION did not happen and that the
+    OLD credentials are still being accepted.
+    """
+    ok = creds.reload()
+    if ok:
+        _write_stderr("health: credentials reload ok\n")
+        return True
+    _write_stderr(
+        "health: CREDENTIAL RELOAD FAILED -- REVOCATION NOT APPLIED; "
+        "previous credentials are STILL IN FORCE (fix the file, then reload again)\n"
+    )
+    return False
+
+
+def _install_sighup_reload(creds: Credentials) -> None:
+    """SIGHUP = reload the credential file (revocation / renewal, no restart)."""
+    sighup = getattr(signal, "SIGHUP", None)  # not defined on Windows
+    if sighup is None:
+        return
+
+    def _on_sighup(signum, frame) -> None:
+        _reload_credentials_and_report(creds)
+
+    try:
+        signal.signal(sighup, _on_sighup)
+    except (ValueError, OSError):
+        pass
+
+
 def main(argv) -> int:
     ap = argparse.ArgumentParser(description="loopback-only positionless health receiver")
     ap.add_argument("--port", type=int, default=18098)
@@ -435,6 +544,7 @@ def main(argv) -> int:
         return 2
 
     creds = Credentials(args.credential_file or None)
+    _install_sighup_reload(creds)
     store = Store(args.data_dir, args.max_lines, args.keep_lines)
     try:
         httpd = make_server(args.port, args.auth_mode, creds, store,

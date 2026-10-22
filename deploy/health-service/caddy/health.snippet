@@ -1,38 +1,68 @@
 	# ---------------------------------------------------------------
-	# /health (positionless) -- FAIL-CLOSED PLACEHOLDER.
+	# /health (positionless) -- EXACT PATH ONLY, install-ready block.
 	#
-	# Real device authentication is NOT settled yet (it depends on the
-	# modem/USERDATA evidence), so this snippet must NOT open an acceptance
-	# path. As written, even if it is applied, /health answers 403 and no
-	# data is accepted by anything.
+	# Authentication is settled on the SERVICE side: every request must
+	# carry exactly ONE `X-Moto-Auth: <token>` header, and the service
+	# (deploy/health-service) compares a SHA-256 digest of it per device
+	# in constant time. Caddy must NOT add, rewrite, strip or default this
+	# header -- it simply PASSES THROUGH, which is the default behaviour
+	# of `reverse_proxy`. Never put a token in this file.
 	#
-	# `handle /health` is an EXACT path matcher (no wildcard, no subpaths).
-	# Place it BEFORE the existing catch-all `handle { ... 8082 }`, otherwise
-	# the request is answered by the Traccar web UI instead.
+	# The service stays fail-closed on its own: unless it is started with
+	# `--auth-mode credential-file`, every request is answered
+	# 403 auth-not-configured.
+	#
+	# `handle /health` is an EXACT path matcher: no wildcard, no subpath
+	# (`/healthz`, `/health/x` fall through and are NOT proxied).
+	# Place it BEFORE the existing catch-all `handle { ... 8082 }`,
+	# otherwise the request is answered by the Traccar web UI instead.
 	#
 	# INSERT INTO: /etc/caddy/Caddyfile, inside the
 	#   motosiklet-takip.duckdns.org { ... } site block.
 	# NOT APPLIED BY THE PREPARATION STEP.
 	# ---------------------------------------------------------------
 	handle /health {
-		respond "auth-not-configured" 403
+		reverse_proxy 127.0.0.1:18098
 	}
 
-	# --- STEP 2 (ONLY after the authentication method is settled) ----------
-	# Replace the `respond` above with the proxy below, keeping the SAME
-	# exact matcher. The service itself still refuses everything unless it is
-	# started with --auth-mode credential-file.
+	# --- MUTE SWITCH (optional, no file edits beyond this line) ------------
+	# To stop accepting /health without touching the service, replace the
+	# block above with:
 	#
 	#	handle /health {
-	#		reverse_proxy 127.0.0.1:18098
+	#		respond "auth-not-configured" 403
 	#	}
 	#
 	# ---------------------------------------------------------------------
-	# ORDER + ROLLBACK
+	# ACCESS LOG: the credential must NOT appear in it.
+	# Caddy's access log includes request headers, so if this site block has a
+	# `log` directive, add ONE filter line to it (site-wide, logging only --
+	# it changes no route):
+	#
+	#	log {
+	#		format filter {
+	#			request>headers>X-Moto-Auth delete
+	#		}
+	#	}
+	#
+	# If the block has NO `log` directive, no access log is written and there
+	# is nothing to leak. Do not add a `log` block that dumps headers.
+	# Error logs never contain header values, and the service itself writes
+	# only fixed, value-free lines to stderr.
+	#
+	# ---------------------------------------------------------------------
+	# ORDER + ROLLBACK (read-only checks first, no data written)
 	#   sudo cp /etc/caddy/Caddyfile /tmp/Caddyfile.orig
-	#   sudo cp /tmp/Caddyfile.orig /tmp/Caddyfile.new   # insert the block(s)
+	#   sudo cp /tmp/Caddyfile.orig /tmp/Caddyfile.new   # insert this block
 	#   sudo caddy validate --config /tmp/Caddyfile.new --adapter caddyfile
 	#   sudo diff -u /tmp/Caddyfile.orig /tmp/Caddyfile.new   # ONLY this block
+	#                                                        # (+ the log filter)
+	#   sudo cp /tmp/Caddyfile.new /etc/caddy/Caddyfile && sudo systemctl reload caddy
+	#
+	# ROLLBACK
 	#   sudo cp /tmp/Caddyfile.orig /etc/caddy/Caddyfile && sudo systemctl reload caddy
+	#   sudo diff -u /tmp/Caddyfile.orig /etc/caddy/Caddyfile   # must be EMPTY
+	#
 	# The /ingest* -> 5055 route and the catch-all -> 8082 route must stay
-	# byte-identical.
+	# byte-identical; this block must not be reordered with them.
+	# ---------------------------------------------------------------------

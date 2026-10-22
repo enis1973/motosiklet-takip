@@ -53,6 +53,7 @@
 #include "at_client.h"
 #include "config.h"
 #include "diagnostics.h"
+#include "health_credentials.h"
 #include "https_test.h"
 #include "probe_boot.h"
 #include "userdata_probe.h"
@@ -1810,6 +1811,29 @@ static void runTrackLoop() {
   } else {
     Serial.println(F("  [log] NVS unavailable: the event log cannot be persisted"));
   }
+
+  // --- HEALTH REPORT: runtime credential, still DISABLED --------------------
+  // The endpoint constants are EMPTY and HEALTH_SEND_ENABLED is false, so the
+  // transport reports Disabled/NotConfigured and transmits NOT ONE AT byte.
+  // Nothing here fills a URL, and nothing turns the feature on.
+  //
+  // The credential is obtained at RUN TIME from the SEPARATE "mhcred" NVS
+  // namespace, READ-ONLY (see health_credentials.h): it is never a config value,
+  // never a firmware constant, never logged, never in Status/LOG_DUMP and never
+  // part of the query. A missing/empty/over-long/injectable value simply makes
+  // the provider fail, which blocks the send before any AT byte.
+  //
+  // NOTE: NVS is plain flash storage here. Flash encryption has NOT been
+  // verified on this device, so this is NOT an "encrypted vault".
+  cfg.healthReportEnabled = appcfg::HEALTH_SEND_ENABLED;
+  cfg.healthPlan.enabled = appcfg::HEALTH_SEND_ENABLED;
+  cfg.healthPlan.url = appcfg::HEALTH_URL;
+  cfg.healthPlan.allowedHost = appcfg::HEALTH_HOST;
+  cfg.healthPlan.allowedPort = appcfg::HEALTH_PORT;
+  cfg.healthPlan.sslCfgId = appcfg::HEALTH_SSLCFG_ID;
+  cfg.healthPlan.urcTimeoutMs = appcfg::HEALTH_URC_TIMEOUT_MS;
+  cfg.healthPlan.credentialProvider = &healthcred::provideFn;
+  cfg.healthPlan.credentialCtx = &healthcred::deviceStore();
 
   // run() loops FOREVER: a desync now COOLS DOWN and retries the same bounded
   // recovery, so it no longer returns there (no reboot loop, no permanent stop).

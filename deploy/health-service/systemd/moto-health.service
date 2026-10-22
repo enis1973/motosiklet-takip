@@ -15,6 +15,11 @@ Group=moto-health
 # 18098 is the DEFAULT and must be confirmed FREE by the read-only preflight
 # (ss -ltn | grep 18098) before this unit is ever started.
 ExecStart=/usr/bin/python3 /opt/moto-health/health_service.py --port 18098 --data-dir /var/lib/moto-health --auth-mode closed
+# TOKEN REVOCATION / RENEWAL: rewrite /etc/moto-health/credentials, then
+# `sudo systemctl reload moto-health`. SIGHUP re-reads the digests into a NEW map
+# and swaps it atomically; a failed reload keeps the previous map. No restart,
+# no downtime, and no credential is ever passed on the command line.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 

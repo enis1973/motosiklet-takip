@@ -10,8 +10,10 @@ Run:  python -m unittest discover -s deploy/health-service/tests -v
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -62,10 +64,7 @@ class ServiceHarness:
         self.cred_path = None
         if creds is not None:
             self.cred_path = os.path.join(self.tmp, "credentials")
-            with open(self.cred_path, "w", encoding="utf-8") as fh:
-                for dev, tok in creds.items():
-                    fh.write(f"{dev} {sha(tok)}\n")
-            os.chmod(self.cred_path, 0o600)
+            self.write_credentials(creds)
         self.store = HS.Store(os.path.join(self.tmp, "data"), max_lines, keep_lines)
         self.credentials = HS.Credentials(self.cred_path)
         self.httpd = HS.make_server(
@@ -78,6 +77,34 @@ class ServiceHarness:
     def close(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+    def write_credentials(self, creds: dict) -> None:
+        """SYNTHETIC digests only -- no real credential is ever produced here."""
+        if self.cred_path is None:
+            raise RuntimeError("harness has no credential file")
+        with open(self.cred_path, "w", encoding="utf-8") as fh:
+            for dev, tok in creds.items():
+                fh.write(f"{dev} {sha(tok)}\n")
+        os.chmod(self.cred_path, 0o600)
+
+    def reload_credentials(self) -> bool:
+        # The same call the SIGHUP handler makes (`systemctl reload moto-health`).
+        return self.credentials.reload()
+
+    def raw(self, payload: bytes) -> bytes:
+        """Raw wire bytes: urllib cannot send DUPLICATE headers."""
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        try:
+            sock.sendall(payload)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+        finally:
+            sock.close()
 
     def url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -185,6 +212,17 @@ class CredentialModeTests(unittest.TestCase):
         self.assertEqual("absent", rec["device_last_position_utc"]["source"])
         self.assertEqual("absent", self.h.state()["last_position_source"])
 
+    def test_missing_device_clock_is_labelled_absent_and_not_invented(self):
+        q = "/health?v=1&id=tuareg660-01&lp=1792316370&lp_http=200"
+        self.assertEqual(200, self.h.get(q, TOKEN)[0])
+        rec = self.h.lines()[0]
+        self.assertIsNone(rec["device_utc"]["value"])
+        self.assertEqual("absent", rec["device_utc"]["source"])
+        self.assertFalse(rec["device_utc"]["projected"])
+        # the SERVER contact time stays authoritative and is always present
+        self.assertIsInstance(rec["server_received_epoch"], int)
+        self.assertEqual("device_reported", rec["device_last_position_utc"]["source"])
+
     # --- authentication -------------------------------------------------
     def test_missing_credential_is_refused(self):
         self.assertEqual(403, self.h.get(VALID_Q)[0])
@@ -199,6 +237,67 @@ class CredentialModeTests(unittest.TestCase):
         self.assertEqual(403, self.h.get(q, TOKEN)[0])
         self.assertEqual([], self.h.lines())
         self.assertEqual([], self.h.lines("other-device-01"))
+
+    def test_unknown_device_and_wrong_credential_are_indistinguishable(self):
+        q_unknown = VALID_Q.replace("id=tuareg660-01", "id=unknown-device-99")
+        self.assertEqual(self.h.get(q_unknown, TOKEN), self.h.get(VALID_Q, OTHER_TOKEN))
+        self.assertEqual([], self.h.lines())
+
+    def test_duplicate_auth_header_is_rejected(self):
+        req = (
+            "GET /health?v=1&id=tuareg660-01 HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"X-Moto-Auth: {TOKEN}\r\n"
+            f"X-Moto-Auth: {TOKEN}\r\n"
+            "\r\n"
+        ).encode()
+        resp = self.h.raw(req)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 403"), resp[:32])
+        self.assertIn(b"auth-duplicate", resp)
+        self.assertEqual([], self.h.lines())
+
+    def test_duplicate_auth_header_with_two_values_is_rejected(self):
+        req = (
+            "GET /health?v=1&id=tuareg660-01 HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"X-Moto-Auth: {TOKEN}\r\n"
+            f"X-Moto-Auth: {OTHER_TOKEN}\r\n"
+            "\r\n"
+        ).encode()
+        resp = self.h.raw(req)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 403"), resp[:32])
+        self.assertIn(b"auth-duplicate", resp)
+        self.assertEqual([], self.h.lines())
+
+    def test_oversized_auth_header_is_rejected(self):
+        code, body = self.h.get(VALID_Q, "A" * (HS.MAX_AUTH_BYTES + 1))
+        self.assertEqual(403, code)
+        self.assertIn(b"auth-too-long", body)
+        self.assertEqual([], self.h.lines())
+
+    # --- revocation / renewal (explicit, no restart) ---------------------
+    def test_credential_renewal_and_revocation_without_restart(self):
+        self.assertEqual(200, self.h.get(VALID_Q, TOKEN)[0])
+        # RENEW: swap the digest for another synthetic one and reload.
+        self.h.write_credentials({DEVICE: OTHER_TOKEN})
+        self.assertTrue(self.h.reload_credentials())
+        self.assertEqual(403, self.h.get(VALID_Q, TOKEN)[0])
+        self.assertEqual(200, self.h.get(VALID_Q, OTHER_TOKEN)[0])
+        # REVOKE: empty file + reload -> nothing is accepted any more.
+        self.h.write_credentials({})
+        self.assertTrue(self.h.reload_credentials())
+        self.assertEqual(403, self.h.get(VALID_Q, OTHER_TOKEN)[0])
+
+    def test_failed_reload_keeps_the_previous_credentials(self):
+        self.h.write_credentials({DEVICE: OTHER_TOKEN})
+        self.assertTrue(self.h.reload_credentials())
+        cred_path = self.h.cred_path
+        assert cred_path is not None
+        os.remove(cred_path)
+        self.assertFalse(self.h.reload_credentials())
+        # fail SAFE: the last good map stays in force, it does NOT open up.
+        self.assertEqual(200, self.h.get(VALID_Q, OTHER_TOKEN)[0])
+        self.assertEqual(403, self.h.get(VALID_Q, TOKEN)[0])
 
     def test_auth_key_in_the_query_is_rejected(self):
         for key in ("token", "auth", "key"):
@@ -268,6 +367,47 @@ class CredentialModeTests(unittest.TestCase):
         self.assertEqual([], self.h.lines())
 
 
+class LogHygieneTests(unittest.TestCase):
+    """The credential must never reach stderr / access / error logs."""
+
+    def setUp(self):
+        self.h = ServiceHarness("credential-file", {DEVICE: TOKEN})
+        self.addCleanup(self.h.close)
+
+    def _capture(self, fn):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            fn()
+        return buf.getvalue()
+
+    def test_access_log_does_not_echo_the_query_or_the_credential(self):
+        self.assertEqual("", self._capture(lambda: self.h.get(VALID_Q, TOKEN)))
+
+    def test_auth_looking_query_is_not_echoed_on_error(self):
+        out = self._capture(lambda: self.h.get(VALID_Q + f"&token={TOKEN}", TOKEN))
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn("token", out)
+
+    def test_malformed_request_line_is_logged_without_request_data(self):
+        out = self._capture(
+            lambda: self.h.raw(b"GARBAGE " + TOKEN.encode() + b" HTTP/9.9\r\n\r\n")
+        )
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn(sha(TOKEN), out)
+
+    def test_handler_failure_is_logged_without_message_or_header_values(self):
+        def boom():
+            try:
+                raise RuntimeError("leak " + TOKEN)
+            except RuntimeError:
+                self.h.httpd.handle_error(None, ("127.0.0.1", 0))
+
+        out = self._capture(boom)
+        self.assertIn("request-failed", out)
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn(sha(TOKEN), out)
+
+
 class RetentionTests(unittest.TestCase):
     def test_log_keeps_only_the_window(self):
         h = ServiceHarness("credential-file", {DEVICE: TOKEN}, max_lines=5, keep_lines=2)
@@ -298,6 +438,59 @@ class PureFunctionTests(unittest.TestCase):
             self.assertFalse(creds.check("unknown-device", TOKEN))
             with open(path, "r", encoding="utf-8") as fh:
                 self.assertNotIn(TOKEN, fh.read())
+
+    def test_malformed_digest_lines_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "credentials")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f"{DEVICE} not-a-digest\n")                # not hex
+                fh.write(f"{DEVICE} {sha(TOKEN)[:-4]}\n")           # truncated
+                fh.write(f"# {DEVICE} {sha(OTHER_TOKEN)}\n")        # comment
+            creds = HS.Credentials(path)
+            # fail closed: a typo can never become a working credential ...
+            self.assertFalse(creds.check(DEVICE, TOKEN))
+            self.assertFalse(creds.check(DEVICE, sha(TOKEN)))
+            # ... and a commented-out line is not a credential either
+            self.assertFalse(creds.check(DEVICE, OTHER_TOKEN))
+
+
+class ReloadReportingTests(unittest.TestCase):
+    """A FAILED reload must never be reported as a success to the operator."""
+
+    def setUp(self):
+        self.h = ServiceHarness("credential-file", {DEVICE: TOKEN})
+        self.addCleanup(self.h.close)
+
+    def _report(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            ok = HS._reload_credentials_and_report(self.h.credentials)
+        return ok, buf.getvalue()
+
+    def test_successful_reload_is_reported_as_ok(self):
+        self.h.write_credentials({DEVICE: OTHER_TOKEN})
+        ok, out = self._report()
+        self.assertTrue(ok)
+        self.assertIn("credentials reload ok", out)
+        self.assertNotIn("NOT APPLIED", out)
+        self.assertNotIn(TOKEN, out)
+
+    def test_failed_reload_is_reported_as_revocation_not_applied(self):
+        cred_path = self.h.cred_path
+        assert cred_path is not None
+        os.remove(cred_path)
+        ok, out = self._report()
+        # `systemctl reload` still exits 0, so the LINE is the operator's only
+        # signal -- it must not read like a success.
+        self.assertFalse(ok)
+        self.assertNotIn("reload ok", out)
+        self.assertIn("CREDENTIAL RELOAD FAILED", out)
+        self.assertIn("REVOCATION NOT APPLIED", out)
+        self.assertIn("STILL IN FORCE", out)
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn(sha(TOKEN), out)
+        # and the old credential really is still accepted
+        self.assertEqual(200, self.h.get(VALID_Q, TOKEN)[0])
 
 
 class ConcurrencyTests(unittest.TestCase):

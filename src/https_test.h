@@ -65,15 +65,33 @@ struct Plan {
   // through AtClient::sendSecret(); it is never placed in the URL and never
   // logged.
   //
-  // DEFAULT OFF and EXPLICITLY EXPERIMENTAL. The manual does NOT document how to
-  // CLEAR or OVERWRITE USERDATA, and the effect of AT+HTTPTERM on it is NOT
-  // verified on the target firmware. Nothing here assumes it is cleaned up, so
-  // the normal tracking path MUST NOT enable this. Once a header was applied (or
-  // its send failed) the transport latches a fail-closed barrier that blocks
-  // every later HTTP request -- see authorizationBarrierActive().
+  // DEVICE EVIDENCE (one run only -- NOT generalized to other firmware/modem
+  // versions): run=2610210001 produced the server records R0=[] , R1=[A] ,
+  // R2=[A,B] , (HTTPTERM + HTTPINIT) , R3=[]. Two facts follow:
+  //   (a) setting USERDATA does NOT replace an earlier header -- headers
+  //       ACCUMULATE, so at most ONE header is set per session and never twice;
+  //   (b) on that build HTTPTERM (followed by HTTPINIT) left the next request
+  //       header-less, i.e. a CONFIRMED AT+HTTPTERM is the only cleanup claim
+  //       this transport is allowed to make.
+  // The manual still documents no way to clear/overwrite the field, so the
+  // normal tracking path MUST NOT enable this, and the fail-closed barrier is
+  // latched whenever the cleanup could not be CONFIRMED (HTTPTERM missing,
+  // rejected or interrupted by a lost sync) -- see authorizationBarrierActive().
   bool experimentalAuthorizedRequest = false;
   std::string authHeader;       // e.g. "Authorization: Bearer <synthetic>"
   std::string allowedAuthHost;  // the ONLY host an authorized request may use
+
+  // VERIFIED-HEALTH FLOW ONLY (default false keeps the LEGACY contract).
+  // When true the transport additionally requires a CONFIRMED cleanup BEFORE the
+  // header is applied: AT+HTTPINIT -> AT+HTTPTERM (terminal OK) -> AT+HTTPINIT.
+  // HTTPINIT alone is NOT a cleanup, so a confirmed HTTPTERM is the only proof
+  // that no earlier header survives; if it is not confirmed the header and
+  // AT+HTTPACTION are NEVER sent and the fail-closed barrier is latched.
+  //
+  // With this flag FALSE the previous, stricter contract is UNCHANGED: the
+  // barrier is latched as soon as the header is applied (settleAuthCleanup()
+  // does not loosen it for any other experimental USERDATA path).
+  bool requireCleanSessionBeforeHeader = false;
 };
 
 // Everything the caller needs to report the test WITHOUT the URL.
@@ -87,6 +105,10 @@ struct Result {
   bool sslCfgSetOk = false;          // AT+HTTPPARA="SSLCFG",<id> was accepted
   bool urlSetOk = false;
   bool actionAccepted = false;       // AT+HTTPACTION returned a terminal OK
+  // The AT+HTTPACTION command was WRITTEN to the module (it may still fail or
+  // time out afterwards). This is the honest "attempted" bit: acceptance alone
+  // would hide a transmitted-but-unanswered request.
+  bool actionTransmitted = false;
   bool urcSeen = false;              // a +HTTPACTION line was seen
   bool parsed = false;               // that line carried a usable status
   // <statuscode> is an HTTP status (100..599), 0 (no HTTP status: the request
@@ -97,13 +119,23 @@ struct Result {
   int datalen = -1;                  // response body length in bytes (body unread)
   bool termSent = false;             // AT+HTTPTERM was transmitted
   bool termOk = false;               // and confirmed with a terminal OK
+  // True ONLY when a header had been applied and the cleanup was CONFIRMED by a
+  // terminal AT+HTTPTERM OK on a channel that never lost sync. This is the only
+  // cleanup claim allowed by the device evidence in Plan (run=2610210001); the
+  // HTTP result itself is kept separate (`status`/`parsed`).
+  bool cleanupConfirmed = false;
+  // Pre-cleanup facts (Plan::requireCleanSessionBeforeHeader only): a CONFIRMED
+  // AT+HTTPTERM BEFORE the header was applied. `preCleanupOk == false` means the
+  // session was NOT proven clean, so no header and no request were sent.
+  bool preCleanupRequested = false;
+  bool preCleanupOk = false;
   bool desynced = false;             // the AT channel lost sync (nothing sent after)
 
   // Authorized-request state (see Plan::experimentalAuthorizedRequest).
   bool authRequested = false;        // the plan asked for an authorized request
   bool authApplied = false;          // AT+HTTPPARA="USERDATA" was accepted
   bool authRefused = false;          // refused locally; NOTHING was transmitted
-  bool headerMayPersist = false;     // the header state cannot be proven clean
+  bool headerMayPersist = false;     // the cleanup could NOT be confirmed
   bool blockedByAuthBarrier = false; // an earlier header blocked this request
   std::string authBlockReason;       // why it was refused/blocked (never a value)
 
@@ -147,11 +179,13 @@ bool authTargetAllowed(const std::string& url, const std::string& allowedHost);
 // non-empty "Name: value" shape. On failure `reason` explains it (value-free).
 bool authHeaderUsable(const std::string& header, std::string& reason);
 
-// Latched once an EXPERIMENTAL authorized header was applied (or its send
-// failed): the removal/overwrite of USERDATA is NOT documented and AT+HTTPTERM's
-// effect is UNVERIFIED, so every later HTTP request is blocked instead of
-// risking that a secret is carried to a different target. Process-wide and
-// fail-closed; the normal tracking path never sets it.
+// Latched when an EXPERIMENTAL authorized header was applied (or its send
+// failed) and the cleanup could NOT be confirmed: the removal/overwrite of
+// USERDATA is not documented, so a header whose removal is unproven blocks every
+// later HTTP request instead of risking that a secret is carried to a different
+// target. A CONFIRMED AT+HTTPTERM (device evidence, run=2610210001) keeps the
+// barrier clear. Process-wide and fail-closed; the normal tracking path never
+// sets it.
 bool authorizationBarrierActive();
 
 // TEST/DIAGNOSTIC ONLY. Trips the barrier without a request, so the terminal

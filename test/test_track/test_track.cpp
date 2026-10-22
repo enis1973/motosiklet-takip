@@ -5519,6 +5519,14 @@ healthsend::Plan healthPlanForTest() {
   return p;
 }
 
+// RUN-TIME credential double for the INJECTED-transport tests only (a fake
+// value; no real secret exists anywhere in the tests). The credential gate is
+// structural, so even a fake transport needs a provider to be reached.
+bool testHealthCredential(std::string& out, std::string&, void*) {
+  out = "TEST-CREDENTIAL-NOT-A-SECRET";
+  return true;
+}
+
 void addHealthRules(ScriptedStream& s, const char* actionLine) {
   s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
   s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
@@ -5625,6 +5633,7 @@ static void test_health_waits_for_utc_and_tls_before_any_request() {
 static void test_health_200_is_success_and_updates_only_health_counters() {
   tracker::Config cfg = healthCfg();
   cfg.healthTransport = fakeHealth200;
+  cfg.healthPlan.credentialProvider = testHealthCredential;
   tracker::Status st;
   seedHealthReady(st);
   ScriptedStream s;
@@ -5651,6 +5660,7 @@ static void test_health_200_is_success_and_updates_only_health_counters() {
 static void test_health_503_is_a_failure_then_backs_off() {
   tracker::Config cfg = healthCfg();
   cfg.healthTransport = fakeHealth503;
+  cfg.healthPlan.credentialProvider = testHealthCredential;
   tracker::Status st;
   seedHealthReady(st);
   ScriptedStream s1;
@@ -5703,6 +5713,7 @@ static void test_health_production_transport_is_blocked_without_auth() {
 static void test_health_override_after_two_minutes_of_continuous_backlog() {
   tracker::Config cfg = healthCfg();
   cfg.healthTransport = fakeHealth200;
+  cfg.healthPlan.credentialProvider = testHealthCredential;
   tracker::Status st;
   seedOneQueuedRecord(st);
   for (int i = 1; i <= 2; ++i) {

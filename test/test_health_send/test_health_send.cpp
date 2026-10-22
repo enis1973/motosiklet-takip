@@ -120,6 +120,18 @@ healthreport::Snapshot testSnapshot() {
   return s;
 }
 
+// --- RUNTIME credential (test double; production has NO provider wired) ------
+const char* const kCredential = "SYNTHETIC-CRED-7777";
+
+bool provideCredential(std::string& out, std::string& why, void*) {
+  if (kCredential[0] == '\0') {
+    why = "no credential configured";
+    return false;
+  }
+  out = kCredential;
+  return true;
+}
+
 healthsend::Plan testPlan() {
   healthsend::Plan p;
   p.enabled = true;
@@ -129,6 +141,8 @@ healthsend::Plan testPlan() {
   p.commandTimeoutMs = 300;
   p.urcTimeoutMs = 500;
   p.retries = 1;
+  // The runtime credential path must be present; it carries no stored secret.
+  p.credentialProvider = provideCredential;
   return p;
 }
 
@@ -329,7 +343,9 @@ static void test_unbuildable_query_blocks_without_transmission() {
 static void test_production_transport_blocks_without_device_authentication() {
   ScriptedStream s;
   healthsend::Result out;
-  runSend(s, testPlan(), testSnapshot(), out);
+  healthsend::Plan p = testPlan();
+  p.credentialProvider = nullptr;  // NO runtime credential path is wired
+  runSend(s, p, testSnapshot(), out);
 
   TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Blocked);
   TEST_ASSERT_FALSE(out.actionAttempted);
@@ -400,6 +416,279 @@ static void test_injected_desync_is_reported_without_further_action() {
   TEST_ASSERT_TRUE(s.tx().empty());
 }
 
+// ===========================================================================
+// BUILT-IN transport: the REAL AT/HTTP flow over a fake UART.
+// The device evidence (run=2610210001: R0=[] R1=[A] R2=[A,B] R3=[]) shapes the
+// rules under test: a CLEAN session first, EXACTLY ONE header (USERDATA
+// accumulates), a request, then a CONFIRMED HTTPTERM -- or a latched barrier.
+// Byte-level evidence only; NOT hardware proof.
+// ===========================================================================
+namespace {
+
+void addAuthorizedRulesTwoTerm(ScriptedStream& s, const char* actionLine,
+                               const char* firstTermLine,
+                               const char* secondTermLine) {
+  // The USERDATA rule is registered FIRST so it wins over the HTTPPARA prefix.
+  s.addRule("AT+HTTPPARA=\"USERDATA\"", "OK\r\n");
+  s.addRule("AT+HTTPPARA", "OK\r\n");
+  s.addRule("AT+CGATT?", "+CGATT: 1\r\nOK\r\n");
+  s.addRule("AT+CGACT?", "+CGACT: 1,1\r\nOK\r\n");
+  s.addRule("AT+HTTPINIT", "OK\r\n");
+  s.addRule("AT+HTTPACTION", actionLine);
+  // THESE two rules must come before any generic AT+HTTPTERM rule: the first
+  // answer belongs to the pre-cleanup TERM, the second to the final one.
+  s.addRule("AT+HTTPTERM", firstTermLine, /*exact=*/false, /*once=*/true);
+  s.addRule("AT+HTTPTERM", secondTermLine);
+  s.addRule("ATE0", "OK\r\n", /*exact=*/true);
+  s.addRule("AT", "OK\r\n", /*exact=*/true);
+}
+
+void addAuthorizedRules(ScriptedStream& s, const char* actionLine,
+                        const char* termLine) {
+  addAuthorizedRulesTwoTerm(s, actionLine, termLine, termLine);
+}
+
+void collectStageList(void* ctx, const char* stage) {
+  static_cast<std::vector<std::string>*>(ctx)->push_back(stage);
+}
+
+std::string g_credOverride;
+bool provideOverride(std::string& out, std::string& why, void*) {
+  if (g_credOverride.empty()) {
+    why = "empty override";
+    return false;
+  }
+  out = g_credOverride;
+  return true;
+}
+
+}  // namespace
+
+static void test_clean_session_then_one_header_then_request_then_cleanup() {
+  ScriptedStream s;
+  addAuthorizedRules(s, "+HTTPACTION: 0,200,0\r\nOK\r\n", "OK\r\n");
+
+  healthsend::Result out;
+  std::vector<std::string> stages;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  healthsend::send(client, testPlan(), testSnapshot(), out, collectStageList,
+                   &stages);
+
+  TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Sent);
+  TEST_ASSERT_TRUE(out.prepared);
+  TEST_ASSERT_TRUE(out.actionAttempted);
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_TRUE(out.accepted);
+  TEST_ASSERT_EQUAL_INT(200, out.status);
+  TEST_ASSERT_TRUE(out.preCleanupConfirmed);
+  TEST_ASSERT_TRUE(out.authApplied);
+  TEST_ASSERT_TRUE(out.cleanupSent);
+  TEST_ASSERT_TRUE(out.cleanupConfirmed);
+  TEST_ASSERT_FALSE(out.headerMayPersist);
+  // A CONFIRMED cleanup keeps the shared barrier clear.
+  TEST_ASSERT_FALSE(httpstest::authorizationBarrierActive());
+
+  // ORDER is asserted explicitly:
+  //   HTTPINIT(pre) -> HTTPTERM(pre, PROVEN CLEAN) -> HTTPINIT -> URL ->
+  //   USERDATA (single) -> HTTPACTION -> HTTPTERM(final)
+  // HTTPINIT on its own is NOT a cleanup, so the pre-cleanup TERM must appear
+  // BEFORE the very first USERDATA byte.
+  const std::string& tx = s.tx();
+  const size_t initPre = tx.find("AT+HTTPINIT");
+  const size_t termPre = tx.find("AT+HTTPTERM", initPre);
+  const size_t initReal = tx.find("AT+HTTPINIT", termPre);
+  const size_t url = tx.find("AT+HTTPPARA=\"URL\"", initReal);
+  const size_t hdr = tx.find("AT+HTTPPARA=\"USERDATA\"", url);
+  const size_t act = tx.find("AT+HTTPACTION=0", hdr);
+  const size_t termFinal = tx.find("AT+HTTPTERM", act);
+  TEST_ASSERT_TRUE(initPre != std::string::npos);
+  TEST_ASSERT_TRUE(termPre != std::string::npos);
+  TEST_ASSERT_TRUE(initReal != std::string::npos);
+  TEST_ASSERT_TRUE(url != std::string::npos);
+  TEST_ASSERT_TRUE(hdr != std::string::npos);
+  TEST_ASSERT_TRUE(act != std::string::npos);
+  TEST_ASSERT_TRUE(termFinal != std::string::npos);
+  TEST_ASSERT_TRUE(initPre < termPre);
+  TEST_ASSERT_TRUE(termPre < initReal);
+  TEST_ASSERT_TRUE(initReal < url);
+  TEST_ASSERT_TRUE(url < hdr);
+  TEST_ASSERT_TRUE(hdr < act);
+  TEST_ASSERT_TRUE(act < termFinal);
+  // Exactly two HTTPTERM lines: the pre-cleanup one and the final one.
+  TEST_ASSERT_EQUAL_UINT32(2u, (uint32_t)countOccurrences(tx, "AT+HTTPTERM"));
+  TEST_ASSERT_EQUAL_UINT32(2u, (uint32_t)countOccurrences(tx, "AT+HTTPINIT"));
+
+  // EXACTLY ONE header in the session: USERDATA accumulates, it is never set
+  // twice, and the header name is the server contract's X-Moto-Auth.
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, (uint32_t)countOccurrences(tx, "AT+HTTPPARA=\"USERDATA\""));
+  TEST_ASSERT_EQUAL_STRING("X-Moto-Auth", healthsend::authHeaderName());
+  TEST_ASSERT_TRUE(tx.find(std::string("X-Moto-Auth: ") + kCredential) !=
+                   std::string::npos);
+
+  // The credential never travels in the URL/query...
+  const size_t urlEnd = tx.find("\r\n", url);
+  TEST_ASSERT_TRUE(tx.substr(url, urlEnd - url).find(kCredential) ==
+                   std::string::npos);
+  // ...and never leaks into the reported texts or the stage names.
+  TEST_ASSERT_TRUE(out.reason.find(kCredential) == std::string::npos);
+  TEST_ASSERT_TRUE(out.cleanupReason.find(kCredential) == std::string::npos);
+  for (const std::string& st : stages) {
+    TEST_ASSERT_TRUE(st.find(kCredential) == std::string::npos);
+    TEST_ASSERT_TRUE(st.find("SYNTHETIC") == std::string::npos);
+  }
+}
+
+static void test_503_is_sent_but_not_accepted_with_a_confirmed_cleanup() {
+  ScriptedStream s;
+  addAuthorizedRules(s, "+HTTPACTION: 0,503,0\r\nOK\r\n", "OK\r\n");
+
+  healthsend::Result out;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  healthsend::send(client, testPlan(), testSnapshot(), out);
+
+  TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Sent);
+  TEST_ASSERT_TRUE(out.actionAttempted);
+  TEST_ASSERT_TRUE(out.parsed);
+  TEST_ASSERT_FALSE(out.accepted);
+  TEST_ASSERT_FALSE(out.httpOk);
+  TEST_ASSERT_EQUAL_INT(503, out.status);
+  TEST_ASSERT_TRUE(out.cleanupConfirmed);
+  TEST_ASSERT_FALSE(httpstest::authorizationBarrierActive());
+}
+
+static void test_pre_cleanup_failure_sends_no_header_and_no_action() {
+  ScriptedStream s;
+  // AT+HTTPTERM is REJECTED every time: the session is NOT proven clean, so
+  // nothing carrying the credential may be sent.
+  addAuthorizedRulesTwoTerm(s, "+HTTPACTION: 0,200,0\r\nOK\r\n", "ERROR\r\n",
+                            "ERROR\r\n");
+
+  healthsend::Plan p = testPlan();
+
+  healthsend::Result out;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  healthsend::send(client, p, testSnapshot(), out);
+
+  TEST_ASSERT_FALSE(out.preCleanupConfirmed);
+  TEST_ASSERT_FALSE(out.authApplied);
+  TEST_ASSERT_FALSE(out.actionAttempted);
+  TEST_ASSERT_FALSE(out.accepted);
+  TEST_ASSERT_TRUE(out.headerMayPersist);   // unproven cleanliness -> fail-closed
+  TEST_ASSERT_TRUE(httpstest::authorizationBarrierActive());
+  // No credential header and no request were written; the sequence stops at the
+  // failed pre-cleanup HTTPTERM.
+  TEST_ASSERT_TRUE(s.tx().find("USERDATA") == std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().find("AT+HTTPACTION") == std::string::npos);
+  TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)countOccurrences(s.tx(), "AT+HTTPINIT"));
+  // The bounded TERM attempt (initial + one retry) is visible: it never becomes
+  // a confirmed cleanup.
+  TEST_ASSERT_EQUAL_UINT32(2u, (uint32_t)countOccurrences(s.tx(), "AT+HTTPTERM"));
+  const size_t init = s.tx().find("AT+HTTPINIT");
+  const size_t term = s.tx().find("AT+HTTPTERM");
+  TEST_ASSERT_TRUE(init != std::string::npos);
+  TEST_ASSERT_TRUE(term != std::string::npos);
+  TEST_ASSERT_TRUE(init < term);
+}
+
+static void test_unconfirmed_final_cleanup_latches_the_barrier_and_blocks_next_send() {
+  ScriptedStream s;
+  // Pre-cleanup HTTPTERM is confirmed (OK), the FINAL HTTPTERM answers a clean
+  // ERROR: the channel stays in sync but the final cleanup is NOT confirmed.
+  addAuthorizedRulesTwoTerm(s, "+HTTPACTION: 0,200,0\r\nOK\r\n", "OK\r\n",
+                            "ERROR\r\n");
+
+  healthsend::Result out;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  healthsend::send(client, testPlan(), testSnapshot(), out);
+
+  // The HTTP result stands on its own (200 accepted)...
+  TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Sent);
+  TEST_ASSERT_TRUE(out.accepted);
+  TEST_ASSERT_TRUE(out.authApplied);
+  TEST_ASSERT_TRUE(out.cleanupSent);
+  // ...but the cleanup verdict is separate and fail-closed.
+  TEST_ASSERT_FALSE(out.cleanupConfirmed);
+  TEST_ASSERT_TRUE(out.headerMayPersist);
+  TEST_ASSERT_TRUE(httpstest::authorizationBarrierActive());
+
+  // Every later health request transmits NOTHING.
+  const size_t before = s.tx().size();
+  healthsend::Result next;
+  AtClient client2(s, mockNow, mockDelay, testLimits());
+  healthsend::send(client2, testPlan(), testSnapshot(), next);
+  TEST_ASSERT_TRUE(next.outcome == healthsend::Outcome::Blocked);
+  TEST_ASSERT_TRUE(next.blockedByAuthBarrier);
+  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)(s.tx().size() - before));
+}
+
+static void test_request_failure_is_not_a_cleanup_failure() {
+  ScriptedStream s;
+  // AT+HTTPACTION is rejected, but AT+HTTPTERM is confirmed.
+  addAuthorizedRules(s, "ERROR\r\n", "OK\r\n");
+
+  healthsend::Result out;
+  AtClient client(s, mockNow, mockDelay, testLimits());
+  healthsend::send(client, testPlan(), testSnapshot(), out);
+
+  TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Failed);
+  TEST_ASSERT_TRUE(out.actionAttempted);   // it WAS written to the module
+  TEST_ASSERT_FALSE(out.parsed);
+  TEST_ASSERT_FALSE(out.accepted);
+  TEST_ASSERT_EQUAL_INT(-1, out.status);
+  TEST_ASSERT_TRUE(out.cleanupConfirmed);
+  TEST_ASSERT_FALSE(out.headerMayPersist);
+  TEST_ASSERT_FALSE(httpstest::authorizationBarrierActive());
+}
+
+static void test_headers_never_accumulate_across_sessions() {
+  ScriptedStream s;
+  addAuthorizedRules(s, "+HTTPACTION: 0,200,0\r\nOK\r\n", "OK\r\n");
+
+  for (int i = 0; i < 2; ++i) {
+    healthsend::Result out;
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    healthsend::send(client, testPlan(), testSnapshot(), out);
+    TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Sent);
+    TEST_ASSERT_TRUE(out.cleanupConfirmed);
+    TEST_ASSERT_FALSE(httpstest::authorizationBarrierActive());
+  }
+  // ONE header per session (two sessions -> two), never two in one session.
+  TEST_ASSERT_EQUAL_UINT32(
+      2u, (uint32_t)countOccurrences(s.tx(), "AT+HTTPPARA=\"USERDATA\""));
+}
+
+static void test_empty_or_injecting_credential_transmits_nothing() {
+  {
+    ScriptedStream s;
+    addAuthorizedRules(s, "+HTTPACTION: 0,200,0\r\nOK\r\n", "OK\r\n");
+    g_credOverride.clear();
+    healthsend::Plan p = testPlan();
+    p.credentialProvider = provideOverride;
+
+    healthsend::Result out;
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    healthsend::send(client, p, testSnapshot(), out);
+    TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Blocked);
+    TEST_ASSERT_TRUE(s.tx().empty());
+    TEST_ASSERT_TRUE(out.reason.find("credential") != std::string::npos);
+  }
+  {
+    ScriptedStream s;
+    addAuthorizedRules(s, "+HTTPACTION: 0,200,0\r\nOK\r\n", "OK\r\n");
+    g_credOverride = "bad\"value";  // would break the AT line
+    healthsend::Plan p = testPlan();
+    p.credentialProvider = provideOverride;
+
+    healthsend::Result out;
+    AtClient client(s, mockNow, mockDelay, testLimits());
+    healthsend::send(client, p, testSnapshot(), out);
+    TEST_ASSERT_TRUE(out.outcome == healthsend::Outcome::Blocked);
+    TEST_ASSERT_TRUE(s.tx().empty());
+    g_credOverride.clear();
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
 
@@ -414,6 +703,13 @@ int main(int, char**) {
   RUN_TEST(test_injected_503_is_sent_but_not_accepted);
   RUN_TEST(test_preparation_failure_is_not_an_attempt);
   RUN_TEST(test_injected_desync_is_reported_without_further_action);
+  RUN_TEST(test_clean_session_then_one_header_then_request_then_cleanup);
+  RUN_TEST(test_503_is_sent_but_not_accepted_with_a_confirmed_cleanup);
+  RUN_TEST(test_pre_cleanup_failure_sends_no_header_and_no_action);
+  RUN_TEST(test_unconfirmed_final_cleanup_latches_the_barrier_and_blocks_next_send);
+  RUN_TEST(test_request_failure_is_not_a_cleanup_failure);
+  RUN_TEST(test_headers_never_accumulate_across_sessions);
+  RUN_TEST(test_empty_or_injecting_credential_transmits_nothing);
 
   return UNITY_END();
 }

@@ -1445,6 +1445,14 @@ httpstest::Plan authPlan() {
   return p;
 }
 
+// The VERIFIED-HEALTH variant: identical, plus the required pre-cleanup
+// (HTTPINIT -> HTTPTERM confirmed -> HTTPINIT) before the header.
+httpstest::Plan healthAuthPlan() {
+  httpstest::Plan p = authPlan();
+  p.requireCleanSessionBeforeHeader = true;
+  return p;
+}
+
 void collectStage(void* ctx, const char* stage) {
   static_cast<std::vector<std::string>*>(ctx)->push_back(stage);
 }
@@ -1493,7 +1501,10 @@ static void test_authorized_request_sets_userdata_and_hides_the_value() {
   TEST_ASSERT_TRUE(out.authBlockReason.find("SYNTHETIC") == std::string::npos);
   TEST_ASSERT_FALSE(anyStageContains(stages, "SYNTHETIC"));
 
-  // And the module does NOT claim the header is gone afterwards.
+  // LEGACY experimental path (requireCleanSessionBeforeHeader == false): the
+  // previous fail-closed contract is UNCHANGED -- the barrier is latched as soon
+  // as the header was applied and the cleanup is never "confirmed".
+  TEST_ASSERT_FALSE(out.cleanupConfirmed);
   TEST_ASSERT_TRUE(out.headerMayPersist);
   TEST_ASSERT_TRUE(httpstest::authorizationBarrierActive());
 }
@@ -1652,38 +1663,54 @@ static void test_userdata_rejection_latches_the_barrier_and_sends_no_httpaction(
   TEST_ASSERT_TRUE(s.tx().find("AT+HTTPACTION") == std::string::npos);  // ...but no request
 }
 
-// Fake-UART sequence: authorized health first, then the normal position report.
-// The second request MUST be blocked, so the header can never travel to the
-// ingest target. This is byte-level evidence only, NOT hardware proof.
-static void test_authorized_health_then_position_is_blocked_without_leaking() {
+// Fake-UART sequence: authorized request first, then a PLAIN request.
+// A CONFIRMED cleanup (AT+HTTPTERM) keeps the barrier clear, so the later plain
+// request is allowed -- and carries NO USERDATA header: the credential is never
+// carried to another request. Byte-level evidence only, NOT hardware proof.
+static void test_verified_flow_precleanup_then_confirmed_cleanup_clears_barrier() {
   ScriptedStream s;
   addCommonRules(s);
 
   {
     AtClient client(s, mockNow, mockDelay, testLimits());
     httpstest::Result health;
-    httpstest::run(client, authPlan(), health, nullptr, nullptr);
+    httpstest::run(client, healthAuthPlan(), health, nullptr, nullptr);
+    TEST_ASSERT_TRUE(health.preCleanupRequested);
+    TEST_ASSERT_TRUE(health.preCleanupOk);
     TEST_ASSERT_TRUE(health.authApplied);
-    TEST_ASSERT_TRUE(health.headerMayPersist);
+    TEST_ASSERT_TRUE(health.cleanupConfirmed);
+    TEST_ASSERT_FALSE(health.headerMayPersist);
+    TEST_ASSERT_FALSE(httpstest::authorizationBarrierActive());
+    // ORDER: pre-cleanup TERM strictly BEFORE the single USERDATA line, and the
+    // final TERM after the action.
+    const std::string& tx = s.tx();
+    const size_t firstTerm = tx.find("AT+HTTPTERM");
+    const size_t userdata = tx.find("AT+HTTPPARA=\"USERDATA\"");
+    const size_t action = tx.find("AT+HTTPACTION=0");
+    const size_t lastTerm = tx.find("AT+HTTPTERM", action);
+    TEST_ASSERT_TRUE(firstTerm != std::string::npos);
+    TEST_ASSERT_TRUE(userdata != std::string::npos);
+    TEST_ASSERT_TRUE(action != std::string::npos);
+    TEST_ASSERT_TRUE(lastTerm != std::string::npos);
+    TEST_ASSERT_TRUE(firstTerm < userdata);
+    TEST_ASSERT_TRUE(userdata < action);
+    TEST_ASSERT_TRUE(action < lastTerm);
+    TEST_ASSERT_EQUAL_UINT32(2u, (uint32_t)countOccurrences(tx, "AT+HTTPTERM"));
   }
   const size_t afterHealth = s.tx().size();
 
-  posreport::Options o = testPosOptions();
-  gnsstime::FixSnapshot f;
-  f.valid = true;
-  f.latitude = 41.0;
-  f.longitude = 29.0;
-  posreport::Result pos;
   AtClient client2(s, mockNow, mockDelay, testLimits());
-  posreport::run(client2, o, f, 1704067200u, pos, nullptr, nullptr);
+  httpstest::Result plain;
+  httpstest::run(client2, testPlan(), plain, nullptr, nullptr);
 
-  TEST_ASSERT_TRUE(pos.blockedByAuthBarrier);
-  TEST_ASSERT_FALSE(pos.sent);
-  TEST_ASSERT_FALSE(pos.reachable);
-  // NOT ONE BYTE was written to the second target.
-  TEST_ASSERT_EQUAL_UINT32(0u, (uint32_t)(s.tx().size() - afterHealth));
-  TEST_ASSERT_TRUE(s.tx().substr(afterHealth).find(kAuthMarker) == std::string::npos);
-  TEST_ASSERT_TRUE(s.tx().find("&lat=") == std::string::npos);
+  TEST_ASSERT_FALSE(plain.blockedByAuthBarrier);
+  TEST_ASSERT_TRUE(plain.httpInitOk);
+  TEST_ASSERT_FALSE(plain.authRequested);
+  // The second request is header-less: nothing of the credential travels on.
+  TEST_ASSERT_TRUE(s.tx().substr(afterHealth).find("USERDATA") ==
+                   std::string::npos);
+  TEST_ASSERT_TRUE(s.tx().substr(afterHealth).find(kAuthMarker) ==
+                   std::string::npos);
   // The header command exists exactly ONCE in the whole session.
   TEST_ASSERT_EQUAL_UINT32(
       1u, (uint32_t)countOccurrences(s.tx(), "AT+HTTPPARA=\"USERDATA\""));
@@ -1851,7 +1878,7 @@ int main(int, char**) {
   RUN_TEST(test_auth_header_command_injection_is_refused);
   RUN_TEST(test_userdata_timeout_latches_the_barrier_and_blocks_the_next_request);
   RUN_TEST(test_userdata_rejection_latches_the_barrier_and_sends_no_httpaction);
-  RUN_TEST(test_authorized_health_then_position_is_blocked_without_leaking);
+  RUN_TEST(test_verified_flow_precleanup_then_confirmed_cleanup_clears_barrier);
   RUN_TEST(test_userdata_full_echo_is_masked_in_response);
   RUN_TEST(test_userdata_truncated_echo_is_masked_in_response);
   RUN_TEST(test_userdata_prefix_and_quote_stripped_echo_is_masked);

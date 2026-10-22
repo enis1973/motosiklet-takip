@@ -1,5 +1,7 @@
 #include "health_send.h"
 
+#include <algorithm>
+
 #include "https_test.h"
 
 namespace healthsend {
@@ -52,7 +54,72 @@ void reportStage(StageFn fn, void* ctx, const char* name) {
   }
 }
 
+// Context of the BUILT-IN transport: the shared AtClient, the plan (timeouts,
+// TLS context, allowlist) and the single header for this request. The header is
+// a local copy that dies with the call and is never logged.
+struct BuiltInCtx {
+  AtClient* at = nullptr;
+  const Plan* plan = nullptr;
+  std::string header;
+};
+
+// The built-in production transport. It REUSES the existing bounded https
+// transport (httpstest::run) -- there is NO second HTTP engine here -- with:
+//   * a CLEAN session (HTTPINIT + SSLCFG + URL) prepared before the header,
+//   * exactly ONE X-Moto-Auth header for this session (USERDATA accumulates, so
+//     it is never set twice),
+//   * AT+HTTPTERM at the end and the cleanup verdict reported SEPARATELY.
+void builtInTransport(const std::string& url, Result& out, void* ctx) {
+  BuiltInCtx* c = static_cast<BuiltInCtx*>(ctx);
+  httpstest::Plan hp;
+  hp.url = url;
+  hp.sslCfgId = c->plan->sslCfgId;
+  hp.commandTimeoutMs = c->plan->commandTimeoutMs;
+  hp.urcTimeoutMs = c->plan->urcTimeoutMs;
+  hp.retries = c->plan->retries;
+  hp.experimentalAuthorizedRequest = true;
+  hp.authHeader = c->header;  // "X-Moto-Auth: <credential>"
+  hp.allowedAuthHost = c->plan->allowedHost;
+  // The verified-health flow ONLY: a CONFIRMED AT+HTTPTERM cleanup must precede
+  // the header (HTTPINIT alone is not a cleanup). Other experimental USERDATA
+  // paths keep the legacy fail-closed contract.
+  hp.requireCleanSessionBeforeHeader = true;
+
+  httpstest::Result hr;
+  httpstest::run(*c->at, hp, hr, nullptr, nullptr);
+
+  out.handshakeOk = hr.handshakeOk;
+  out.prepared = hr.httpInitOk && hr.urlSetOk &&
+                 (c->plan->sslCfgId < 0 || hr.sslCfgSetOk);
+  out.actionAttempted = hr.actionTransmitted;
+  out.parsed = hr.parsed;
+  out.status = hr.status;
+  out.desynced = hr.desynced;
+  out.blockedByAuthBarrier = hr.blockedByAuthBarrier;
+  out.preCleanupConfirmed = hr.preCleanupOk;
+  out.authApplied = hr.authApplied;
+  out.cleanupSent = hr.termSent;
+  out.cleanupConfirmed = hr.cleanupConfirmed;
+  out.headerMayPersist = hr.headerMayPersist;
+  if (out.headerMayPersist) {
+    out.cleanupReason =
+        "cleanup NOT confirmed: no terminal AT+HTTPTERM OK; the shared "
+        "authorization barrier is latched (later position/health HTTP stops)";
+  } else if (out.cleanupConfirmed) {
+    out.cleanupReason =
+        "cleanup confirmed by AT+HTTPTERM (device evidence, run=2610210001; "
+        "not generalized)";
+  } else if (!out.authApplied) {
+    out.cleanupReason = "no header was applied, no cleanup obligation";
+  } else {
+    out.cleanupReason = "cleanup not observed";
+  }
+  out.reason = hr.reason;  // value-free, never the URL/query/credential
+}
+
 }  // namespace
+
+const char* authHeaderName() { return "X-Moto-Auth"; }
 
 const char* outcomeText(Outcome o) {
   switch (o) {
@@ -171,9 +238,10 @@ void sendWithTransport(AtClient& at, const Plan& plan,
   }
   if (httpstest::authorizationBarrierActive()) {
     out.outcome = Outcome::Blocked;
+    out.blockedByAuthBarrier = true;
     out.reason =
-        "blocked: the experimental USERDATA barrier is latched (cleanup "
-        "unverified); no health request was sent";
+        "blocked: the USERDATA authorization barrier is latched (an earlier "
+        "header's cleanup was not confirmed); no health request was sent";
     return;
   }
 
@@ -190,19 +258,51 @@ void sendWithTransport(AtClient& at, const Plan& plan,
   const char sep = plan.url.find('?') == std::string::npos ? '?' : '&';
   const std::string full = plan.url + sep + query;
 
-  // NO transport == NO secure device authentication. This is a structural gate:
-  // no plan flag can turn it on, and NOT ONE AT byte has been sent by now.
-  if (transport == nullptr) {
-    (void)at;
+  // --- RUNTIME credential (structural gate) --------------------------------
+  // The credential is obtained HERE, for THIS call only: it is never stored in
+  // config, the URL, the query or a log. Without a provider NOT ONE AT byte is
+  // transmitted -- no boolean can bypass this.
+  if (plan.credentialProvider == nullptr) {
     out.outcome = Outcome::Blocked;
     out.reason =
-        "blocked: secure device authentication is NOT implemented; no AT/HTTP "
-        "request was sent";
+        "blocked: no runtime credential path is configured (device "
+        "authentication); no AT/HTTP request was sent";
+    return;
+  }
+  std::string credential;
+  std::string credWhy;
+  if (!plan.credentialProvider(credential, credWhy, plan.credentialCtx) ||
+      credential.empty()) {
+    out.outcome = Outcome::Blocked;
+    out.reason = "blocked: the runtime credential is unavailable (" +
+                 (credWhy.empty() ? std::string("empty") : credWhy) +
+                 "); no AT/HTTP request was sent";
+    return;
+  }
+  const std::string header = std::string(authHeaderName()) + ": " + credential;
+  // The bare value is not needed separately any more: wipe the local copy.
+  std::fill(credential.begin(), credential.end(), '\0');
+  credential.clear();
+
+  std::string headerWhy;
+  if (!httpstest::authHeaderUsable(header, headerWhy)) {
+    out.outcome = Outcome::Blocked;
+    out.reason = "blocked: the credential header is not usable (" + headerWhy +
+                 "); no AT/HTTP request was sent";
     return;
   }
 
-  reportStage(onStage, ctx, "health report (injected transport)");
-  transport(full, out, transportCtx);
+  if (transport == nullptr) {
+    reportStage(onStage, ctx, "health report (built-in https transport)");
+    BuiltInCtx bctx;
+    bctx.at = &at;
+    bctx.plan = &plan;
+    bctx.header = header;
+    builtInTransport(full, out, &bctx);
+  } else {
+    reportStage(onStage, ctx, "health report (injected transport)");
+    transport(full, out, transportCtx);
+  }
 
   // PREPARATION, ATTEMPT and ACCEPTANCE are normalized here; only a parsed 2xx
   // is an accepted result, and only a transmitted HTTPACTION is an attempt.
@@ -212,6 +312,13 @@ void sendWithTransport(AtClient& at, const Plan& plan,
     out.outcome = Outcome::Desynced;
     if (out.reason.empty()) {
       out.reason = "AT channel desynchronised during the health report";
+    }
+    return;
+  }
+  if (out.blockedByAuthBarrier) {
+    out.outcome = Outcome::Blocked;
+    if (out.reason.empty()) {
+      out.reason = "blocked: the authorization barrier is latched";
     }
     return;
   }

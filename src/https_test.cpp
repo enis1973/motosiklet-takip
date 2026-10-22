@@ -59,21 +59,45 @@ constexpr int kA76xxErrMax = 799;           // module-error range (inclusive)
 // limited to 256 characters by the manual.
 constexpr size_t kMaxUserDataChars = 256;
 
-// Fail-closed latch: set as soon as a USERDATA header was applied (or its send
-// failed). Nothing in the manual documents how to CLEAR/OVERWRITE it and the
-// effect of AT+HTTPTERM is unverified, so no later request may be sent.
+// Fail-closed latch: set when a USERDATA header was applied (or its send failed)
+// and the cleanup could NOT be confirmed. Nothing in the manual documents how to
+// CLEAR/OVERWRITE it, so only a CONFIRMED AT+HTTPTERM may clear the obligation
+// to latch (device evidence: run=2610210001, R0=[] R1=[A] R2=[A,B] R3=[]).
 bool g_authBarrier = false;
 
 const char* const kAuthBarrierText =
-    "blocked: an HTTP USERDATA header was applied and the A76XX manual documents "
-    "no way to clear or overwrite it; AT+HTTPTERM's effect on it is unverified, "
-    "so no later request (and no other target) is sent";
+    "blocked: an HTTP USERDATA header was applied and its removal could not be "
+    "confirmed (no terminal AT+HTTPTERM OK); the A76XX manual documents no way "
+    "to clear or overwrite it, so no later request (and no other target) is sent";
 
 // Marks the header as unverified and blocks every later HTTP request.
 void latchAuthBarrier(Result& out) {
   g_authBarrier = true;
   out.headerMayPersist = true;
   out.authBlockReason = kAuthBarrierText;
+}
+
+// Decides the fail-closed barrier for an authorized session.
+//
+// `verifiedHealthFlow` (Plan::requireCleanSessionBeforeHeader) selects the only
+// path that may CLEAR the obligation after a confirmed cleanup. For every other
+// experimental USERDATA path the LEGACY contract applies unchanged: the barrier
+// was already latched as soon as the header was applied, and this function does
+// not touch it. The HTTP result itself is never modified here.
+void settleAuthCleanup(Result& out, bool verifiedHealthFlow) {
+  if (!out.authApplied) {
+    return;  // nothing was set -> no cleanup obligation
+  }
+  if (!verifiedHealthFlow) {
+    return;  // legacy fail-closed latch already applied for this path
+  }
+  const bool confirmed = out.termSent && out.termOk && !out.desynced;
+  out.cleanupConfirmed = confirmed;
+  if (confirmed) {
+    out.headerMayPersist = false;
+  } else {
+    latchAuthBarrier(out);
+  }
 }
 
 // True when AT+CGACT? reports at least one ACTIVE context (read-only).
@@ -323,6 +347,49 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
     return;  // never activate a context / change the APN
   }
 
+  // --- 2b) PRE-CLEANUP (verified-health flow only) -------------------------
+  // HTTPINIT alone is NOT a cleanup. Before the header is applied the session
+  // must be PROVEN clean: AT+HTTPINIT -> AT+HTTPTERM (terminal OK) -> the normal
+  // AT+HTTPINIT below. If that HTTPTERM is not confirmed, NO header and NO
+  // AT+HTTPACTION are sent and the fail-closed barrier is latched.
+  if (plan.requireCleanSessionBeforeHeader) {
+    out.preCleanupRequested = true;
+    reportStage(onStage, ctx, "HTTPINIT (pre-cleanup)");
+    {
+      std::string response;
+      if (!at.send("AT+HTTPINIT", response, plan.commandTimeoutMs,
+                   plan.retries)) {
+        out.desynced = at.desynchronized();
+        out.reason = out.desynced
+                         ? "channel desynchronised at the pre-cleanup AT+HTTPINIT"
+                         : "the pre-cleanup AT+HTTPINIT was rejected or failed";
+        latchAuthBarrier(out);
+        return;
+      }
+    }
+    if (at.desynchronized()) {
+      out.desynced = true;
+      out.reason = "channel desynchronised after the pre-cleanup AT+HTTPINIT";
+      latchAuthBarrier(out);
+      return;
+    }
+    reportStage(onStage, ctx, "HTTPTERM (pre-cleanup, must be confirmed)");
+    const bool preTermOk = releaseHttp(at, plan, out);
+    if (!preTermOk || at.desynchronized()) {
+      out.desynced = at.desynchronized();
+      out.reason =
+          "pre-cleanup NOT confirmed: AT+HTTPTERM did not answer a terminal OK, "
+          "so an earlier USERDATA header cannot be excluded; no header and no "
+          "request were sent";
+      latchAuthBarrier(out);
+      return;
+    }
+    out.preCleanupOk = true;
+    // The FINAL cleanup verdict must describe the FINAL HTTPTERM below.
+    out.termSent = false;
+    out.termOk = false;
+  }
+
   // --- 3) Bounded HTTPS round trip -----------------------------------------
   reportStage(onStage, ctx, "HTTPINIT");
   {
@@ -413,16 +480,26 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
       return;
     }
     out.authApplied = true;
-    latchAuthBarrier(out);
+    if (!plan.requireCleanSessionBeforeHeader) {
+      // LEGACY experimental USERDATA path: the previous fail-closed contract is
+      // unchanged -- latch as soon as the header was applied.
+      latchAuthBarrier(out);
+    }
+    // Verified-health flow: the verdict is decided by settleAuthCleanup() at
+    // every exit below (a CONFIRMED final AT+HTTPTERM is required).
     if (at.desynchronized()) {
       out.desynced = true;
       out.reason = "channel desynchronised after AT+HTTPPARA USERDATA";
+      settleAuthCleanup(out, plan.requireCleanSessionBeforeHeader);
       return;
     }
   }
 
   reportStage(onStage, ctx, "HTTPACTION=0 (GET)");
   std::string actionResponse;
+  // "Attempted" means the command was WRITTEN to the module; the terminal OK
+  // (actionAccepted) and the parsed URC are reported separately.
+  out.actionTransmitted = true;
   {
     if (!at.send("AT+HTTPACTION=0", actionResponse, plan.commandTimeoutMs,
                  plan.retries)) {
@@ -432,6 +509,7 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
       if (!out.desynced) {
         (void)releaseHttp(at, plan, out);
       }
+      settleAuthCleanup(out, plan.requireCleanSessionBeforeHeader);
       return;
     }
     out.actionAccepted = true;
@@ -439,6 +517,7 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
   if (at.desynchronized()) {
     out.desynced = true;
     out.reason = "channel desynchronised after AT+HTTPACTION";
+    settleAuthCleanup(out, plan.requireCleanSessionBeforeHeader);
     return;
   }
 
@@ -507,6 +586,8 @@ void run(AtClient& at, const Plan& plan, Result& out, StageFn onStage, void* ctx
     reportStage(onStage, ctx, "HTTPTERM");
     (void)releaseHttp(at, plan, out);
   }
+  // The cleanup verdict is SEPARATE from the HTTP result above.
+  settleAuthCleanup(out, plan.requireCleanSessionBeforeHeader);
 }
 
 // ---------------------------------------------------------------------------
